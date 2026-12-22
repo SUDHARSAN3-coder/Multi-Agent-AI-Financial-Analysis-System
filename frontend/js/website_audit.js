@@ -1,6 +1,6 @@
 /* Functional workspace integration for the active MarketPulse page. */
 (function () {
-  const API = 'http://127.0.0.1:8000/api';
+  const API = '/api';
   const originalNavigate = window.navigate;
   const originalPlaceholder = window.placeholder;
   const originalLoadLatestExecution = window.loadLatestExecution;
@@ -9,6 +9,54 @@
   let sessionBusy = false;
   let history = [];
   let historyError = '';
+  let pageLoadSeq = 0;
+
+  window.mpGetHistory = () => history;
+  window.mpRefreshHistory = refreshHistory;
+
+  function mpConfirmDialog(message, confirmLabel = 'Confirm') {
+    return new Promise((resolve) => {
+      const existing = document.getElementById('mpConfirmModal');
+      if (existing) existing.remove();
+      const backdrop = document.createElement('div');
+      backdrop.id = 'mpConfirmModal';
+      backdrop.style.cssText = 'position:fixed;inset:0;z-index:10050;background:rgba(15,23,42,.48);display:flex;align-items:center;justify-content:center;padding:16px';
+      const box = document.createElement('div');
+      box.setAttribute('role', 'alertdialog');
+      box.setAttribute('aria-modal', 'true');
+      box.style.cssText = 'width:min(440px,100%);background:#fff;border:1px solid #dfe5ee;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,.22);padding:20px;font:14px system-ui;color:#182536';
+      const text = document.createElement('p');
+      text.style.cssText = 'margin:0 0 18px;line-height:1.5';
+      text.textContent = String(message || 'Are you sure?');
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;justify-content:flex-end;gap:10px';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn';
+      cancelBtn.textContent = 'Cancel';
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = 'btn primary';
+      okBtn.textContent = confirmLabel;
+      const done = (val) => {
+        document.removeEventListener('keydown', onKey);
+        backdrop.remove();
+        resolve(val);
+      };
+      const onKey = (ev) => {
+        if (ev.key === 'Escape') done(false);
+      };
+      cancelBtn.addEventListener('click', () => done(false));
+      okBtn.addEventListener('click', () => done(true));
+      backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) done(false); });
+      document.addEventListener('keydown', onKey);
+      actions.append(cancelBtn, okBtn);
+      box.append(text, actions);
+      backdrop.append(box);
+      document.body.append(backdrop);
+      cancelBtn.focus();
+    });
+  }
 
   async function apiJson(path, options) {
     const response = await fetch(`${API}${path}`, options);
@@ -51,21 +99,14 @@
               ...old,
               id: String(doc.id),
               apiDocumentId: String(doc.id),
+              executionId: doc.execution_id || doc.executionId || old.executionId || null,
               name: doc.title || backendName || old.name || 'Uploaded document',
               fileName: backendName || old.fileName || doc.title || 'Uploaded document',
               size: old.size || (backendSize ? formatStoredFileSize(backendSize) : '—'),
               addedAt: old.addedAt || backendCreated || Date.now(),
               status: doc.status || old.status,
             };
-          }) : [...local];
-          if (metadataLoaded) {
-            for (const doc of local) {
-              const docName = doc.fileName || doc.name;
-              if (!doc.apiDocumentId && !docs.some(item => (item.fileName || item.name) === docName)) {
-                docs.push(doc);
-              }
-            }
-          }
+          }) : [...local.filter(item => item.apiDocumentId)];
           remote.push({
             id: String(row.id),
             name: row.name,
@@ -76,9 +117,8 @@
             remote: true,
           });
         }
-        const remoteIds = new Set(remote.map(item => item.id));
-        const legacy = sessions.filter(item => !item.remote && !remoteIds.has(String(item.id)));
-        sessions = [...remote, ...legacy];
+        // Strictly reflect authenticated server-owned sessions; never merge unowned local cache sessions.
+        sessions = [...remote];
         if (activeId && !sessions.some(item => String(item.id) === String(activeId))) activeId = null;
         if (!activeId && sessions.length) activeId = sessions[0].id;
         persist();
@@ -114,9 +154,14 @@
 
   function displayCurrentPage() {
     if (page === 'Research Workspace') view.innerHTML = research();
-    else if (page === 'Financial Analysis') view.innerHTML = renderFinancialAnalysisPage();
-    else if (page === 'Reports') view.innerHTML = renderReportsPage();
+    else if (page === 'Financial Analysis') {
+      view.innerHTML = typeof window.mpRenderUpgradedFinancialAnalysis === 'function'
+        ? window.mpRenderUpgradedFinancialAnalysis()
+        : renderFinancialAnalysisPage();
+    } else if (page === 'Reports') view.innerHTML = renderReportsPage();
     if (page === 'Financial Analysis' || page === 'Reports') bindReportButtons();
+    if (page === 'Financial Analysis' && typeof window.mpBindIntelligenceEvents === 'function') window.mpBindIntelligenceEvents();
+    if (page === 'Reports' && currentExecution?.execution_id) loadReportPreviewBlob(currentExecution.execution_id);
     bindPage();
   }
 
@@ -143,11 +188,35 @@
       ${extraction?.failed_sections?.length ? `<h3>Sections requiring retry or review</h3>${listHTML(extraction.failed_sections)}` : ''}</div>`;
   }
 
+  let activePreviewUrl = null;
+  let activePreviewExecId = null;
+
+  async function loadReportPreviewBlob(executionId) {
+    const frame = document.getElementById('mpReportPreviewFrame');
+    if (!frame || !executionId) return;
+    if (activePreviewExecId === executionId && activePreviewUrl) {
+      frame.src = activePreviewUrl;
+      return;
+    }
+    try {
+      const response = await fetch(`${API}/documents/${encodeURIComponent(executionId)}/reports/complete?inline=true`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      if (activePreviewUrl) URL.revokeObjectURL(activePreviewUrl);
+      activePreviewUrl = URL.createObjectURL(blob);
+      activePreviewExecId = executionId;
+      const liveFrame = document.getElementById('mpReportPreviewFrame');
+      if (liveFrame) liveFrame.src = activePreviewUrl;
+    } catch (error) {
+      console.warn('Could not load authenticated report preview:', error.message);
+    }
+  }
+
   function renderReportsPage() {
     const options = history.map(item => `<option value="${esc(item.execution_id)}" ${item.execution_id === currentExecution?.execution_id ? 'selected' : ''}>${esc(item.filename)} · ${esc(item.upload_timestamp || item.status || 'saved result')}</option>`).join('');
     return `<div class="pagehead"><div><h1>Reports</h1><div class="subtitle">Download reports generated from saved analysis results.</div></div><div class="headbuttons"><button class="btn" id="refreshReportHistory">Refresh</button></div></div>
       <div class="panel"><label for="reportExecution">Saved document</label><select id="reportExecution" style="margin:8px 0 16px;padding:9px;max-width:100%;min-width:280px"><option value="">${history.length ? 'Select an analysis' : 'No saved analyses found'}</option>${options}</select>
-      ${historyError ? `<p class="notice">${esc(historyError)}</p>` : ''}${currentExecution ? `<div class="panelhead"><div><h2>${esc(currentExecution.filename || 'Selected analysis')}</h2><p class="muted">Pipeline: ${esc(currentExecution.orchestration_status || currentExecution.status || 'unknown')} · Evaluation: ${esc(currentExecution.evaluation_status || 'unknown')}</p></div></div><div class="headbuttons">${reportButtons('complete')} ${reportButtons('document',['pdf','json'])} ${reportButtons('extraction',['pdf','csv','json'])} ${reportButtons('validation',['pdf','json'])} ${reportButtons('red_flag',['pdf','json'])} ${reportButtons('orchestrator',['pdf','json'])}</div><h3 style="margin:22px 0 10px">Final report preview</h3><iframe title="MarketPulse final report preview" src="${API}/documents/${encodeURIComponent(currentExecution.execution_id)}/reports/complete?inline=true" style="width:100%;height:780px;border:1px solid var(--line);border-radius:10px;background:#fff"></iframe><p class="muted">The preview uses the saved execution above. Use the Complete PDF button to download the same report.</p>` : '<p class="muted">Select a saved analysis to generate and preview its final report.</p>'}</div>`;
+      ${historyError ? `<p class="notice">${esc(historyError)}</p>` : ''}${currentExecution ? `<div class="panelhead"><div><h2>${esc(currentExecution.filename || 'Selected analysis')}</h2><p class="muted">Pipeline: ${esc(currentExecution.orchestration_status || currentExecution.status || 'unknown')} · Evaluation: ${esc(currentExecution.evaluation_status || 'unknown')}</p></div></div><div class="headbuttons">${reportButtons('complete')} ${reportButtons('document',['pdf','json'])} ${reportButtons('extraction',['pdf','csv','json'])} ${reportButtons('validation',['pdf','json'])} ${reportButtons('red_flag',['pdf','json'])} ${reportButtons('orchestrator',['pdf','json'])}</div><h3 style="margin:22px 0 10px">Final report preview</h3><iframe id="mpReportPreviewFrame" title="MarketPulse final report preview" style="width:100%;height:780px;border:1px solid var(--line);border-radius:10px;background:#fff"></iframe><p class="muted">The preview uses the saved execution above. Use the Complete PDF button to download the same report.</p>` : '<p class="muted">Select a saved analysis to generate and preview its final report.</p>'}</div>`;
   }
 
   window.overview = function () {
@@ -180,25 +249,32 @@
 
   async function loadExecution(executionId) {
     if (!executionId) return;
+    const seq = ++pageLoadSeq;
     try {
-      currentExecution = compactExecution(await apiJson(`/documents/${encodeURIComponent(executionId)}/results`));
+      const loaded = compactExecution(await apiJson(`/documents/${encodeURIComponent(executionId)}/results`));
+      if (seq !== pageLoadSeq) return;
+      currentExecution = loaded;
       if (page === 'Reports' || page === 'Financial Analysis') displayCurrentPage();
       if (currentExecution?.execution_id) await loadYearOverYear(currentExecution.execution_id);
     } catch (error) {
-      toast(`Could not load that saved analysis: ${error.message}`);
+      if (seq === pageLoadSeq) toast(`Could not load that saved analysis: ${error.message}`);
     }
   }
 
   async function loadAuditedPage(name) {
+    const seq = ++pageLoadSeq;
     if (name === 'Research Workspace') {
       const ok = await syncSessions();
+      if (seq !== pageLoadSeq) return;
       if (!ok) toast('Backend session service is unavailable. Existing browser sessions are preserved; new changes need the backend.');
       if (page === name) displayCurrentPage();
       return;
     }
     await refreshHistory();
+    if (seq !== pageLoadSeq) return;
     if (!currentExecution && originalLoadLatestExecution) await originalLoadLatestExecution();
     else if (!currentExecution && history.length) await loadExecution(history[0].execution_id);
+    if (seq !== pageLoadSeq) return;
     if (name === 'Reports' || name === 'Financial Analysis') {
       if (currentExecution?.execution_id && !history.some(item => item.execution_id === currentExecution.execution_id)) {
         history.unshift({ execution_id: currentExecution.execution_id, filename: currentExecution.filename, status: currentExecution.status, upload_timestamp: currentExecution.upload_timestamp });
@@ -270,7 +346,9 @@
     if (target.id === 'deleteSession') {
       event.preventDefault(); event.stopImmediatePropagation();
       const session = currentSession();
-      if (!session || !confirm(`Delete “${session.name}” and its session metadata? Uploaded files and saved analysis results remain in backend history.`)) return;
+      if (!session) return;
+      const confirmed = await mpConfirmDialog(`Delete “${session.name}” and its session metadata? Uploaded files and saved analysis results remain in backend history.`, 'Delete session');
+      if (!confirmed) return;
       try {
         if (session.remote) await apiJson(`/sessions/${encodeURIComponent(session.id)}`, { method: 'DELETE' });
         sessions = sessions.filter(item => item !== session);
@@ -283,7 +361,8 @@
       event.preventDefault(); event.stopImmediatePropagation();
       const session = currentSession(), doc = session?.documents?.find(item => String(item.id) === target.dataset.remove);
       if (!session || !doc) return;
-      if (!confirm(`Remove “${doc.name || doc.fileName}” from this session? The uploaded file and analysis result will remain in backend history.`)) return;
+      const confirmed = await mpConfirmDialog(`Remove “${doc.name || doc.fileName}” from this session? The uploaded file and analysis result will remain in backend history.`, 'Remove');
+      if (!confirmed) return;
       try {
         if (doc.apiDocumentId) await apiJson(`/documents/${encodeURIComponent(doc.apiDocumentId)}`, { method: 'DELETE' });
         session.documents = session.documents.filter(item => item !== doc); persist();
@@ -321,7 +400,9 @@
       const remoteSession = await ensureRemoteSession(session);
       for (const file of accepted) {
         try {
-          const body = new FormData(); body.append('file', file);
+          const body = new FormData();
+          body.append('file', file);
+          if (remoteSession?.id) body.append('session_id', remoteSession.id);
           showUploadHud(`Uploading ${file.name}`, 'The upload and analysis request is continuing in the background while you use other pages.');
           const data = await apiJson('/documents/upload', { method: 'POST', body });
           if (!data.execution_id) throw new Error('The API did not return an execution ID.');
@@ -353,6 +434,7 @@
               body: JSON.stringify({
                 title: file.name, company: '', document_type: fileType, fiscal_year: '', fiscal_period: 'FY',
                 file_name: file.name, file_size: file.size, file_mime_type: file.type || '',
+                execution_id: savedResult.execution_id,
                 source: '', status: data.status || data.orchestration_status || 'processed', notes: null,
               }),
             });
@@ -425,11 +507,19 @@
     }
   });
 
-  window.addEventListener('load', async () => {
+  async function hydrateAuthenticatedWorkspace() {
+    if (window.marketPulseAuth) {
+      await window.marketPulseAuth.waitUntilReady();
+      if (!window.marketPulseAuth.getUser()) return;
+    }
     await syncSessions();
     if (originalLoadLatestExecution) await originalLoadLatestExecution();
     if (page === 'Overview') originalNavigate('Overview');
-  });
+    else if (page === 'Research Workspace' || page === 'Reports' || page === 'Financial Analysis') displayCurrentPage();
+  }
+
+  window.addEventListener('load', hydrateAuthenticatedWorkspace);
+  window.addEventListener('marketpulse:signed-in', hydrateAuthenticatedWorkspace);
 
   // Persistent page-level upload indicator: the task lives in this script, not in a page/modal node.
   const uploadHud = document.createElement('div');

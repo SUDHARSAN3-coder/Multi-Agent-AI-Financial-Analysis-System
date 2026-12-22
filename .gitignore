@@ -31,3 +31,31 @@ frontend_backup*/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Node.js build and dependencies
+node_modules/
+dist/
+build/
+coverage/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tmp
+
+# Runtime data, uploads, and local vector store
+data/
+uploads/
+*.csv
+*.xlsx
+
+# Credentials and key files (keep .env.example)
+*.pem
+*.key
+*service-account*.json
+*firebase-adminsdk*.json
+firebase-applet-config.json
+
+# OS metadata
+.DS_Store
+Thumbs.db

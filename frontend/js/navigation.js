@@ -834,7 +834,7 @@ function openAddDocumentModal(sessionId) {
       formData.append('file', selectedFile);
 
       const response = await fetch(
-        'http://127.0.0.1:8000/api/documents/upload',
+        '/api/documents/upload',
         {
           method: 'POST',
           body: formData

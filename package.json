@@ -1,0 +1,39 @@
+{
+  "name": "marketpulse",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MarketPulse Financial Intelligence & Multi-Agent Analysis Platform",
+  "scripts": {
+    "dev": "tsx server.js",
+    "start": "tsx server.js",
+    "typecheck": "tsc --noEmit",
+    "build": "node --check server.js && node --check server/store.js && node --check server/geminiClient.js && node --check server/vectorStore.js && node --check server/retrievalEval.js && node --check server/intelligenceEngine.js && node --check server/aiRouter.js && node --check server/documentProcessor.js && node --check server/comparison.js && node --check server/reportExport.js && npm run typecheck",
+    "lint": "node --check server.js && node --check server/store.js && node --check server/geminiClient.js && node --check server/vectorStore.js && node --check server/retrievalEval.js && node --check server/intelligenceEngine.js && node --check server/aiRouter.js && node --check server/documentProcessor.js && node --check server/comparison.js && node --check server/reportExport.js && npm run typecheck"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@google/genai": "^3.12.0",
+    "@types/pg": "^8.23.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "express": "^4.21.2",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
+    "multer": "^1.4.5-lts.2",
+    "pdf-lib": "^1.17.1",
+    "pg": "^8.23.1",
+    "tsx": "^4.23.16",
+    "unpdf": "^0.12.1",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

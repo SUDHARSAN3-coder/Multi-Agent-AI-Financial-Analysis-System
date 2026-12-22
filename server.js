@@ -1,0 +1,1157 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import multer from 'multer';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { requireAuth } from './src/middleware/auth.ts';
+import { publicFirebaseConfig } from './src/lib/firebase-admin.ts';
+import {
+  createSessionRecord,
+  listSessionRecords,
+  getSessionRecord,
+  updateSessionRecord,
+  deleteSessionRecord,
+  createDocumentRecord,
+  listSessionDocumentRecords,
+  deleteDocumentRecord,
+  saveExecutionRecord,
+  getExecutionRecord,
+  getLatestExecutionRecord,
+  listExecutionRecords,
+  getExecutionByHash,
+  saveComparisonRecord,
+  getComparisonRecord,
+  listComparisonRecords,
+  getChatHistoryMessages,
+  appendChatTurn,
+  clearChatHistoryMessages,
+  recordGeneratedReport,
+  recordCacheEvent,
+  recordDurationEvent,
+  getUsageStats,
+  getProviderUsageStats,
+  listQueueStateEvents,
+} from './server/store.js';
+import { vectorStore } from './server/vectorStore.js';
+import { evaluateRetrieval } from './server/retrievalEval.js';
+import { complete, hasConfiguredProvider, providerConfiguration, AIRoutingError } from './server/aiRouter.js';
+import { parseDocumentBuffer, orchestrateDocument } from './server/documentProcessor.js';
+import { periodKey, compareLatestYears, compareFinancialResults } from './server/comparison.js';
+import { AGENTS, agentPayload, buildCsv, renderPdf, safeFilename } from './server/reportExport.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT) || 3000;
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const ALLOWED_EXT = new Set(['.pdf', '.xlsx', '.csv']);
+
+const app = express();
+app.use(cors({ exposedHeaders: ['Content-Disposition', 'X-MarketPulse-Telemetry-Warning'] }));
+app.use(express.json({ limit: '5mb' }));
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES },
+});
+
+function sendDbError(res, err, fallback = 'Database operation failed. Please try again later.') {
+  console.error('API database error:', err);
+  const status = err?.status && Number.isInteger(err.status) ? err.status : 500;
+  res.status(status).json({ detail: status >= 500 ? fallback : err.message || fallback });
+}
+
+function buildWebsiteHelpAnswer(question) {
+  const q = String(question || '').toLowerCase();
+  if (q.includes('upload') || q.includes('file') || q.includes('pdf') || q.includes('csv') || q.includes('xlsx')) {
+    return 'Open Research Workspace, create or select a session, and click "Choose files" to upload PDF, XLSX, or CSV financial reports (up to 25 MB each).';
+  }
+  if (q.includes('compar')) {
+    return 'Go to Company Comparison to compare two companies on matching periods and reporting scopes, or run a Financial Year vs Financial Year comparison.';
+  }
+  if (q.includes('report') || q.includes('export') || q.includes('download')) {
+    return 'Open the Reports tab to preview the Complete PDF report and download PDF, JSON, or CSV exports for any analyzed document.';
+  }
+  if (q.includes('risk') || q.includes('red flag')) {
+    return 'After uploading a document, visit Risk Intelligence to view severity-grouped auditor language findings and quantitative liquidity/leverage checks.';
+  }
+  return (
+    'I am MarketPulse ChartBot. Before uploading a document, I can help with site navigation: ' +
+    'create a session in Research Workspace, upload PDF/XLSX/CSV reports, inspect metrics in Financial Analysis & Financial Health, ' +
+    'review Risk Intelligence, benchmark reports in Company Comparison, and export PDF/JSON/CSV files from Reports. ' +
+    'Once a report is uploaded, select it above to ask questions grounded in its extracted evidence.'
+  );
+}
+
+function buildGroundedFallbackAnswer(execution, question, citedChunks = []) {
+  const q = String(question || '').toLowerCase();
+  const validated = execution?.validated_extraction || execution?.extraction || {};
+  const metrics = validated.metrics || [];
+  const calcs = validated.calculations || [];
+  const findings = execution?.red_flags?.findings || [];
+  const evaluation = execution?.evaluation || {};
+
+  const matchedMetrics = metrics.filter((m) => {
+    const label = String(m.name || '').replace(/_/g, ' ').toLowerCase();
+    return q.includes(label) || label.split(' ').some((w) => w.length > 3 && q.includes(w));
+  });
+  const lines = [`Based on saved analysis for ${execution.filename || 'selected document'}:`];
+
+  if (q.includes('risk') || q.includes('flag') || q.includes('audit') || q.includes('warn')) {
+    if (findings.length) {
+      lines.push(`Red Flag Findings (${findings.length}):`);
+      for (const f of findings.slice(0, 8)) {
+        lines.push(`- [${f.severity || 'Unrated'}] ${f.title || f.code}: ${f.explanation || f.reason || ''}`);
+      }
+    } else {
+      lines.push('No automated red flags were triggered for this document.');
+    }
+  } else if (q.includes('score') || q.includes('evaluat') || q.includes('verdict')) {
+    lines.push(`Evaluation score: ${evaluation.overall_score ?? '—'}/100 (${evaluation.verdict || 'unavailable'}).`);
+  } else {
+    const toShow = matchedMetrics.length ? matchedMetrics : metrics.slice(0, 12);
+    if (toShow.length) {
+      lines.push(matchedMetrics.length ? 'Matching validated metrics:' : 'Key validated metrics:');
+      for (const m of toShow.slice(0, 12)) {
+        const loc = m.page ? `p.${m.page}` : m.sheet ? m.sheet : 'source';
+        lines.push(`- ${m.name}: ${m.value} ${m.currency || ''} ${m.unit || ''} (${m.period || 'period unknown'}, ${m.reporting_scope || 'scope unknown'}) [${loc}]`.replace(/\s+/g, ' '));
+      }
+    } else {
+      lines.push('No validated metrics were extracted from this document.');
+    }
+    if (calcs.length && (q.includes('ratio') || q.includes('margin') || q.includes('debt') || !matchedMetrics.length)) {
+      lines.push('Calculated indicators:');
+      for (const c of calcs.slice(0, 6)) {
+        lines.push(`- ${c.name}: ${c.value} ${c.unit || ''} (${c.period}, formula: ${c.formula})`);
+      }
+    }
+  }
+
+  if (citedChunks.length) {
+    lines.push('', 'Relevant source excerpts:');
+    for (const c of citedChunks.slice(0, 2)) {
+      lines.push(`[${c.id}] (${c.section}): ${c.text.slice(0, 240).replace(/\s+/g, ' ')}…`);
+    }
+  }
+  lines.push('', 'Note: Generated deterministically from saved evidence (no external AI provider key configured).');
+  return lines.join('\n');
+}
+
+// ============================================================
+// Public Health & Auth Client Config
+// ============================================================
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok', message: 'MarketPulse API is running' });
+});
+
+app.get('/api/auth/config', (_req, res) => {
+  res.json(publicFirebaseConfig);
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.json({
+    uid: req.user.uid,
+    email: req.dbUser.email,
+    display_name: req.dbUser.displayName,
+    photo_url: req.dbUser.photoUrl,
+    role: req.dbUser.role,
+  });
+});
+
+// ============================================================
+// Usage & Queue (Authenticated, PostgreSQL-backed)
+// ============================================================
+app.get('/api/usage', requireAuth, async (req, res) => {
+  try {
+    const [usage, providers] = await Promise.all([
+      getUsageStats(null, req.dbUser.id),
+      getProviderUsageStats(req.dbUser.id),
+    ]);
+    res.json({
+      ...usage,
+      providers,
+      provider_configuration: providerConfiguration(),
+    });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/ai/queue', requireAuth, async (req, res) => {
+  try {
+    const requests = await listQueueStateEvents(req.dbUser.id);
+    res.json({ requests });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+// ============================================================
+// Research Sessions CRUD (Authenticated, PostgreSQL-backed)
+// ============================================================
+app.post('/api/sessions', requireAuth, async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) return res.status(422).json({ detail: 'Session name is required.' });
+  try {
+    const item = await createSessionRecord(req.dbUser.id, name, req.body?.description ?? null);
+    res.status(201).json(item);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/sessions', requireAuth, async (req, res) => {
+  try {
+    const list = await listSessionRecords(req.dbUser.id);
+    res.json(list);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/sessions/:sessionId', requireAuth, async (req, res) => {
+  try {
+    const item = await getSessionRecord(req.dbUser.id, req.params.sessionId);
+    if (!item) return res.status(404).json({ detail: 'Research session not found' });
+    res.json(item);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.patch('/api/sessions/:sessionId', requireAuth, async (req, res) => {
+  try {
+    const item = await updateSessionRecord(req.dbUser.id, req.params.sessionId, {
+      name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+      description: req.body?.description !== undefined ? req.body.description : undefined,
+      status: typeof req.body?.status === 'string' ? req.body.status : undefined,
+    });
+    if (!item) return res.status(404).json({ detail: 'Research session not found' });
+    res.json(item);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.delete('/api/sessions/:sessionId', requireAuth, async (req, res) => {
+  try {
+    const deleted = await deleteSessionRecord(req.dbUser.id, req.params.sessionId);
+    if (!deleted) return res.status(404).json({ detail: 'Research session not found' });
+    res.status(204).end();
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+// ============================================================
+// Documents Metadata & Upload Pipeline
+// ============================================================
+app.post('/api/sessions/:sessionId/documents', requireAuth, async (req, res) => {
+  const { sessionId } = req.params;
+  const body = req.body || {};
+  const fileName = String(body.file_name || body.title || '').trim();
+  if (!fileName) return res.status(422).json({ detail: 'file_name is required.' });
+  try {
+    const item = await createDocumentRecord(req.dbUser.id, sessionId, body);
+    if (!item) return res.status(404).json({ detail: 'Research session not found' });
+    res.status(201).json(item);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/sessions/:sessionId/documents', requireAuth, async (req, res) => {
+  try {
+    const list = await listSessionDocumentRecords(req.dbUser.id, req.params.sessionId);
+    if (list === null) return res.status(404).json({ detail: 'Research session not found' });
+    res.json(list);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.delete('/api/documents/:documentId', requireAuth, async (req, res) => {
+  try {
+    const deleted = await deleteDocumentRecord(req.dbUser.id, req.params.documentId);
+    if (!deleted) return res.status(404).json({ detail: 'Document metadata not found' });
+    res.status(204).end();
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/documents/latest/results', requireAuth, async (req, res) => {
+  try {
+    const result = await getLatestExecutionRecord(req.dbUser.id);
+    if (!result) return res.status(404).json({ detail: 'No document execution is available' });
+    res.json(result);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/documents/history', requireAuth, async (req, res) => {
+  try {
+    const items = await listExecutionRecords(req.dbUser.id);
+    const list = items
+      .filter((item) => item?.execution_id)
+      .map((item) => ({
+        execution_id: item.execution_id,
+        filename: item.filename || 'Uploaded document',
+        upload_timestamp: item.upload_timestamp,
+        status: item.status || 'unknown',
+        orchestration_status: item.orchestration_status || 'unknown',
+        evaluation_status: item.evaluation_status || 'unknown',
+      }));
+    res.json({ executions: list, persistence: 'postgresql' });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/documents/:documentId/results', requireAuth, async (req, res) => {
+  try {
+    const result = await getExecutionRecord(req.dbUser.id, req.params.documentId);
+    if (!result) return res.status(404).json({ detail: 'Document execution not found' });
+    res.json(result);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/documents/:executionId/reports/:agent', requireAuth, async (req, res) => {
+  const { executionId, agent } = req.params;
+  if (!AGENTS.has(agent)) return res.status(404).json({ detail: 'Report section not found' });
+  try {
+    const result = await getExecutionRecord(req.dbUser.id, executionId);
+    if (!result) return res.status(404).json({ detail: 'Execution was not found.' });
+    const content = await renderPdf(result, agent);
+    const filename = safeFilename(result, agent, 'pdf');
+    const telemetry = await recordGeneratedReport(req.dbUser.id, executionId, agent, 'pdf', filename, content.length);
+    const inline = req.query.inline === 'true' || req.query.inline === '1';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    if (telemetry && !telemetry.recorded && telemetry.warning) {
+      res.setHeader('X-MarketPulse-Telemetry-Warning', telemetry.warning);
+    }
+    res.send(content);
+  } catch (err) {
+    sendDbError(res, err, 'Could not generate this report from the stored execution.');
+  }
+});
+
+app.get('/api/documents/:executionId/exports/:agent.json', requireAuth, async (req, res) => {
+  const { executionId, agent } = req.params;
+  if (!AGENTS.has(agent)) return res.status(404).json({ detail: 'Report section not found' });
+  try {
+    const result = await getExecutionRecord(req.dbUser.id, executionId);
+    if (!result) return res.status(404).json({ detail: 'Execution was not found.' });
+    const filename = safeFilename(result, agent, 'json');
+    const body = JSON.stringify(agentPayload(result, agent), null, 2);
+    const telemetry = await recordGeneratedReport(req.dbUser.id, executionId, agent, 'json', filename, Buffer.byteLength(body, 'utf8'));
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    if (telemetry && !telemetry.recorded && telemetry.warning) {
+      res.setHeader('X-MarketPulse-Telemetry-Warning', telemetry.warning);
+    }
+    res.send(body);
+  } catch (err) {
+    sendDbError(res, err, 'Could not export JSON from the stored execution.');
+  }
+});
+
+app.get('/api/documents/:executionId/exports/extraction.csv', requireAuth, async (req, res) => {
+  try {
+    const result = await getExecutionRecord(req.dbUser.id, req.params.executionId);
+    if (!result) return res.status(404).json({ detail: 'Execution was not found.' });
+    const filename = safeFilename(result, 'extraction', 'csv');
+    const csv = buildCsv(result);
+    const telemetry = await recordGeneratedReport(req.dbUser.id, req.params.executionId, 'extraction', 'csv', filename, Buffer.byteLength(csv, 'utf8'));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    if (telemetry && !telemetry.recorded && telemetry.warning) {
+      res.setHeader('X-MarketPulse-Telemetry-Warning', telemetry.warning);
+    }
+    res.send(csv);
+  } catch (err) {
+    sendDbError(res, err, 'Could not export CSV from the stored execution.');
+  }
+});
+
+app.post('/api/documents/upload', requireAuth, (req, res, next) => {
+  upload.single('file')(req, res, (err) => {
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ detail: 'File exceeds the 25 MB limit.' });
+    }
+    if (err) return res.status(400).json({ detail: err.message });
+    next();
+  });
+}, async (req, res) => {
+  const started = Date.now();
+  const file = req.file;
+  if (!file) return res.status(400).json({ detail: 'No file was uploaded.' });
+  if (!file.buffer || file.buffer.length === 0) {
+    return res.status(400).json({ detail: 'Uploaded file is empty.' });
+  }
+  const originalName = path.basename(file.originalname || 'document');
+  const ext = path.extname(originalName).toLowerCase();
+  if (!ALLOWED_EXT.has(ext)) {
+    return res.status(400).json({ detail: 'Only PDF, XLSX and CSV files are supported.' });
+  }
+
+  const executionId = `${crypto.randomUUID().replace(/-/g, '')}${ext}`;
+  const uploadedAt = new Date().toISOString();
+  const contentHash = crypto.createHash('sha256').update(file.buffer).digest('hex');
+
+  const sessionId = typeof req.body?.session_id === 'string' && req.body.session_id.trim()
+    ? req.body.session_id.trim()
+    : null;
+
+  try {
+    const cached = await getExecutionByHash(req.dbUser.id, contentHash);
+    if (cached) {
+      await recordCacheEvent(true, cached.execution_id, req.dbUser.id);
+      const durationSec = (Date.now() - started) / 1000;
+      await recordDurationEvent(cached.execution_id, durationSec, req.dbUser.id);
+      const usageStats = await getUsageStats(cached.execution_id, req.dbUser.id);
+      const result = {
+        ...cached,
+        duplicate_upload: true,
+        duplicate_of: cached.execution_id,
+        uploaded_filename: originalName,
+        duplicate_detected_at: uploadedAt,
+        message: 'Identical document content was already processed; saved PostgreSQL analysis outputs were reused without overwriting original metadata.',
+        usage_stats: usageStats,
+        api_usage: usageStats,
+      };
+      return res.json(result);
+    }
+
+    await recordCacheEvent(false, executionId, req.dbUser.id);
+    const extracted = await parseDocumentBuffer(file.buffer, originalName);
+    const pipeline = await orchestrateDocument(extracted, executionId, { userId: req.dbUser.id });
+    const pipelineStatus = pipeline.orchestration_status || 'partial';
+    const durationSec = (Date.now() - started) / 1000;
+    await recordDurationEvent(executionId, durationSec, req.dbUser.id);
+    const usageStats = await getUsageStats(executionId, req.dbUser.id);
+
+    const result = {
+      status: pipelineStatus === 'success' ? 'success' : pipelineStatus === 'partial' ? 'partial' : 'failed',
+      message: pipelineStatus === 'success'
+        ? 'Document uploaded; processing completed and saved to PostgreSQL.'
+        : 'Document uploaded; processing returned partial results and saved to PostgreSQL.',
+      execution_id: executionId,
+      session_id: sessionId,
+      filename: originalName,
+      report_status: 'available',
+      report: { status: 'available', formats: ['pdf', 'json', 'csv'] },
+      upload_timestamp: uploadedAt,
+      file_type: extracted.file_type,
+      character_count: extracted.character_count,
+      document_processing_status: 'success',
+      saved_file: executionId,
+      content_preview: extracted.content.slice(0, 3000),
+      semantic_content_preview: extracted.semantic_content.slice(0, 3000),
+      pages: extracted.pages,
+      sheets: extracted.sheets,
+      tables: extracted.tables,
+      table_count: extracted.table_count,
+      document_metadata: extracted.document_metadata,
+      document_warnings: extracted.warnings,
+      ...pipeline,
+      analysis_note: 'Analysis is consolidated from source-backed extraction, red-flag findings, and persistent PostgreSQL pgvector hybrid retrieval context.',
+      vector_database: 'postgresql_pgvector',
+      persistence: 'postgresql',
+      source_info: [
+        {
+          filename: originalName,
+          pages: extracted.pages.map((p) => p.page),
+          sheets: extracted.sheets.map((s) => s.sheet_name),
+        },
+      ],
+      usage_stats: usageStats,
+      api_usage: usageStats,
+    };
+
+    await saveExecutionRecord(req.dbUser.id, executionId, result, contentHash, sessionId);
+    res.json(result);
+  } catch (err) {
+    console.error('Document upload processing failed:', err.message);
+    res.status(err.message?.includes('Database') ? 500 : 422).json({
+      detail: err.message?.includes('Database')
+        ? 'Database operation failed while saving this document analysis.'
+        : `Could not process this document: ${err.message}`,
+    });
+  }
+});
+
+// ============================================================
+// Comparison Routes (Authenticated, PostgreSQL-backed)
+// ============================================================
+function eligibleFromExecution(result) {
+  const metrics = result?.validated_extraction?.metrics;
+  if (!Array.isArray(metrics) || !metrics.length) return null;
+  const meta = result.document_metadata || {};
+  const company = meta.company_name || meta.company || result.company_name || result.company || null;
+  const periods = [...new Set(metrics.map((m) => String(m.period || '')).filter(Boolean))]
+    .sort((a, b) => {
+      const ka = periodKey(a) || [-1, -1];
+      const kb = periodKey(b) || [-1, -1];
+      if (ka[0] !== kb[0]) return ka[0] - kb[0];
+      return ka[1] - kb[1];
+    });
+  const scopes = [...new Set(metrics.map((m) => m.reporting_scope).filter((s) => s === 'standalone' || s === 'consolidated'))].sort();
+  return {
+    document_id: result.execution_id,
+    filename: result.filename || 'Uploaded document',
+    company_name: company ? String(company).trim() : null,
+    company_identity_source: company ? 'document_metadata' : null,
+    periods,
+    scopes,
+    metric_count: metrics.length,
+    validation_status: result.validation_status || 'unknown',
+    orchestration_status: result.orchestration_status || result.status || 'unknown',
+  };
+}
+
+app.get('/api/comparison/documents', requireAuth, async (req, res) => {
+  try {
+    const items = await listExecutionRecords(req.dbUser.id);
+    const docs = items.map(eligibleFromExecution).filter((item) => item?.document_id);
+    res.json({ documents: docs, persistence: 'postgresql' });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/comparison/year-over-year/:executionId', requireAuth, async (req, res) => {
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, req.params.executionId);
+    if (!execution) return res.status(404).json({ detail: 'This analysis execution is not available.' });
+    const result = compareLatestYears(execution);
+    result.comparison_kind = 'year_over_year';
+    const stableId = crypto.createHash('sha256').update(`yoy:${req.dbUser.id}:${req.params.executionId}`).digest('hex');
+    result.configuration = { execution_id: req.params.executionId, method: 'deterministic_latest_two_validated_periods' };
+    result.comparison_id = await saveComparisonRecord(req.dbUser.id, result, stableId);
+    res.json(result);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.post('/api/comparison/compare', requireAuth, async (req, res) => {
+  const p = req.body || {};
+  const mode = p.mode === 'periods' ? 'periods' : 'companies';
+  if (!p.left_document_id) return res.status(422).json({ detail: 'left_document_id is required.' });
+  try {
+    const leftResult = await getExecutionRecord(req.dbUser.id, String(p.left_document_id));
+    if (!leftResult) return res.status(404).json({ detail: 'The first document result was not found.' });
+    let rightResult = null;
+    if (p.right_document_id) {
+      rightResult = await getExecutionRecord(req.dbUser.id, String(p.right_document_id));
+      if (!rightResult) return res.status(404).json({ detail: 'The second document result was not found.' });
+    }
+    if (mode === 'companies' && (!rightResult || p.left_document_id === p.right_document_id)) {
+      return res.status(422).json({ detail: 'Company comparison requires two different documents.' });
+    }
+    if (mode === 'companies' && !p.period) {
+      return res.status(422).json({ detail: 'Company comparison requires a shared reporting period.' });
+    }
+    if (mode === 'periods' && (!p.previous_period || !p.current_period || p.previous_period === p.current_period)) {
+      return res.status(422).json({ detail: 'Period comparison requires two different reporting periods.' });
+    }
+
+    const leftEligible = eligibleFromExecution(leftResult);
+    const rightEligible = rightResult ? eligibleFromExecution(rightResult) : null;
+    const leftName = (p.left_company_name || leftEligible?.company_name || '').trim();
+    const rightName = (p.right_company_name || rightEligible?.company_name || leftName).trim();
+
+    const result = compareFinancialResults({
+      mode,
+      left: {
+        execution_id: leftResult.execution_id,
+        label: leftResult.filename || 'Uploaded document',
+        identity: {
+          company_name: leftName,
+          human_confirmed: Boolean(p.confirm_company_identity || leftEligible?.company_name),
+          source: leftEligible?.company_name ? 'document_metadata' : 'user_attestation',
+        },
+        result: { validated_extraction: leftResult.validated_extraction || {} },
+      },
+      right: rightResult
+        ? {
+            execution_id: rightResult.execution_id,
+            label: rightResult.filename || 'Uploaded document',
+            identity: {
+              company_name: rightName,
+              human_confirmed: Boolean(p.confirm_company_identity || rightEligible?.company_name),
+              source: rightEligible?.company_name ? 'document_metadata' : 'user_attestation',
+            },
+            result: { validated_extraction: rightResult.validated_extraction || {} },
+          }
+        : null,
+      period: p.period || null,
+      previousPeriod: p.previous_period || null,
+      currentPeriod: p.current_period || null,
+      scope: p.scope || null,
+    });
+
+    const comparisonId = await saveComparisonRecord(req.dbUser.id, {
+      ...result,
+      comparison_kind: 'peer',
+      document_ids: [p.left_document_id, ...(p.right_document_id ? [p.right_document_id] : [])],
+      configuration: p,
+    });
+    result.comparison_id = comparisonId;
+    res.json(result);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/comparison/results', requireAuth, async (req, res) => {
+  const kind = req.query.kind ? String(req.query.kind) : null;
+  if (kind && !['peer', 'year_over_year'].includes(kind)) {
+    return res.status(400).json({ detail: 'Comparison kind must be peer or year_over_year.' });
+  }
+  try {
+    const comparisons = await listComparisonRecords(req.dbUser.id, { comparisonKind: kind, limit: req.query.limit });
+    res.json({ comparisons, persistence: 'postgresql' });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/comparison/results/:comparisonId', requireAuth, async (req, res) => {
+  try {
+    const result = await getComparisonRecord(req.dbUser.id, req.params.comparisonId);
+    if (!result) return res.status(404).json({ detail: 'Comparison result is not available.' });
+    res.json(result);
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/comparison/results/:comparisonId/evidence', requireAuth, async (req, res) => {
+  try {
+    const result = await getComparisonRecord(req.dbUser.id, req.params.comparisonId);
+    if (!result) return res.status(404).json({ detail: 'Comparison result is not available.' });
+    res.json({
+      comparison_id: req.params.comparisonId,
+      evidence: (result.comparisons || []).map((row) => ({
+        metric: row.metric,
+        status: row.status,
+        left: row.left,
+        right: row.right,
+      })),
+    });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+// ============================================================
+// AI Analysis & ChartBot (Authenticated)
+// ============================================================
+app.post('/api/ai/analyze', requireAuth, async (req, res) => {
+  const text = String(req.body?.text || '').trim();
+  if (text.length < 10) return res.status(422).json({ detail: 'Please provide at least 10 characters of text.' });
+  try {
+    const response = await complete(null, 'analysis', {
+      messages: [
+        { role: 'system', content: 'Analyze the supplied financial text concisely using only stated facts.' },
+        { role: 'user', content: text.slice(0, 20000) },
+      ],
+      temperature: 0.2,
+      maxCompletionTokens: 1000,
+      userId: req.dbUser.id,
+    });
+    res.json({ status: 'success', analysis: response.text, provider: response.provider });
+  } catch (err) {
+    if (err instanceof AIRoutingError) {
+      return res.status(503).json({ detail: 'AI analysis is unavailable. Configure GROQ_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY.' });
+    }
+    res.status(502).json({ detail: 'AI analysis failed across the configured provider route.' });
+  }
+});
+
+app.post('/api/ai/chat', requireAuth, async (req, res) => {
+  const question = String(req.body?.question || '').trim();
+  const executionId = req.body?.execution_id ? String(req.body.execution_id) : null;
+  if (question.length < 2) return res.status(422).json({ detail: 'Question must be at least 2 characters.' });
+
+  if (executionId) {
+    try {
+      const execution = await getExecutionRecord(req.dbUser.id, executionId);
+      if (!execution) return res.status(404).json({ detail: 'The selected analysis was not found.' });
+      if (hasConfiguredProvider()) {
+        try {
+          const evidence = {
+            document: { execution_id: execution.execution_id, filename: execution.filename },
+            validated_metrics: (execution.validated_extraction?.metrics || []).slice(0, 120),
+            calculations: (execution.validated_extraction?.calculations || []).slice(0, 60),
+            red_flags: (execution.red_flags?.findings || []).slice(0, 40),
+            evaluation: execution.evaluation || {},
+            analysis: String(execution.analysis || '').slice(0, 8000),
+          };
+          const response = await complete(executionId, 'analysis', {
+            messages: [
+              {
+                role: 'system',
+                content: 'You are MarketPulse ChartBot. Answer only from the supplied saved execution JSON. Never invent figures. Include period, scope, and source page/sheet when available. This is financial information, not investment advice.',
+              },
+              { role: 'user', content: `${JSON.stringify(evidence)}\n\nUser question: ${question}` },
+            ],
+            temperature: 0.2,
+            maxCompletionTokens: 1200,
+            userId: req.dbUser.id,
+          });
+          return res.json({
+            status: 'success',
+            answer: response.text,
+            execution_id: executionId,
+            source_mode: 'saved_execution',
+            provider: response.provider,
+          });
+        } catch {
+          // Fallback to deterministic evidence answer
+        }
+      }
+      return res.json({
+        status: 'success',
+        answer: buildGroundedFallbackAnswer(execution, question),
+        execution_id: executionId,
+        source_mode: 'saved_execution',
+        provider: 'deterministic_evidence',
+      });
+    } catch (err) {
+      return sendDbError(res, err);
+    }
+  }
+
+  if (hasConfiguredProvider()) {
+    try {
+      const response = await complete(null, 'help', {
+        messages: [
+          {
+            role: 'system',
+            content: 'You are MarketPulse ChartBot, the help assistant for the MarketPulse website. Explain navigation, PDF/XLSX/CSV uploads, sessions, analysis, comparison, and report downloads.',
+          },
+          { role: 'user', content: question },
+        ],
+        temperature: 0.2,
+        maxCompletionTokens: 800,
+        userId: req.dbUser.id,
+      });
+      return res.json({
+        status: 'success',
+        answer: response.text,
+        execution_id: null,
+        source_mode: 'website_help',
+        provider: response.provider,
+      });
+    } catch {
+      // Fallback to built-in website help
+    }
+  }
+  res.json({
+    status: 'success',
+    answer: buildWebsiteHelpAnswer(question),
+    execution_id: null,
+    source_mode: 'website_help',
+    provider: 'built_in_help',
+  });
+});
+
+// ============================================================
+// Research Chat (RAG + Persistent PostgreSQL History)
+// ============================================================
+async function generateResearchAnswer(userId, executionId, question, history) {
+  const execution = await getExecutionRecord(userId, executionId);
+  if (!execution) {
+    const err = new Error('Selected document analysis was not found.');
+    err.status = 404;
+    throw err;
+  }
+  const searchOut = await vectorStore.search(question, {
+    userId,
+    filters: { document_id: executionId },
+    topK: 6,
+    mode: 'hybrid',
+  });
+  const chunks = searchOut.results || [];
+  const citedChunks = chunks.map((chunk, i) => ({
+    id: `S${i + 1}`,
+    source: chunk.source || execution.filename || 'Uploaded document',
+    section: chunk.section || 'Document',
+    section_heading: chunk.section_heading || '',
+    section_type: chunk.section_type || 'general',
+    page: chunk.page ?? null,
+    sheet: chunk.sheet ?? null,
+    reporting_scope: chunk.reporting_scope || 'unknown',
+    score: chunk.score,
+    cosine_similarity: chunk.cosine_similarity,
+    bm25_score: chunk.bm25_score,
+    text: chunk.text || '',
+  }));
+
+  let answer = '';
+  let provider = 'deterministic_evidence';
+
+  if (hasConfiguredProvider()) {
+    try {
+      const messages = [
+        {
+          role: 'system',
+          content: 'You are MarketPulse, an evidence-grounded financial research assistant. Answer using ONLY the supplied validated financial analysis and retrieved passages. Cite passages as [S1], etc. Include page numbers and standalone/consolidated scope. Never invent numbers.',
+        },
+        ...history.slice(-10).map((m) => ({ role: m.role, content: String(m.content || '').slice(0, 4000) })),
+        {
+          role: 'user',
+          content: JSON.stringify({
+            saved_financial_analysis: {
+              document: { execution_id: execution.execution_id, filename: execution.filename },
+              validated_metrics: (execution.validated_extraction?.metrics || []).slice(0, 120),
+              calculations: (execution.validated_extraction?.calculations || []).slice(0, 60),
+              red_flags: (execution.red_flags?.findings || []).slice(0, 40),
+            },
+            retrieved_source_passages: citedChunks,
+            question,
+          }),
+        },
+      ];
+      const response = await complete(executionId, 'research', {
+        messages,
+        temperature: 0.1,
+        maxCompletionTokens: 1500,
+        userId,
+      });
+      answer = response.text;
+      provider = response.provider;
+    } catch {
+      answer = buildGroundedFallbackAnswer(execution, question, citedChunks);
+    }
+  } else {
+    answer = buildGroundedFallbackAnswer(execution, question, citedChunks);
+  }
+
+  return {
+    status: 'success',
+    agent: 'research',
+    execution_id: executionId,
+    provider,
+    answer,
+    citations: citedChunks.map((c) => ({
+      id: c.id,
+      source: c.source,
+      section: c.section,
+      page: c.page,
+      sheet: c.sheet,
+      section_type: c.section_type,
+      reporting_scope: c.reporting_scope,
+      score: c.score,
+      cosine_similarity: c.cosine_similarity,
+    })),
+    rag: {
+      status: citedChunks.length ? 'success' : 'unavailable_or_no_matches',
+      retrieval_mode: searchOut.retrieval_mode,
+      vector_used: searchOut.vector_used,
+      semantic_search_active: Boolean(searchOut.semantic_search_active),
+      embedding_status: searchOut.embedding_status || null,
+      embedding_error: searchOut.embedding_error || null,
+      embedding_model: searchOut.embedding_model,
+      retrieved_chunks: citedChunks.length,
+      persistence: 'postgresql_pgvector',
+    },
+    source_execution: { filename: execution.filename, execution_id: executionId },
+  };
+}
+
+app.get('/api/rag/stats', requireAuth, async (req, res) => {
+  try {
+    const stats = await vectorStore.stats(req.dbUser.id);
+    res.json(stats);
+  } catch (err) {
+    sendDbError(res, err, 'Failed to read RAG statistics.');
+  }
+});
+
+app.post('/api/research/search', requireAuth, async (req, res) => {
+  const query = String(req.body?.query || '').trim();
+  if (query.length < 2) return res.status(422).json({ detail: 'Query must be at least 2 characters.' });
+  const filters = req.body?.filters && typeof req.body.filters === 'object' ? req.body.filters : {};
+  const topK = Math.max(1, Math.min(Number(req.body?.top_k) || 6, 30));
+  const mode = ['hybrid', 'vector', 'bm25'].includes(req.body?.mode) ? req.body.mode : 'hybrid';
+  try {
+    const targetDocId = filters.document_id || filters.execution_id;
+    if (targetDocId) {
+      const owned = await getExecutionRecord(req.dbUser.id, String(targetDocId));
+      if (!owned) return res.status(404).json({ detail: 'Selected document analysis was not found.' });
+    }
+    const out = await vectorStore.search(query, {
+      userId: req.dbUser.id,
+      filters,
+      topK,
+      mode,
+    });
+    res.json({ status: 'success', query, ...out });
+  } catch (err) {
+    sendDbError(res, err, 'Search failed.');
+  }
+});
+
+app.post('/api/research/evaluate', requireAuth, async (req, res) => {
+  const testCases = req.body?.test_cases;
+  if (!Array.isArray(testCases) || !testCases.length) {
+    return res.status(422).json({ detail: 'test_cases must be a non-empty array.' });
+  }
+  const topK = Math.max(1, Math.min(Number(req.body?.top_k) || 5, 20));
+  const mode = ['hybrid', 'vector', 'bm25'].includes(req.body?.mode) ? req.body.mode : 'hybrid';
+  try {
+    const checkedIds = new Set();
+    for (const tc of testCases) {
+      const targetDocId = tc?.filters?.document_id || tc?.filters?.execution_id;
+      if (targetDocId) {
+        const idStr = String(targetDocId);
+        if (!checkedIds.has(idStr)) {
+          const owned = await getExecutionRecord(req.dbUser.id, idStr);
+          if (!owned) return res.status(404).json({ detail: 'One or more referenced documents were not found.' });
+          checkedIds.add(idStr);
+        }
+      }
+    }
+    const report = await evaluateRetrieval(testCases, {
+      userId: req.dbUser.id,
+      topK,
+      mode,
+    });
+    res.json(report);
+  } catch (err) {
+    sendDbError(res, err, 'Evaluation failed.');
+  }
+});
+
+app.post('/api/research/ask', requireAuth, async (req, res) => {
+  const { execution_id, question } = req.body || {};
+  if (!execution_id || !question) return res.status(422).json({ detail: 'execution_id and question are required.' });
+  try {
+    res.json(await generateResearchAnswer(req.dbUser.id, String(execution_id), String(question), []));
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/research/chat/history/:executionId', requireAuth, async (req, res) => {
+  const { executionId } = req.params;
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, executionId);
+    if (!execution) return res.status(404).json({ detail: 'Selected document analysis was not found.' });
+    const messages = await getChatHistoryMessages(req.dbUser.id, executionId);
+    res.json({ execution_id: executionId, messages, persistence: 'postgresql' });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.delete('/api/research/chat/history/:executionId', requireAuth, async (req, res) => {
+  try {
+    await clearChatHistoryMessages(req.dbUser.id, req.params.executionId);
+    res.json({ status: 'success', execution_id: req.params.executionId, messages: [] });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.post('/api/research/chat', requireAuth, async (req, res) => {
+  const { execution_id, question } = req.body || {};
+  if (!execution_id || !String(question || '').trim()) {
+    return res.status(422).json({ detail: 'execution_id and question are required.' });
+  }
+  const execId = String(execution_id);
+  const q = String(question).trim();
+  try {
+    const history = await getChatHistoryMessages(req.dbUser.id, execId);
+    const result = await generateResearchAnswer(req.dbUser.id, execId, q, history);
+    const updated = await appendChatTurn(
+      req.dbUser.id,
+      execId,
+      q,
+      result.answer,
+      result.provider,
+      result.citations || [],
+    );
+    res.json({ ...result, messages: updated, persistence: 'postgresql' });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+// ============================================================
+// Reports & Agent Status (Authenticated, PostgreSQL-backed)
+// ============================================================
+app.get('/api/reports', requireAuth, async (req, res) => {
+  const limit = Math.max(1, Math.min(Number(req.query.limit) || 50, 200));
+  try {
+    const items = await listExecutionRecords(req.dbUser.id, limit);
+    const reports = items.map((x) => ({
+      execution_id: x.execution_id,
+      filename: x.filename,
+      upload_timestamp: x.upload_timestamp,
+      status: x.orchestration_status || x.status,
+    }));
+    res.json({ reports, count: reports.length, persistence: 'postgresql' });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/reports/:executionId', requireAuth, async (req, res) => {
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, req.params.executionId);
+    if (!execution) return res.status(404).json({ detail: 'Report execution was not found.' });
+    const sections = {};
+    for (const name of ['extraction', 'validation', 'red_flag', 'evaluation']) {
+      try {
+        sections[name] = name === 'evaluation' ? execution.evaluation : agentPayload(execution, name);
+      } catch {
+        sections[name] = null;
+      }
+    }
+    res.json({
+      execution_id: req.params.executionId,
+      filename: execution.filename,
+      orchestration_status: execution.orchestration_status,
+      sections,
+    });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.post('/api/reports/generate', requireAuth, async (req, res) => {
+  const { execution_id, sections: requested = ['extraction', 'validation', 'red_flag', 'evaluation'] } = req.body || {};
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, String(execution_id || ''));
+    if (!execution) return res.status(404).json({ detail: 'Report execution was not found.' });
+    const out = {};
+    for (const name of requested) {
+      if (name === 'analysis') out[name] = { content: execution.analysis || 'No narrative analysis is stored.' };
+      else if (name === 'evaluation') out[name] = execution.evaluation || null;
+      else {
+        try {
+          out[name] = agentPayload(execution, name === 'red_flags' ? 'red_flag' : name);
+        } catch {
+          out[name] = null;
+        }
+      }
+    }
+    res.json({
+      status: 'success',
+      execution_id,
+      filename: execution.filename,
+      sections: out,
+      note: 'This assembles stored agent results; it does not invent missing sections.',
+    });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/reports/:executionId/pdf', requireAuth, async (req, res) => {
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, req.params.executionId);
+    if (!execution) return res.status(404).json({ detail: 'Report execution was not found.' });
+    const content = await renderPdf(execution, 'complete');
+    const filename = `marketpulse-${req.params.executionId.slice(0, 12)}-report.pdf`;
+    const telemetry = await recordGeneratedReport(req.dbUser.id, req.params.executionId, 'complete', 'pdf', filename, content.length);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    if (telemetry && !telemetry.recorded && telemetry.warning) {
+      res.setHeader('X-MarketPulse-Telemetry-Warning', telemetry.warning);
+    }
+    res.send(content);
+  } catch (err) {
+    sendDbError(res, err, 'PDF export failed.');
+  }
+});
+
+app.get('/api/agents/status', requireAuth, async (req, res) => {
+  try {
+    const [latest, queue] = await Promise.all([
+      getLatestExecutionRecord(req.dbUser.id),
+      listQueueStateEvents(req.dbUser.id),
+    ]);
+    const item = latest || {};
+    res.json({
+      agents: {
+        document_intelligence: item.document_agent?.status || 'idle_or_not_run',
+        extraction: item.extraction_status || 'idle_or_not_run',
+        validation: item.validation_status || 'idle_or_not_run',
+        financial_analysis: item.financial_analysis_status || 'idle_or_not_run',
+        risk_analysis: item.red_flag_status || 'idle_or_not_run',
+        red_flag: item.red_flag_status || 'idle_or_not_run',
+        evidence_verification: item.evidence_verification?.status || 'idle_or_not_run',
+        evaluation: item.evaluation_status || 'idle_or_not_run',
+        synthesis: item.synthesis ? 'success' : 'idle_or_not_run',
+        comparison: item.comparison_status || 'idle_or_not_run',
+        research: item.rag_status || 'idle_or_not_run',
+        report: item.report_status || 'idle_or_not_run',
+      },
+      agent_trace: item.agent_trace || [],
+      latest_execution_id: item.execution_id || null,
+      providers: providerConfiguration(),
+      queue,
+    });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+app.get('/api/agents/status/:executionId', requireAuth, async (req, res) => {
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, req.params.executionId);
+    if (!execution) return res.status(404).json({ detail: 'Execution was not found.' });
+    res.json({
+      execution_id: req.params.executionId,
+      orchestration_status: execution.orchestration_status,
+      agent_trace: execution.agent_trace || [],
+      agents: {
+        document_intelligence: execution.document_agent?.status || 'not_run',
+        extraction: execution.extraction_status || 'not_run',
+        validation: execution.validation_status || 'not_run',
+        financial_analysis: execution.financial_analysis_status || 'not_run',
+        risk_analysis: execution.red_flag_status || 'not_run',
+        red_flag: execution.red_flag_status || 'not_run',
+        evidence_verification: execution.evidence_verification?.status || 'not_run',
+        evaluation: execution.evaluation_status || 'not_run',
+        synthesis: execution.synthesis ? 'success' : 'not_run',
+        comparison: execution.comparison_status || 'not_run',
+        research: execution.rag_status || 'not_run',
+        report: execution.report_status || 'not_run',
+      },
+    });
+  } catch (err) {
+    sendDbError(res, err);
+  }
+});
+
+// ============================================================
+// Serve Static Frontend
+// ============================================================
+const frontendDir = path.join(__dirname, 'frontend');
+app.use(express.static(frontendDir));
+
+app.get('*', (req, res) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ detail: 'API endpoint not found' });
+  }
+  res.sendFile(path.join(frontendDir, 'index.html'));
+});
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`MarketPulse server listening on http://0.0.0.0:${PORT}`);
+});

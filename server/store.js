@@ -1,0 +1,33 @@
+// PostgreSQL persistence bridge replacing the former in-memory Maps and arrays.
+// All application data is persisted in Cloud SQL for PostgreSQL via Drizzle ORM.
+// There is intentionally NO silent in-memory fallback.
+export {
+  upsertCompany,
+  createSessionRecord,
+  listSessionRecords,
+  getSessionRecord,
+  updateSessionRecord,
+  deleteSessionRecord,
+  createDocumentRecord,
+  listSessionDocumentRecords,
+  deleteDocumentRecord,
+  saveExecutionRecord,
+  getExecutionRecord,
+  getLatestExecutionRecord,
+  listExecutionRecords,
+  getExecutionByHash,
+  saveComparisonRecord,
+  getComparisonRecord,
+  listComparisonRecords,
+  getChatHistoryMessages,
+  appendChatTurn,
+  clearChatHistoryMessages,
+  recordGeneratedReport,
+  recordCacheEvent,
+  recordDurationEvent,
+  recordProviderCallEvent,
+  recordQueueStateEvent,
+  getUsageStats,
+  getProviderUsageStats,
+  listQueueStateEvents,
+} from '../src/db/repository.ts';

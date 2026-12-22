@@ -1,0 +1,7 @@
+{
+  "name": "MarketPulse | Financial Intelligence",
+  "description": "Source-grounded financial research workspace for uploading reports, extracting validated metrics, screening risks, comparing companies, and generating reports.",
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
