@@ -1,0 +1,190 @@
+﻿/* workspace.css — Research Workspace: sidebar, sessions, documents */
+
+/* ── WORKSPACE LAYOUT ─────────────────────────────────────────────────────── */
+.workspace-layout {
+  display: grid;
+  grid-template-columns: var(--sidebar-width) 1fr;
+  height: calc(100vh - var(--nav-height));
+  overflow: hidden;
+}
+
+/* ── SIDEBAR ──────────────────────────────────────────────────────────────── */
+.ws-sidebar {
+  background: var(--color-navy);
+  display: flex; flex-direction: column;
+  border-right: 1px solid rgba(255,255,255,.08);
+  overflow: hidden;
+}
+
+.ws-sidebar-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: var(--space-4) var(--space-4) var(--space-3);
+  border-bottom: 1px solid rgba(255,255,255,.08);
+}
+.ws-sidebar-title {
+  font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .8px; color: rgba(255,255,255,.5);
+}
+
+.ws-search-wrap {
+  position: relative; padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid rgba(255,255,255,.06);
+}
+.ws-search-icon {
+  position: absolute; left: 22px; top: 50%; transform: translateY(-50%);
+  width: 15px; height: 15px; color: rgba(255,255,255,.35); pointer-events: none;
+}
+.ws-search-input {
+  width: 100%; padding: 7px var(--space-3) 7px 34px;
+  background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.12);
+  border-radius: var(--radius-md); color: #fff; font-size: var(--text-sm);
+  outline: none; transition: background .15s, border-color .15s;
+}
+.ws-search-input::placeholder { color: rgba(255,255,255,.35); }
+.ws-search-input:focus { background: rgba(255,255,255,.12); border-color: var(--color-primary); }
+
+.ws-session-list {
+  flex: 1; overflow-y: auto; padding: var(--space-2) var(--space-2);
+}
+.ws-session-list::-webkit-scrollbar { width: 4px; }
+.ws-session-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,.15); }
+
+/* ── SESSION CARDS ────────────────────────────────────────────────────────── */
+.session-card {
+  display: flex; align-items: center;
+  padding: var(--space-3) var(--space-3);
+  border-radius: var(--radius-md); cursor: pointer;
+  transition: background .12s; margin-bottom: 2px;
+  position: relative; border-left: 3px solid transparent;
+}
+.session-card:hover { background: rgba(255,255,255,.07); }
+.session-card--active {
+  background: rgba(21,94,239,.2) !important;
+  border-left-color: var(--color-primary);
+}
+
+.session-card-body { flex: 1; min-width: 0; }
+.session-card-name {
+  font-size: var(--text-sm); font-weight: 500; color: #fff;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  margin-bottom: 2px;
+}
+.session-card--active .session-card-name { color: #fff; }
+.session-card-meta {
+  display: flex; gap: var(--space-2);
+  font-size: 11px; color: rgba(255,255,255,.4);
+}
+
+.session-menu-btn {
+  width: 26px; height: 26px; border-radius: var(--radius-sm);
+  display: flex; align-items: center; justify-content: center;
+  color: rgba(255,255,255,.35); flex-shrink: 0;
+  transition: background .12s, color .12s; opacity: 0;
+}
+.session-card:hover .session-menu-btn { opacity: 1; }
+.session-menu-btn:hover { background: rgba(255,255,255,.12); color: #fff; }
+.session-menu-btn svg { width: 14px; height: 14px; }
+
+/* ── WORKSPACE MAIN ───────────────────────────────────────────────────────── */
+.ws-main {
+  overflow-y: auto; background: var(--color-bg);
+  display: flex; flex-direction: column;
+}
+
+/* ── WELCOME PANEL ────────────────────────────────────────────────────────── */
+.welcome-panel {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: var(--space-12); text-align: center; gap: var(--space-5);
+}
+.welcome-icon {
+  width: 80px; height: 80px; border-radius: 50%;
+  background: var(--color-primary-light);
+  display: flex; align-items: center; justify-content: center;
+}
+.welcome-icon svg { width: 36px; height: 36px; color: var(--color-primary); }
+.welcome-title { font-size: var(--text-2xl); font-weight: 700; color: var(--color-text-primary); }
+.welcome-text { font-size: var(--text-sm); color: var(--color-text-secondary); max-width: 400px; line-height: 1.7; }
+
+/* ── SESSION VIEW ─────────────────────────────────────────────────────────── */
+.session-view { display: flex; flex-direction: column; flex: 1; }
+
+.session-view-header {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  padding: var(--space-6) var(--space-8) var(--space-5);
+  background: var(--color-white); border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+.svh-left { display: flex; flex-direction: column; gap: var(--space-1); }
+.svh-name { font-size: var(--text-xl); font-weight: 700; color: var(--color-text-primary); }
+.svh-meta { font-size: var(--text-sm); color: var(--color-text-secondary); display: flex; align-items: center; gap: var(--space-2); }
+
+.doc-count-badge {
+  display: inline-block; padding: 2px 10px; border-radius: 999px;
+  background: var(--color-primary-light); color: var(--color-primary);
+  font-size: var(--text-xs); font-weight: 600;
+}
+
+/* ── DOCUMENT TABLE ───────────────────────────────────────────────────────── */
+.doc-table-wrap {
+  flex: 1; overflow: auto;
+  padding: var(--space-6) var(--space-8);
+}
+.doc-table {
+  width: 100%; border-collapse: collapse; font-size: var(--text-sm);
+  background: var(--color-white); border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg); overflow: hidden; box-shadow: var(--shadow-sm);
+}
+.doc-table thead tr {
+  background: var(--color-bg); border-bottom: 1px solid var(--color-border);
+}
+.doc-table th {
+  text-align: left; padding: var(--space-3) var(--space-4);
+  font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .5px; color: var(--color-text-secondary); white-space: nowrap;
+}
+.doc-table tbody tr { border-bottom: 1px solid var(--color-border-light); transition: background .1s; }
+.doc-table tbody tr:last-child { border-bottom: none; }
+.doc-table tbody tr:hover { background: var(--color-bg); }
+.doc-table td { padding: var(--space-3) var(--space-4); vertical-align: middle; }
+
+.doc-col-file { min-width: 160px; max-width: 200px; }
+.doc-col-title { min-width: 150px; }
+.doc-col-company { min-width: 120px; }
+.doc-col-type { white-space: nowrap; }
+.doc-col-period { white-space: nowrap; }
+.doc-col-size { white-space: nowrap; }
+.doc-col-added { white-space: nowrap; }
+.doc-col-actions { text-align: center; width: 60px; }
+
+.doc-file-info { display: flex; align-items: center; gap: var(--space-2); }
+.doc-file-icon {
+  width: 28px; height: 28px; border-radius: var(--radius-sm);
+  display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.doc-file-icon svg { width: 14px; height: 14px; }
+.icon-pdf  { background: #FEF2F2; color: #DC2626; }
+.icon-sheet{ background: #F0FDF4; color: #16A34A; }
+.icon-doc  { background: #EEF4FF; color: #155EEF; }
+.icon-file { background: var(--color-bg); color: var(--color-text-muted); }
+.doc-file-name {
+  font-size: var(--text-xs); color: var(--color-text-secondary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px;
+}
+
+/* ── DOCUMENT EMPTY STATE ─────────────────────────────────────────────────── */
+.doc-empty-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: var(--space-12) var(--space-8); text-align: center; gap: var(--space-4);
+  flex: 1; min-height: 320px;
+  margin: var(--space-6) var(--space-8);
+  background: var(--color-white); border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-sm);
+}
+.doc-empty-icon {
+  width: 64px; height: 64px; border-radius: 50%;
+  background: var(--color-bg);
+  display: flex; align-items: center; justify-content: center;
+}
+.doc-empty-icon svg { width: 28px; height: 28px; color: var(--color-text-muted); }
+.doc-empty-title { font-size: var(--text-lg); font-weight: 600; color: var(--color-text-primary); }
+.doc-empty-text { font-size: var(--text-sm); color: var(--color-text-secondary); max-width: 320px; line-height: 1.6; }

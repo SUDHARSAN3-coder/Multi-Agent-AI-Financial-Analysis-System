@@ -1,0 +1,33 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/uploads/
+database/*.db
+database/*.db-*
+*.sqlite
+*.sqlite3
+
+# Temporary installation caches
+pip-cache/
+pip-temp/
+
+# Old project backups
+backend_backup*/
+frontend_backup*/
+
+# Local databases and private documents
+*.db
+*.sqlite
+*.sqlite3
+*.pdf
+
+# Python and development caches
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/

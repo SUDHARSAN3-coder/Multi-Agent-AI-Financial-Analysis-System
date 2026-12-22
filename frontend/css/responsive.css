@@ -1,0 +1,131 @@
+﻿/* responsive.css — breakpoints and mobile layout */
+
+/* ── TABLET (≤ 1100px) ────────────────────────────────────────────────────── */
+@media (max-width: 1100px) {
+  .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+  .agents-grid { grid-template-columns: repeat(2, 1fr); }
+  .overview-grid { grid-template-columns: 1fr; }
+  .ph-chart-area { grid-template-columns: 1fr; }
+  .ph-reports-layout { grid-template-columns: 220px 1fr; }
+
+  .page-overview,
+  .page-placeholder,
+  .page-ai-agents { padding: var(--space-6) var(--space-6); }
+}
+
+@media (max-width: 1024px) {
+  :root { --sidebar-width: 240px; }
+  .nav-links { gap: 0; }
+  .nav-link { padding: 6px var(--space-2); font-size: 12px; }
+}
+
+/* ── TABLET PORTRAIT / LARGE MOBILE (≤ 768px) ────────────────────────────── */
+@media (max-width: 768px) {
+
+  /* Nav: hide links, show hamburger */
+  .nav-links { display: none; }
+  #nav-toggle { display: flex; }
+  #nav-drawer-overlay { display: none; }
+  #nav-drawer-overlay.drawer-overlay-visible { display: block; }
+
+  /* Page padding */
+  .page-overview,
+  .page-placeholder,
+  .page-ai-agents { padding: var(--space-5) var(--space-4); }
+
+  /* KPI grid: 2 cols */
+  .kpi-grid { grid-template-columns: repeat(2, 1fr); gap: var(--space-4); }
+
+  /* Agents grid: 1 col */
+  .agents-grid { grid-template-columns: 1fr; }
+
+  /* Workspace: stack sidebar + main vertically */
+  .workspace-layout {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+    height: auto; min-height: calc(100vh - var(--nav-height));
+  }
+  .ws-sidebar {
+    max-height: 320px; overflow-y: hidden;
+    border-right: none; border-bottom: 1px solid rgba(255,255,255,.1);
+  }
+  .ws-main { min-height: calc(100vh - var(--nav-height) - 320px); }
+
+  /* Session view header */
+  .session-view-header { flex-direction: column; gap: var(--space-4); padding: var(--space-4) var(--space-4) var(--space-3); }
+  .session-view-header .btn-primary { align-self: flex-start; }
+
+  /* Document table horizontal scroll */
+  .doc-table-wrap { padding: var(--space-4); overflow-x: auto; }
+  .doc-table { min-width: 700px; }
+
+  /* Modal: wider */
+  .modal-card { max-width: 95vw; }
+
+  /* Placeholder */
+  .ph-health-row { flex-direction: column; }
+  .ph-risk-layout { grid-template-columns: 1fr; }
+  .ph-reports-layout { grid-template-columns: 1fr; grid-template-rows: 180px 1fr; height: auto; }
+
+  /* Overview */
+  .overview-grid { grid-template-columns: 1fr; }
+  .doc-table-wrap { padding: var(--space-4) var(--space-4); }
+}
+
+/* ── MOBILE (≤ 480px) ─────────────────────────────────────────────────────── */
+@media (max-width: 480px) {
+  :root { --nav-height: 56px; }
+
+  /* KPI grid: 1 col */
+  .kpi-grid { grid-template-columns: 1fr; }
+
+  /* Modals become bottom sheets */
+  .modal-overlay { align-items: flex-end; }
+  .modal-card {
+    max-width: 100%; width: 100%;
+    border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+    max-height: 92vh;
+  }
+
+  /* Form rows stack */
+  .form-row { flex-direction: column; }
+
+  /* Page padding */
+  .page-overview,
+  .page-placeholder,
+  .page-ai-agents { padding: var(--space-4) var(--space-3); }
+
+  /* Page title */
+  .page-title { font-size: var(--text-xl); }
+
+  /* session view */
+  .session-view-header { padding: var(--space-4) var(--space-3); }
+  .svh-name { font-size: var(--text-lg); }
+
+  /* workspace */
+  .ws-sidebar { max-height: 280px; }
+
+  /* agents */
+  .agents-grid { gap: var(--space-3); }
+
+  /* cso */
+  .cso-card { padding: var(--space-8) var(--space-6); }
+
+  .ph-ratio-grid { grid-template-columns: repeat(2, 1fr); }
+  .ph-metric-row { flex-direction: column; }
+  .ph-peer-selector { flex-direction: column; align-items: flex-start; }
+}
+
+/* ── TRANSITIONS ──────────────────────────────────────────────────────────── */
+.btn-primary, .btn-secondary, .btn-danger, .btn-ghost,
+.session-card, .kpi-card, .agent-card, .recent-session-row {
+  transition-property: background, box-shadow, transform, color, border-color;
+  transition-duration: .15s;
+  transition-timing-function: ease;
+}
+.modal-overlay { transition: opacity .2s ease; }
+.modal-card { transition: transform .2s ease; }
+#nav-drawer { transition: transform .25s ease; }
+#nav-drawer-overlay { transition: opacity .25s ease; }
+.file-drop-zone { transition: border-color .15s, background .15s; }
+.nav-link { transition: color .15s, background .15s; }

@@ -1,0 +1,38 @@
+MARKETPULSE PHASE 2 PATCH
+=========================
+
+1) BACK UP your existing project folder before copying these files.
+2) Extract this ZIP into the MarketPulse project root, preserving folders.
+   Allow overwrite ONLY for the listed backend files:
+   - backend/main.py
+   - backend/requirements.txt
+   - backend/models/__init__.py
+   - backend/database/__init__.py
+   New files are added under backend/database, backend/models, backend/schemas,
+   backend/api/routes, and backend/tests.
+
+3) Open PowerShell in C:\Users\ELCOT\MarketPulse:
+   backend\venv\Scripts\Activate.ps1
+   pip install -r backend\requirements.txt
+
+4) Start API:
+   uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+
+5) Open:
+   http://127.0.0.1:8000/docs
+
+6) Run tests in a SECOND terminal (activate venv there too):
+   pytest backend/tests -v
+
+Important:
+- This phase stores session and document METADATA only. It does not upload PDF/XLSX files.
+- The frontend localStorage code is intentionally not replaced yet.
+- SQLite database is created at ./database/marketpulse.db relative to project root.
+- No authentication, Groq, LangGraph, ChromaDB, or Alembic is added in this phase.
+- Back up the project before copying. Do not delete your existing database.
+
+AI PROVIDER MODEL FIX (2026-12)
+- Groq's llama-3.3-70b-versatile model is retired for free/developer accounts. The default Groq model is now openai/gpt-oss-120b.
+- If your local .env explicitly sets GROQ_MODEL=llama-3.3-70b-versatile, change it to GROQ_MODEL=openai/gpt-oss-120b.
+- A provider HTTP 404 is now treated as a provider/model availability failure: the router cools that provider down for five minutes and tries the next configured provider. HTTP 400 and 413 remain non-fallback errors.
+- Configure GEMINI_API_KEY and OPENROUTER_API_KEY in your local .env to enable fallback. Keep all real keys out of shared ZIP files.
