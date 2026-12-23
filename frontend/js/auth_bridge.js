@@ -77,7 +77,9 @@
     const headers = new Headers(requestInit.headers || (input instanceof Request ? input.headers : undefined));
     if (currentUser) {
       const token = await currentUser.getIdToken(Boolean(forceRefresh));
-      headers.set('Authorization', `Bearer ${token}`);
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
     }
     requestInit.headers = headers;
     return nativeFetch(input, requestInit);
@@ -188,6 +190,50 @@
       const res = await nativeFetch('/api/auth/config');
       if (!res.ok) throw new Error('Could not load auth configuration.');
       const config = await res.json();
+
+      if (!config || config.configured === false || !config.apiKey || !config.projectId) {
+        if (!config?.localDemoEnabled) {
+          currentUser = null;
+          renderAuthGate(true);
+          const errBox = document.getElementById('mpAuthError');
+          const signInBtn = document.getElementById('mpGoogleSignInBtn');
+          if (signInBtn) signInBtn.style.display = 'none';
+          if (errBox) {
+            errBox.textContent = 'Authentication is not configured for this environment. Configure Firebase Auth to sign in.';
+            errBox.style.display = 'block';
+          }
+          authReadyResolve();
+          return;
+        }
+        currentUser = {
+          uid: 'local-demo-user',
+          email: 'Local Workspace',
+          displayName: 'MarketPulse Workspace',
+          getIdToken: async () => '',
+        };
+        const profile = document.querySelector('.sidebar .profile');
+        if (profile) {
+          profile.innerHTML = '';
+          const avatar = document.createElement('div');
+          avatar.className = 'avatar';
+          avatar.textContent = 'MP';
+          const info = document.createElement('div');
+          info.style.minWidth = '0';
+          info.style.flex = '1';
+          const nameEl = document.createElement('div');
+          nameEl.style.cssText = 'font-size:12px;font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+          nameEl.textContent = 'MarketPulse Workspace';
+          const subEl = document.createElement('small');
+          subEl.style.cssText = 'display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+          subEl.textContent = 'Local development mode';
+          info.append(nameEl, subEl);
+          profile.append(avatar, info);
+        }
+        renderAuthGate(false);
+        authReadyResolve();
+        window.dispatchEvent(new CustomEvent('marketpulse:signed-in', { detail: { uid: currentUser.uid, email: currentUser.email } }));
+        return;
+      }
 
       const [{ initializeApp, getApps, getApp }, authMod] = await Promise.all([
         import('https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js'),

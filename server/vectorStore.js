@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { and, asc, desc, eq, gte, isNotNull, lte, sql } from 'drizzle-orm';
-import { db } from '../src/db/index.ts';
+import { db, isDbConfigured } from '../src/db/index.ts';
 import { documentChunks } from '../src/db/schema.ts';
 import { embedTexts, embedTextsWithProgress, isGeminiConfigured, EMBEDDING_MODEL } from './geminiClient.js';
 
@@ -147,11 +147,23 @@ function computeBm25Scores(queryTokens, candidates) {
   });
 }
 
+const memChunks = new Map();
+
 class PostgresVectorStore {
   async deleteDocument(userId, documentId) {
     const uid = assertValidUserId(userId);
     const docId = String(documentId || '').trim();
     if (!docId) return 0;
+    if (!isDbConfigured) {
+      let count = 0;
+      for (const [k, rec] of memChunks.entries()) {
+        if (rec.user_id === uid && rec.document_id === docId) {
+          memChunks.delete(k);
+          count += 1;
+        }
+      }
+      return count;
+    }
     const deleted = await db
       .delete(documentChunks)
       .where(and(eq(documentChunks.userId, uid), eq(documentChunks.documentId, docId)))
@@ -165,9 +177,7 @@ class PostgresVectorStore {
     if (!docId) throw new Error('documentId is required to index chunks.');
 
     if (!Array.isArray(chunks) || !chunks.length) {
-      await db
-        .delete(documentChunks)
-        .where(and(eq(documentChunks.userId, uid), eq(documentChunks.documentId, docId)));
+      await this.deleteDocument(uid, docId);
       return {
         indexed_chunks: 0,
         embedded_chunks: 0,
@@ -251,6 +261,45 @@ class PostgresVectorStore {
       };
     });
 
+    if (!isDbConfigured) {
+      await this.deleteDocument(uid, docId);
+      for (const v of values) {
+        memChunks.set(v.id, {
+          id: v.id,
+          user_id: v.userId,
+          document_id: v.documentId,
+          source: v.source,
+          section: v.section,
+          section_heading: v.sectionHeading,
+          section_type: v.sectionType,
+          page: v.page,
+          sheet: v.sheet,
+          company_name: v.companyName,
+          periods: v.periodsJson,
+          reporting_scope: v.reportingScope,
+          is_table: v.isTable,
+          chunk_index: v.chunkIndex,
+          text: v.text,
+          tokens: v.tokensJson,
+          embedding: v.embedding,
+          embedding_model: v.embeddingModel,
+          embedding_dimensions: v.embeddingDimensions,
+          has_embedding: Boolean(v.embeddingModel || (Array.isArray(v.embedding) && v.embedding.length)),
+        });
+      }
+      return {
+        indexed_chunks: values.length,
+        embedded_chunks: embeddedCount,
+        failed_batches: failedBatches,
+        vector_status: vectorStatus,
+        embedding_status: vectorStatus,
+        embedding_model: embeddingModel,
+        embedding_dimensions: embeddingDimensions,
+        embedding_error: embeddingError,
+        persistence: 'in_memory_fallback',
+      };
+    }
+
     await db.transaction(async (tx) => {
       await tx
         .delete(documentChunks)
@@ -276,6 +325,74 @@ class PostgresVectorStore {
   async search(query, { userId, filters = {}, topK = 6, mode = 'hybrid' } = {}) {
     const uid = assertValidUserId(userId);
     const safeTopK = Math.max(1, Math.min(Number(topK) || 6, 30));
+
+    if (!isDbConfigured) {
+      const docId = filters.document_id || filters.execution_id || null;
+      const candidates = [...memChunks.values()].filter((rec) => {
+        if (rec.user_id !== uid) return false;
+        if (docId && rec.document_id !== String(docId)) return false;
+        if (filters.reporting_scope && rec.reporting_scope !== String(filters.reporting_scope).trim().toLowerCase()) return false;
+        if (filters.section_type && rec.section_type !== String(filters.section_type).trim().toLowerCase()) return false;
+        if (Number.isFinite(Number(filters.page_min)) && (rec.page == null || rec.page < Number(filters.page_min))) return false;
+        if (Number.isFinite(Number(filters.page_max)) && (rec.page == null || rec.page > Number(filters.page_max))) return false;
+        return matchesSecondaryFilters(rec, filters);
+      });
+      if (!candidates.length) {
+        return {
+          results: [],
+          retrieval_mode: 'no_candidates',
+          bm25_engine: 'in_memory_bm25',
+          semantic_search_active: false,
+          vector_used: false,
+          embedding_status: 'in_memory_fallback',
+          embedding_error: 'PostgreSQL is not configured; using in-memory BM25 lexical retrieval.',
+          embedding_model: null,
+          embedded_candidates: 0,
+          total_candidates: 0,
+          filters_applied: filters,
+          persistence: 'in_memory_fallback',
+        };
+      }
+      const queryTokens = tokenizeForSearch(query);
+      const ranked = computeBm25Scores(queryTokens, candidates)
+        .sort((a, b) => b.score - a.score);
+      const positive = ranked.filter((item) => item.score > 0);
+      const results = (positive.length ? positive : ranked).slice(0, safeTopK).map(({ rec, score }) => ({
+        id: rec.id,
+        document_id: rec.document_id,
+        source: rec.source,
+        section: rec.section,
+        section_heading: rec.section_heading,
+        section_type: rec.section_type,
+        page: rec.page,
+        sheet: rec.sheet,
+        company_name: rec.company_name,
+        periods: rec.periods,
+        reporting_scope: rec.reporting_scope,
+        is_table: rec.is_table,
+        text: rec.text,
+        score: Math.round(score * 10000) / 10000,
+        bm25_score: Math.round(score * 10000) / 10000,
+        cosine_similarity: null,
+      }));
+      return {
+        results,
+        retrieval_mode: 'bm25_lexical_only',
+        bm25_engine: 'in_memory_bm25',
+        fts_prefilter_used: false,
+        semantic_search_active: false,
+        vector_used: false,
+        embedding_status: 'in_memory_fallback',
+        embedding_error: 'PostgreSQL is not configured; using in-memory BM25 lexical retrieval.',
+        embedding_model: null,
+        embedded_candidates: 0,
+        total_candidates: candidates.length,
+        total_matching_in_db: candidates.length,
+        filters_applied: filters,
+        persistence: 'in_memory_fallback',
+      };
+    }
+
     const whereClause = buildSqlWhere(uid, filters);
     const cleanQuery = String(query || '').trim();
     const candidateLimit = Math.max(safeTopK * 8, 80);
@@ -536,6 +653,11 @@ class PostgresVectorStore {
 
   async getDocumentChunks(userId, documentId) {
     const uid = assertValidUserId(userId);
+    if (!isDbConfigured) {
+      return [...memChunks.values()]
+        .filter((r) => r.user_id === uid && r.document_id === String(documentId))
+        .sort((a, b) => a.chunk_index - b.chunk_index);
+    }
     const rows = await db
       .select({
         id: documentChunks.id,
@@ -565,6 +687,20 @@ class PostgresVectorStore {
 
   async stats(userId) {
     const uid = assertValidUserId(userId);
+    if (!isDbConfigured) {
+      const userRecs = [...memChunks.values()].filter((r) => r.user_id === uid);
+      const docs = new Set(userRecs.map((r) => r.document_id));
+      return {
+        persistence: 'in_memory_fallback',
+        store_table: 'memory',
+        pgvector_enabled: false,
+        total_chunks: userRecs.length,
+        embedded_chunks: 0,
+        indexed_documents: docs.size,
+        embedding_models: [],
+        embeddings_configured: isGeminiConfigured(),
+      };
+    }
     const rows = await db
       .select({
         total_chunks: sql`count(*)::int`,

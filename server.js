@@ -6,7 +6,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requireAuth } from './src/middleware/auth.ts';
-import { publicFirebaseConfig } from './src/lib/firebase-admin.ts';
+import { publicFirebaseConfig, isProduction } from './src/lib/firebase-admin.ts';
+import { isDbConfigured } from './src/db/index.ts';
 import {
   createSessionRecord,
   listSessionRecords,
@@ -47,8 +48,37 @@ const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const ALLOWED_EXT = new Set(['.pdf', '.xlsx', '.csv']);
 
+const persistenceMode = () => (isDbConfigured ? 'postgresql' : 'in_memory_fallback');
+const vectorDbMode = () => (isDbConfigured ? 'postgresql_pgvector' : 'in_memory_fallback');
+const storageLabel = () => (isDbConfigured ? 'PostgreSQL' : 'in-memory fallback storage (temporary; resets on restart)');
+
+const configuredOrigins = new Set(
+  String(process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
+const LOCALHOST_ORIGIN_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i;
+
+function isAllowedCorsOrigin(origin) {
+  if (!origin) return true; // Same-origin, curl, or server-to-server requests
+  const normalized = String(origin).trim().replace(/\/+$/, '');
+  if (configuredOrigins.has(normalized)) return true;
+  if (!isProduction && LOCALHOST_ORIGIN_RE.test(normalized)) return true;
+  return false;
+}
+
 const app = express();
-app.use(cors({ exposedHeaders: ['Content-Disposition', 'X-MarketPulse-Telemetry-Warning'] }));
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (isAllowedCorsOrigin(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+    exposedHeaders: ['Content-Disposition', 'X-MarketPulse-Telemetry-Warning'],
+    credentials: false,
+  })
+);
 app.use(express.json({ limit: '5mb' }));
 
 const upload = multer({
@@ -304,7 +334,7 @@ app.get('/api/documents/history', requireAuth, async (req, res) => {
         orchestration_status: item.orchestration_status || 'unknown',
         evaluation_status: item.evaluation_status || 'unknown',
       }));
-    res.json({ executions: list, persistence: 'postgresql' });
+    res.json({ executions: list, persistence: persistenceMode() });
   } catch (err) {
     sendDbError(res, err);
   }
@@ -424,7 +454,7 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
         duplicate_of: cached.execution_id,
         uploaded_filename: originalName,
         duplicate_detected_at: uploadedAt,
-        message: 'Identical document content was already processed; saved PostgreSQL analysis outputs were reused without overwriting original metadata.',
+        message: `Identical document content was already processed; saved ${storageLabel()} analysis outputs were reused without overwriting original metadata.`,
         usage_stats: usageStats,
         api_usage: usageStats,
       };
@@ -442,8 +472,8 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
     const result = {
       status: pipelineStatus === 'success' ? 'success' : pipelineStatus === 'partial' ? 'partial' : 'failed',
       message: pipelineStatus === 'success'
-        ? 'Document uploaded; processing completed and saved to PostgreSQL.'
-        : 'Document uploaded; processing returned partial results and saved to PostgreSQL.',
+        ? `Document uploaded; processing completed and saved to ${storageLabel()}.`
+        : `Document uploaded; processing returned partial results and saved to ${storageLabel()}.`,
       execution_id: executionId,
       session_id: sessionId,
       filename: originalName,
@@ -463,9 +493,11 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
       document_metadata: extracted.document_metadata,
       document_warnings: extracted.warnings,
       ...pipeline,
-      analysis_note: 'Analysis is consolidated from source-backed extraction, red-flag findings, and persistent PostgreSQL pgvector hybrid retrieval context.',
-      vector_database: 'postgresql_pgvector',
-      persistence: 'postgresql',
+      analysis_note: isDbConfigured
+        ? 'Analysis is consolidated from source-backed extraction, red-flag findings, and persistent PostgreSQL pgvector hybrid retrieval context.'
+        : 'Analysis is consolidated from source-backed extraction, red-flag findings, and in-memory BM25 lexical retrieval (PostgreSQL/pgvector not configured).',
+      vector_database: vectorDbMode(),
+      persistence: persistenceMode(),
       source_info: [
         {
           filename: originalName,
@@ -480,9 +512,15 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
     await saveExecutionRecord(req.dbUser.id, executionId, result, contentHash, sessionId);
     res.json(result);
   } catch (err) {
-    console.error('Document upload processing failed:', err.message);
-    res.status(err.message?.includes('Database') ? 500 : 422).json({
-      detail: err.message?.includes('Database')
+    const isDbErr = Boolean(err.message?.includes('Database'));
+    const isClientValidation = /Invalid |Only PDF|empty|exceeds/i.test(String(err.message || ''));
+    if (isDbErr || !isClientValidation) {
+      console.error('Document upload processing failed:', err.message);
+    } else {
+      console.warn('Rejected invalid document upload:', err.message);
+    }
+    res.status(isDbErr ? 500 : 422).json({
+      detail: isDbErr
         ? 'Database operation failed while saving this document analysis.'
         : `Could not process this document: ${err.message}`,
     });
@@ -522,7 +560,7 @@ app.get('/api/comparison/documents', requireAuth, async (req, res) => {
   try {
     const items = await listExecutionRecords(req.dbUser.id);
     const docs = items.map(eligibleFromExecution).filter((item) => item?.document_id);
-    res.json({ documents: docs, persistence: 'postgresql' });
+    res.json({ documents: docs, persistence: persistenceMode() });
   } catch (err) {
     sendDbError(res, err);
   }
@@ -620,7 +658,7 @@ app.get('/api/comparison/results', requireAuth, async (req, res) => {
   }
   try {
     const comparisons = await listComparisonRecords(req.dbUser.id, { comparisonKind: kind, limit: req.query.limit });
-    res.json({ comparisons, persistence: 'postgresql' });
+    res.json({ comparisons, persistence: persistenceMode() });
   } catch (err) {
     sendDbError(res, err);
   }
@@ -865,7 +903,7 @@ async function generateResearchAnswer(userId, executionId, question, history) {
       embedding_error: searchOut.embedding_error || null,
       embedding_model: searchOut.embedding_model,
       retrieved_chunks: citedChunks.length,
-      persistence: 'postgresql_pgvector',
+      persistence: searchOut.persistence || vectorDbMode(),
     },
     source_execution: { filename: execution.filename, execution_id: executionId },
   };
@@ -951,7 +989,7 @@ app.get('/api/research/chat/history/:executionId', requireAuth, async (req, res)
     const execution = await getExecutionRecord(req.dbUser.id, executionId);
     if (!execution) return res.status(404).json({ detail: 'Selected document analysis was not found.' });
     const messages = await getChatHistoryMessages(req.dbUser.id, executionId);
-    res.json({ execution_id: executionId, messages, persistence: 'postgresql' });
+    res.json({ execution_id: executionId, messages, persistence: persistenceMode() });
   } catch (err) {
     sendDbError(res, err);
   }
@@ -984,7 +1022,7 @@ app.post('/api/research/chat', requireAuth, async (req, res) => {
       result.provider,
       result.citations || [],
     );
-    res.json({ ...result, messages: updated, persistence: 'postgresql' });
+    res.json({ ...result, messages: updated, persistence: persistenceMode() });
   } catch (err) {
     sendDbError(res, err);
   }
@@ -1003,7 +1041,7 @@ app.get('/api/reports', requireAuth, async (req, res) => {
       upload_timestamp: x.upload_timestamp,
       status: x.orchestration_status || x.status,
     }));
-    res.json({ reports, count: reports.length, persistence: 'postgresql' });
+    res.json({ reports, count: reports.length, persistence: persistenceMode() });
   } catch (err) {
     sendDbError(res, err);
   }

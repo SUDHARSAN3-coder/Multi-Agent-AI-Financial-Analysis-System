@@ -32,7 +32,7 @@ export function validateUploadedBuffer(buffer, originalName) {
   }
 
   if (ext === '.pdf') {
-    const header = buffer.subarray(0, 8).toString('latin1');
+    const header = buffer.subarray(0, 1024).toString('latin1');
     if (!header.includes('%PDF-')) {
       throw new Error('Invalid PDF file signature.');
     }
@@ -191,13 +191,68 @@ function detectHeading(lines) {
   return '';
 }
 
+const PERIOD_CONTEXT_BEFORE_RE = /\b(?:fy|fiscal|year(?:\s+ended|\s+ending|\s+of)?|yr|period|ended|ending|as\s+(?:at|of)|for|march|mar|december|dec|june|jun|september|sept?|quarter|q[1-4]|annual|report|results?|comparative|prior|previous|current|vs\.?|compared|and|to|between|in|from|since)\s*[:,-]?\s*$/i;
+const MONETARY_UNIT_AFTER_RE = /^\s*(?:crores?|cr\.?|lakhs?|lacs?|billions?|bn\.?|millions?|mn\.?|thousands?|'000s?|rupees?|rs\.?|inr|usd|eur|gbp|dollars?|pounds?|euros?|%|percent|per\s+share|x\b|units?|shares?)/i;
+const CURRENCY_BEFORE_RE = /(?:₹|\$|€|£|\brs\.?|\binr|\busd|\beur|\bgbp|\brupees?|\bdollars?|\bamount|\bvalue|\btotal|\bcost|\bexpense|\bprofit|\bloss|\brevenue|\bdebt|\bassets?|\bliabilit(?:y|ies)|\bequity|\bcash|\bmargin|\bebitda|\bebit|\beps)\s*[:=-]?\s*$/i;
+
+function isMetricDataLine(line) {
+  if (!line) return false;
+  if (!METRIC_PATTERNS.some(([, re]) => re.test(line))) return false;
+  // A line matching a metric label is considered a data row if it also contains a numeric cell/value
+  return /(?:\|\s*[-+(]?\s*[₹$€£]?\s*\d|\t\s*[-+(]?\s*[₹$€£]?\s*\d|:\s*(?:fy\s*)?[-+(]?\s*[₹$€£]?\s*\d|\d[\d,]*\.\d+)/i.test(line);
+}
+
 export function extractPeriods(text) {
   const matches = new Set();
-  const re = /\b(?:FY\s*20\d{2}\s*[-–]\s*(?:20)?\d{2}|FY\s*20\d{2}|FY\s*'?\d{2}|20\d{2}\s*[-–]\s*(?:20)?\d{2}|(?:31(?:st)?\s+March|March\s+31|31\s+Dec(?:ember)?|Dec(?:ember)?\s+31)[,\s]+20\d{2}|Q[1-4]\s*(?:FY\s*)?20\d{2}|20\d{2})\b/gi;
+  const source = String(text || '');
+  if (!source) return [];
+
+  // 1. Explicit, unambiguous reporting period expressions
+  const explicitRe = /\b(?:FY\s*20\d{2}\s*[-–]\s*(?:20)?\d{2}|FY\s*20\d{2}|FY\s*'?\d{2}|20\d{2}\s*[-–]\s*(?:20)?\d{2}|(?:31(?:st)?\s+March|March\s+31|31\s+Dec(?:ember)?|Dec(?:ember)?\s+31|30\s+June|June\s+30|30\s+Sept(?:ember)?|Sept(?:ember)?\s+30)[,\s]+20\d{2}|Q[1-4]\s*(?:FY\s*)?20\d{2})\b/gi;
+  const coveredRanges = [];
   let m;
-  while ((m = re.exec(text)) !== null) {
+  while ((m = explicitRe.exec(source)) !== null) {
     matches.add(m[0].replace(/\s+/g, ' ').trim());
+    coveredRanges.push([m.index, m.index + m[0].length]);
   }
+
+  // 2. Bare 4-digit years (2000-2039) with context checks so monetary/numeric values (e.g. 2000 crore, | 2000 |) are excluded
+  const lines = source.split(/\r?\n/);
+  let offset = 0;
+  for (const line of lines) {
+    const metricRow = isMetricDataLine(line);
+    const bareYearRe = /\b(20[0-3]\d)\b/g;
+    let ym;
+    while ((ym = bareYearRe.exec(line)) !== null) {
+      const absStart = offset + ym.index;
+      const absEnd = absStart + ym[0].length;
+      if (coveredRanges.some(([s, e]) => absStart >= s && absEnd <= e)) continue;
+
+      const before = line.slice(Math.max(0, ym.index - 28), ym.index);
+      const after = line.slice(ym.index + ym[0].length, ym.index + ym[0].length + 28);
+
+      // Never treat currency-prefixed or unit-suffixed figures as years
+      if (MONETARY_UNIT_AFTER_RE.test(after)) continue;
+      if (CURRENCY_BEFORE_RE.test(before)) continue;
+
+      // Inside a pipe/tab-delimited metric data row (e.g. "Total assets | 2000 | 2300"),
+      // a bare 4-digit number is a financial figure, not a reporting year.
+      if (metricRow && !PERIOD_CONTEXT_BEFORE_RE.test(before)) continue;
+      if (metricRow && /[|\t]\s*$/.test(before) && /^\s*(?:[|\t]|$)/.test(after)) continue;
+
+      // In general free text, allow bare 20xx when flanked by pipe/tab header delimiters,
+      // date/period words, punctuation like "2023:" or "(2024)", or non-numeric prose.
+      const looksLikePeriodHeader = /^\s*(?:[|\t):,)]|$)/.test(after) || /(?:^|[|\t(\s])/.test(before);
+      const hasPeriodKeyword = PERIOD_CONTEXT_BEFORE_RE.test(before);
+      const decimalAttached = /^\.\d/.test(after) || /\d,$/.test(before) || /^,\d{2,3}/.test(after);
+      if (decimalAttached) continue;
+      if (hasPeriodKeyword || looksLikePeriodHeader) {
+        matches.add(ym[1]);
+      }
+    }
+    offset += line.length + 1;
+  }
+
   return [...matches];
 }
 
@@ -505,6 +560,30 @@ export async function parseDocumentBuffer(buffer, originalName) {
 // ============================================================
 // Metric Extraction with Full Evidence Metadata Schema
 // ============================================================
+function parseInlinePeriodValuePairs(afterText) {
+  const pairs = [];
+  const pairRe = /\b(FY\s*20\d{2}\s*[-–]\s*(?:20)?\d{2}|FY\s*20\d{2}|FY\s*'?\d{2}|Q[1-4]\s*(?:FY\s*)?20\d{2}|20[0-3]\d)\s*[:=-]?\s*(\(\s*[-+]?\s*[₹$€£]?\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?\s*(?:[₹$€£]|Rs\.?|INR|USD|EUR|GBP)?\s*[\d,]+(?:\.\d+)?)(?:\s*(crores?|cr\.?|lakhs?|lacs?|billions?|bn\.?|millions?|mn\.?|thousands?|'000s?|%|percent))?/gi;
+  let pm;
+  while ((pm = pairRe.exec(afterText)) !== null) {
+    const periodLabel = pm[1].replace(/\s+/g, ' ').trim();
+    const rawValue = `${pm[2] || ''}${pm[3] ? ` ${pm[3]}` : ''}`.trim();
+    const parsed = parseFinancialNumber(rawValue);
+    if (!parsed || !Number.isFinite(parsed.value)) continue;
+    // Avoid mistaking another bare year token immediately adjacent (e.g. "2023 2024") as a metric value
+    const hasCurrencyOrUnit = Boolean(parsed.detected_currency || parsed.detected_unit || pm[3] || /[,.)]/.test(pm[2]));
+    if (!hasCurrencyOrUnit && /^20[0-3]\d$/.test(periodLabel) && parsed.value >= 2000 && parsed.value <= 2039) continue;
+    pairs.push({ period: periodLabel, parsed });
+  }
+  return pairs;
+}
+
+function stripExplicitPeriodTokens(text) {
+  return String(text || '').replace(
+    /\b(?:FY\s*20\d{2}\s*[-–]\s*(?:20)?\d{2}|FY\s*20\d{2}|FY\s*'?\d{2}|(?:31(?:st)?\s+March|March\s+31|31\s+Dec(?:ember)?|Dec(?:ember)?\s+31|30\s+June|June\s+30|30\s+Sept(?:ember)?|Sept(?:ember)?\s+30)[,\s]+20\d{2}|Q[1-4]\s*(?:FY\s*)?20\d{2})\b/gi,
+    ' '
+  );
+}
+
 function extractMetricsFromLines(lines, contextMeta) {
   const extracted = [];
   const seen = new Set();
@@ -536,8 +615,11 @@ function extractMetricsFromLines(lines, contextMeta) {
       const detectedU = detectUnit(line, 'revenue');
       if (detectedU) activeUnit = detectedU;
     }
+
+    const matchesMetricLabel = METRIC_PATTERNS.some(([, re]) => re.test(line));
     const rowPeriods = extractPeriods(line);
-    if (rowPeriods.length >= 2 && !/\d[\d,]*\.\d{2}/.test(line.replace(/20\d{2}/g, ''))) {
+    // Only treat a line as a column header row when it does NOT carry a financial metric label + numeric values
+    if (rowPeriods.length >= 2 && !matchesMetricLabel && !/\d[\d,]*\.\d{2}/.test(line.replace(/20\d{2}/g, ''))) {
       activePeriods = rowPeriods;
       continue;
     }
@@ -545,6 +627,7 @@ function extractMetricsFromLines(lines, contextMeta) {
     for (const [metricName, regex, baseConfidence] of METRIC_PATTERNS) {
       if (!regex.test(line)) continue;
 
+      let pairedEntries = [];
       let parsedTokens = [];
       if (line.includes('|')) {
         const cells = line.split('|').map((c) => c.trim());
@@ -561,22 +644,39 @@ function extractMetricsFromLines(lines, contextMeta) {
       } else {
         const match = line.match(regex);
         const after = match ? line.slice(match.index + match[0].length) : line;
-        // Match Indian & international grouped numbers or parenthesized negatives
-        const numMatches = after.match(/\(\s*[-+]?\s*[₹$€£]?\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?\s*\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|[-+]?[₹$€£]?\s*\d+(?:\.\d+)?/g) || [];
-        parsedTokens = numMatches
-          .map(parseFinancialNumber)
-          .filter((p) => p && !(p.value >= 1990 && p.value <= 2035 && numMatches.length > 2));
+        // First try explicit inline period-value pairs (e.g. "FY2024 2500 crore, FY2023 2100 crore")
+        pairedEntries = parseInlinePeriodValuePairs(after);
+        if (!pairedEntries.length) {
+          const cleanedAfter = stripExplicitPeriodTokens(after);
+          // Match Indian & international grouped numbers or parenthesized negatives
+          const numMatches = cleanedAfter.match(/\(\s*[-+]?\s*[₹$€£]?\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?\s*\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|[-+]?[₹$€£]?\s*\d+(?:\.\d+)?/g) || [];
+          parsedTokens = numMatches
+            .map(parseFinancialNumber)
+            .filter((p) => {
+              if (!p) return false;
+              const strVal = String(Math.trunc(Math.abs(p.value)));
+              if (rowPeriods.includes(strVal) && !p.detected_unit && !p.detected_currency) return false;
+              if (p.value >= 1990 && p.value <= 2039 && numMatches.length > 2 && !p.detected_unit && !p.detected_currency) return false;
+              return true;
+            });
+        }
       }
 
-      if (!parsedTokens.length) continue;
+      const workItems = pairedEntries.length
+        ? pairedEntries.slice(0, 4)
+        : parsedTokens.slice(0, Math.min(parsedTokens.length, Math.max(1, activePeriods.length || 1), 3)).map((parsed, i) => ({
+            period: rowPeriods[i] || activePeriods[i] || activePeriods[0] || 'Unspecified period',
+            parsed,
+          }));
 
-      const pairCount = Math.min(parsedTokens.length, Math.max(1, activePeriods.length || 1), 3);
-      for (let i = 0; i < pairCount; i++) {
-        const parsed = parsedTokens[i];
+      if (!workItems.length) continue;
+
+      for (const item of workItems) {
+        const parsed = item.parsed;
         if (!Number.isFinite(parsed.value)) continue;
         if (parsed.value === 0 && !['profit_after_tax', 'profit_before_tax', 'net_profit'].includes(metricName)) continue;
 
-        const period = rowPeriods[i] || activePeriods[i] || activePeriods[0] || 'Unspecified period';
+        const period = item.period || 'Unspecified period';
         const resolvedUnit = parsed.detected_unit || detectUnit(line, metricName) || activeUnit || (metricName === 'eps' ? 'per share' : '');
         const resolvedCurrency = RATIO_NAMES.has(metricName)
           ? ''
@@ -653,7 +753,9 @@ function runExtraction(doc, documentId) {
     for (const sheet of doc.sheets) {
       const headerPeriods = [];
       for (const row of sheet.rows.slice(0, 10)) {
-        const found = extractPeriods(row.join(' | '));
+        const rowLine = row.join(' | ');
+        if (isMetricDataLine(rowLine)) continue;
+        const found = extractPeriods(rowLine);
         if (found.length >= 2) {
           headerPeriods.push(...found);
           break;

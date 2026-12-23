@@ -5,7 +5,7 @@
   "type": "module",
   "description": "MarketPulse Financial Intelligence & Multi-Agent Analysis Platform",
   "scripts": {
-    "dev": "tsx server.js",
+    "dev": "ALLOW_LOCAL_DEMO_AUTH=true tsx server.js",
     "start": "tsx server.js",
     "typecheck": "tsc --noEmit",
     "build": "node --check server.js && node --check server/store.js && node --check server/geminiClient.js && node --check server/vectorStore.js && node --check server/retrievalEval.js && node --check server/intelligenceEngine.js && node --check server/aiRouter.js && node --check server/documentProcessor.js && node --check server/comparison.js && node --check server/reportExport.js && npm run typecheck",

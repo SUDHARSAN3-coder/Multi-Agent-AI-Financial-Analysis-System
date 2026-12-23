@@ -1,7 +1,10 @@
-import { db } from './index.ts';
+import { db, isDbConfigured } from './index.ts';
 import { users } from './schema.ts';
 
 export type DbUser = typeof users.$inferSelect;
+
+const memUsers = new Map<string, DbUser>();
+let nextMemUserId = 1;
 
 export async function getOrCreateUser(
   uid: string,
@@ -9,6 +12,34 @@ export async function getOrCreateUser(
   displayName?: string | null,
   photoUrl?: string | null,
 ): Promise<DbUser> {
+  if (!isDbConfigured) {
+    const existing = memUsers.get(uid);
+    const now = new Date();
+    if (existing) {
+      const updated: DbUser = {
+        ...existing,
+        email,
+        displayName: displayName ?? existing.displayName ?? null,
+        photoUrl: photoUrl ?? existing.photoUrl ?? null,
+        updatedAt: now,
+      };
+      memUsers.set(uid, updated);
+      return updated;
+    }
+    const created: DbUser = {
+      id: nextMemUserId++,
+      uid,
+      email,
+      displayName: displayName ?? null,
+      photoUrl: photoUrl ?? null,
+      role: 'analyst',
+      createdAt: now,
+      updatedAt: now,
+    };
+    memUsers.set(uid, created);
+    return created;
+  }
+
   try {
     const result = await db
       .insert(users)
