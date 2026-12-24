@@ -176,7 +176,7 @@
       gate.innerHTML = `
         <div style="width:min(420px,100%);background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:30px;box-shadow:0 24px 60px rgba(15,23,42,0.28);text-align:center;color:#182536">
           <div style="font-size:24px;font-weight:800;letter-spacing:-0.6px;margin-bottom:8px">◈ Market<span style="color:#4268e8">Pulse</span></div>
-          <p style="font-size:13px;color:#64748b;margin:0 0 22px;line-height:1.5">Sign in with Google to access your persistent research sessions, uploaded financial documents, multi-agent analyses, and saved conversations.</p>
+          <p style="font-size:13px;color:#64748b;margin:0 0 22px;line-height:1.5">Sign in with Google to access your persistent research sessions, uploaded financial documents, financial analyses, and saved conversations.</p>
           <button id="mpGoogleSignInBtn" type="button" style="width:100%;background:#4268e8;color:#fff;border:0;border-radius:9px;padding:12px 16px;font-size:14px;font-weight:600;cursor:pointer">Continue with Google</button>
           <p id="mpAuthError" style="display:none;margin:12px 0 0;font-size:12px;color:#c34f5b"></p>
         </div>`;

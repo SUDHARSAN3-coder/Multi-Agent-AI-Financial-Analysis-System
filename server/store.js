@@ -135,15 +135,19 @@ export async function deleteDocumentRecord(userId, documentId) {
 
 export async function saveExecutionRecord(userId, executionId, result, contentHash = null, sessionId = null) {
   if (isDbConfigured) return pgRepo.saveExecutionRecord(userId, executionId, result, contentHash, sessionId);
-  memExecutions.set(userKey(userId, executionId), {
+  const key = userKey(userId, executionId);
+  const existing = memExecutions.get(key);
+  const resolvedHash = contentHash ?? existing?.contentHash ?? null;
+  const resolvedSession = sessionId ?? existing?.sessionId ?? null;
+  memExecutions.set(key, {
     userId,
     executionId,
-    sessionId,
-    contentHash,
+    sessionId: resolvedSession,
+    contentHash: resolvedHash,
     updatedAt: Date.now(),
     result,
   });
-  if (contentHash) memExecutionsByHash.set(userKey(userId, contentHash), result);
+  if (resolvedHash) memExecutionsByHash.set(userKey(userId, resolvedHash), result);
 }
 
 export async function getExecutionRecord(userId, executionId) {

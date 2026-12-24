@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requireAuth } from './src/middleware/auth.ts';
@@ -39,8 +40,17 @@ import { vectorStore } from './server/vectorStore.js';
 import { evaluateRetrieval } from './server/retrievalEval.js';
 import { complete, hasConfiguredProvider, providerConfiguration, AIRoutingError } from './server/aiRouter.js';
 import { parseDocumentBuffer, orchestrateDocument } from './server/documentProcessor.js';
-import { periodKey, compareLatestYears, compareFinancialResults } from './server/comparison.js';
-import { AGENTS, agentPayload, buildCsv, renderPdf, safeFilename } from './server/reportExport.js';
+import { periodKey, resolveReportingPeriod, compareLatestYears, compareFinancialResults } from './server/comparison.js';
+import { AGENTS, agentPayload, buildCsv, buildReportDocument, renderPdf, safeFilename } from './server/reportExport.js';
+import { enrichEvidenceVerification } from './server/intelligenceEngine.js';
+import { buildAllAnalystExplanations, buildYoYExplanation, buildPeerExplanation } from './server/analystExplanations.js';
+import {
+  reconstructFinancialContext,
+  buildEvidenceObject,
+  formatEvidenceRef,
+  resolveVerificationStatus,
+  auditGeneratedClaims,
+} from './server/ragContext.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,6 +100,53 @@ function sendDbError(res, err, fallback = 'Database operation failed. Please try
   console.error('API database error:', err);
   const status = err?.status && Number.isInteger(err.status) ? err.status : 500;
   res.status(status).json({ detail: status >= 500 ? fallback : err.message || fallback });
+}
+
+function compactWorkflowForStorage(workflow) {
+  if (!workflow || typeof workflow !== 'object') return null;
+  const { saved_outputs, ...meta } = workflow;
+  return meta;
+}
+
+function hydrateWorkflowForResume(execution) {
+  if (!execution) return null;
+  const wf = execution.workflow && typeof execution.workflow === 'object' ? execution.workflow : {};
+  return {
+    ...wf,
+    saved_outputs: {
+      document_agent: wf.saved_outputs?.document_agent || execution.document_agent || null,
+      extraction: wf.saved_outputs?.extraction || execution.extraction || null,
+      validation: wf.saved_outputs?.validation || execution.validation || null,
+      normalization: wf.saved_outputs?.normalization || execution.normalization || null,
+      financial_analysis: wf.saved_outputs?.financial_analysis || execution.financial_analysis || null,
+      reporting: wf.saved_outputs?.reporting || null,
+    },
+  };
+}
+
+function decorateExecution(execution) {
+  if (!execution) return null;
+  const enrichedVerification = enrichEvidenceVerification(execution);
+  const yoy = compareLatestYears(execution);
+  const withVerification = {
+    ...execution,
+    workflow: compactWorkflowForStorage(execution.workflow),
+    evidence_verification: enrichedVerification,
+    analyst_reviews: Array.isArray(execution.analyst_reviews) ? execution.analyst_reviews : [],
+    retrieval_evaluation: execution.retrieval_evaluation || null,
+  };
+  return {
+    ...withVerification,
+    analyst_explanations: buildAllAnalystExplanations(withVerification, { yoy }),
+  };
+}
+
+function parseBoolFlag(raw, fallback = true) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const s = String(raw).toLowerCase();
+  if (s === 'false' || s === '0' || s === 'no') return false;
+  if (s === 'true' || s === '1' || s === 'yes') return true;
+  return fallback;
 }
 
 function buildWebsiteHelpAnswer(question) {
@@ -144,8 +201,10 @@ function buildGroundedFallbackAnswer(execution, question, citedChunks = []) {
     if (toShow.length) {
       lines.push(matchedMetrics.length ? 'Matching validated metrics:' : 'Key validated metrics:');
       for (const m of toShow.slice(0, 12)) {
-        const loc = m.page ? `p.${m.page}` : m.sheet ? m.sheet : 'source';
-        lines.push(`- ${m.name}: ${m.value} ${m.currency || ''} ${m.unit || ''} (${m.period || 'period unknown'}, ${m.reporting_scope || 'scope unknown'}) [${loc}]`.replace(/\s+/g, ' '));
+        const ev = buildEvidenceObject(m, execution.filename || 'Uploaded document', execution.execution_id || '');
+        const refStr = formatEvidenceRef(ev);
+        const vStatus = resolveVerificationStatus(m);
+        lines.push(`- ${m.name}: ${m.value} ${m.currency || ''} ${m.unit || ''} (${m.period || 'period unknown'}, ${m.reporting_scope || 'scope unknown'}) [${vStatus}] — Source: ${refStr}`.replace(/\s+/g, ' '));
       }
     } else {
       lines.push('No validated metrics were extracted from this document.');
@@ -161,7 +220,9 @@ function buildGroundedFallbackAnswer(execution, question, citedChunks = []) {
   if (citedChunks.length) {
     lines.push('', 'Relevant source excerpts:');
     for (const c of citedChunks.slice(0, 2)) {
-      lines.push(`[${c.id}] (${c.section}): ${c.text.slice(0, 240).replace(/\s+/g, ' ')}…`);
+      const loc = c.page !== null && c.page !== undefined ? `p.${c.page}` : c.sheet ? `Sheet "${c.sheet}"` : 'source';
+      const tblLabel = c.table_title ? `, ${c.table_title}` : '';
+      lines.push(`[${c.id}] (${c.source}, ${loc}${tblLabel}): ${String(c.text || '').slice(0, 240).replace(/\s+/g, ' ')}…`);
     }
   }
   lines.push('', 'Note: Generated deterministically from saved evidence (no external AI provider key configured).');
@@ -315,7 +376,7 @@ app.get('/api/documents/latest/results', requireAuth, async (req, res) => {
   try {
     const result = await getLatestExecutionRecord(req.dbUser.id);
     if (!result) return res.status(404).json({ detail: 'No document execution is available' });
-    res.json(result);
+    res.json(decorateExecution(result));
   } catch (err) {
     sendDbError(res, err);
   }
@@ -332,7 +393,9 @@ app.get('/api/documents/history', requireAuth, async (req, res) => {
         upload_timestamp: item.upload_timestamp,
         status: item.status || 'unknown',
         orchestration_status: item.orchestration_status || 'unknown',
+        workflow_status: item.workflow?.status || null,
         evaluation_status: item.evaluation_status || 'unknown',
+        evaluation_score: item.evaluation?.overall_score ?? null,
       }));
     res.json({ executions: list, persistence: persistenceMode() });
   } catch (err) {
@@ -344,19 +407,202 @@ app.get('/api/documents/:documentId/results', requireAuth, async (req, res) => {
   try {
     const result = await getExecutionRecord(req.dbUser.id, req.params.documentId);
     if (!result) return res.status(404).json({ detail: 'Document execution not found' });
-    res.json(result);
+    res.json(decorateExecution(result));
   } catch (err) {
     sendDbError(res, err);
+  }
+});
+
+app.post('/api/documents/:executionId/workflow/resume', requireAuth, async (req, res) => {
+  const { executionId } = req.params;
+  const rawRetryStage = req.body?.retry_from_stage;
+  let retryFromStage = null;
+  if (rawRetryStage !== undefined && rawRetryStage !== null && rawRetryStage !== '') {
+    const parsed = Number(rawRetryStage);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 6) {
+      return res.status(422).json({ detail: 'retry_from_stage must be an integer between 1 and 6.' });
+    }
+    retryFromStage = parsed;
+  }
+
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, executionId);
+    if (!execution) return res.status(404).json({ detail: 'Execution was not found.' });
+
+    const pages = Array.isArray(execution.pages) ? execution.pages : [];
+    const sheets = Array.isArray(execution.sheets) ? execution.sheets : [];
+    const tables = Array.isArray(execution.tables) ? execution.tables : [];
+    const reconstructedContent = pages.length
+      ? pages.map((p) => String(p.text || '')).join('\n\n')
+      : sheets.length
+        ? sheets.map((s) => `${s.sheet_name || 'Sheet'}\n${(s.rows || []).map((r) => r.join(' | ')).join('\n')}`).join('\n\n')
+        : String(execution.content_preview || '');
+
+    const resumeWorkflow = hydrateWorkflowForResume(execution);
+    const firstNonCompleted = (resumeWorkflow?.stages || []).find((s) => s.status !== 'COMPLETED')?.stage_number ?? null;
+    const targetStage = retryFromStage ?? firstNonCompleted ?? 4;
+
+    if (targetStage <= 3 && !pages.length && !sheets.length && !reconstructedContent.trim()) {
+      return res.status(409).json({
+        detail: 'Source document text is not available for Stages 1–3 retry. Please re-upload the original document.',
+      });
+    }
+
+    const doc = {
+      filename: execution.filename || 'Uploaded document',
+      file_type: execution.file_type || 'pdf',
+      document_type: execution.document_agent?.document_type || execution.file_type || 'pdf',
+      content: reconstructedContent,
+      semantic_content: String(execution.semantic_content_preview || reconstructedContent),
+      pages,
+      sheets,
+      tables,
+      table_count: execution.table_count ?? tables.length,
+      document_metadata: execution.document_metadata || {},
+      warnings: Array.isArray(execution.document_warnings) ? execution.document_warnings : [],
+      table_extraction_meta: execution.document_agent?.table_extraction_meta || null,
+    };
+
+    const pipeline = await orchestrateDocument(doc, executionId, {
+      userId: req.dbUser.id,
+      resumeFromWorkflow: resumeWorkflow,
+      retryFromStage: targetStage,
+    });
+    const pipelineStatus = pipeline.orchestration_status || 'partial';
+
+    const updated = {
+      ...execution,
+      ...pipeline,
+      workflow: compactWorkflowForStorage(pipeline.workflow),
+      status: pipelineStatus === 'success' ? 'success' : pipelineStatus === 'partial' ? 'partial' : 'failed',
+      analyst_reviews: Array.isArray(execution.analyst_reviews) ? execution.analyst_reviews : [],
+      retrieval_evaluation: execution.retrieval_evaluation || null,
+      workflow_resumed_at: new Date().toISOString(),
+    };
+
+    await saveExecutionRecord(req.dbUser.id, executionId, updated);
+    res.json(decorateExecution(updated));
+  } catch (err) {
+    sendDbError(res, err, 'Could not resume the six-agent workflow.');
+  }
+});
+
+app.post('/api/documents/:executionId/disagreements/review', requireAuth, async (req, res) => {
+  const { executionId } = req.params;
+  const disagreementId = String(req.body?.disagreement_id || '').trim();
+  const itemId = req.body?.item_id ? String(req.body.item_id).trim() : null;
+  const nextStatus = req.body?.status === 'open' ? 'open' : 'reviewed';
+  const note = String(req.body?.note || '').trim().slice(0, 1000);
+  if (!disagreementId) {
+    return res.status(422).json({ detail: 'disagreement_id is required.' });
+  }
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, executionId);
+    if (!execution) return res.status(404).json({ detail: 'Execution was not found.' });
+    const entry = {
+      review_id: crypto.randomUUID(),
+      disagreement_id: disagreementId,
+      item_id: itemId,
+      status: nextStatus,
+      note,
+      reviewed_by: req.dbUser.displayName || req.dbUser.email || 'Analyst',
+      reviewer_uid: req.user.uid,
+      reviewed_at: new Date().toISOString(),
+    };
+    const reviews = [...(Array.isArray(execution.analyst_reviews) ? execution.analyst_reviews : []), entry];
+    const updated = {
+      ...execution,
+      analyst_reviews: reviews,
+    };
+    // Keep original extracted values strictly untouched; only append audit record & recompute verification overlay.
+    updated.evidence_verification = enrichEvidenceVerification(updated);
+    await saveExecutionRecord(req.dbUser.id, executionId, updated);
+    res.json({
+      status: 'success',
+      review: entry,
+      analyst_reviews: reviews,
+      evidence_verification: updated.evidence_verification,
+      analyst_explanations: decorateExecution(updated).analyst_explanations,
+    });
+  } catch (err) {
+    sendDbError(res, err, 'Could not save analyst review status.');
+  }
+});
+
+app.post('/api/documents/:executionId/retrieval-evaluation/run', requireAuth, async (req, res) => {
+  const { executionId } = req.params;
+  const topK = Math.max(1, Math.min(Number(req.body?.top_k) || 5, 20));
+  const mode = ['hybrid', 'vector', 'bm25'].includes(req.body?.mode) ? req.body.mode : 'hybrid';
+  try {
+    const execution = await getExecutionRecord(req.dbUser.id, executionId);
+    if (!execution) return res.status(404).json({ detail: 'Execution was not found.' });
+    const metrics = (execution.validated_extraction?.metrics || execution.extraction?.metrics || [])
+      .filter((m) => m && m.name && (m.page !== null || m.sheet !== null));
+    const seen = new Set();
+    const testCases = [];
+    for (const m of metrics) {
+      const label = String(m.name).replace(/_/g, ' ');
+      const k = `${label}|${m.page ?? m.sheet}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const tc = {
+        query: `${label} ${m.period || ''}`.trim(),
+        filters: { document_id: executionId },
+      };
+      if (m.page !== null && m.page !== undefined) tc.expected_pages = [Number(m.page)];
+      else if (m.sheet) tc.expected_sheets = [String(m.sheet)];
+      if (m.source_text || m.evidence) {
+        tc.expected_evidence = [String(m.source_text || m.evidence).slice(0, 80)];
+      }
+      testCases.push(tc);
+      if (testCases.length >= 6) break;
+    }
+    if (!testCases.length) {
+      return res.status(422).json({
+        detail: 'No cited metrics with page or sheet references are available to run automatic retrieval evaluation on this document.',
+      });
+    }
+    const report = await evaluateRetrieval(testCases, {
+      userId: req.dbUser.id,
+      topK,
+      mode,
+    });
+    const savedEval = {
+      ...report,
+      top_k: topK,
+      mode,
+      evaluated_at: new Date().toISOString(),
+      source: 'document_derived_queries',
+    };
+    const updated = { ...execution, retrieval_evaluation: savedEval };
+    await saveExecutionRecord(req.dbUser.id, executionId, updated);
+    res.json(savedEval);
+  } catch (err) {
+    sendDbError(res, err, 'Retrieval evaluation failed.');
+  }
+});
+
+app.get('/api/documents/:executionId/reports/preview', requireAuth, async (req, res) => {
+  const { executionId } = req.params;
+  const agent = req.query.agent && AGENTS.has(String(req.query.agent)) ? String(req.query.agent) : 'complete';
+  const includeEvaluation = parseBoolFlag(req.query.include_evaluation, true);
+  try {
+    const result = await getExecutionRecord(req.dbUser.id, executionId);
+    if (!result) return res.status(404).json({ detail: 'Execution was not found.' });
+    res.json(buildReportDocument(result, { agent, includeEvaluation }));
+  } catch (err) {
+    sendDbError(res, err, 'Could not build report preview from the stored execution.');
   }
 });
 
 app.get('/api/documents/:executionId/reports/:agent', requireAuth, async (req, res) => {
   const { executionId, agent } = req.params;
   if (!AGENTS.has(agent)) return res.status(404).json({ detail: 'Report section not found' });
+  const includeEvaluation = parseBoolFlag(req.query.include_evaluation, true);
   try {
     const result = await getExecutionRecord(req.dbUser.id, executionId);
     if (!result) return res.status(404).json({ detail: 'Execution was not found.' });
-    const content = await renderPdf(result, agent);
+    const content = await renderPdf(result, agent, { includeEvaluation });
     const filename = safeFilename(result, agent, 'pdf');
     const telemetry = await recordGeneratedReport(req.dbUser.id, executionId, agent, 'pdf', filename, content.length);
     const inline = req.query.inline === 'true' || req.query.inline === '1';
@@ -375,11 +621,12 @@ app.get('/api/documents/:executionId/reports/:agent', requireAuth, async (req, r
 app.get('/api/documents/:executionId/exports/:agent.json', requireAuth, async (req, res) => {
   const { executionId, agent } = req.params;
   if (!AGENTS.has(agent)) return res.status(404).json({ detail: 'Report section not found' });
+  const includeEvaluation = parseBoolFlag(req.query.include_evaluation, true);
   try {
     const result = await getExecutionRecord(req.dbUser.id, executionId);
     if (!result) return res.status(404).json({ detail: 'Execution was not found.' });
     const filename = safeFilename(result, agent, 'json');
-    const body = JSON.stringify(agentPayload(result, agent), null, 2);
+    const body = JSON.stringify(agentPayload(result, agent, { includeEvaluation }), null, 2);
     const telemetry = await recordGeneratedReport(req.dbUser.id, executionId, agent, 'json', filename, Buffer.byteLength(body, 'utf8'));
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -458,7 +705,7 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
         usage_stats: usageStats,
         api_usage: usageStats,
       };
-      return res.json(result);
+      return res.json(decorateExecution(result));
     }
 
     await recordCacheEvent(false, executionId, req.dbUser.id);
@@ -493,6 +740,7 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
       document_metadata: extracted.document_metadata,
       document_warnings: extracted.warnings,
       ...pipeline,
+      workflow: compactWorkflowForStorage(pipeline.workflow),
       analysis_note: isDbConfigured
         ? 'Analysis is consolidated from source-backed extraction, red-flag findings, and persistent PostgreSQL pgvector hybrid retrieval context.'
         : 'Analysis is consolidated from source-backed extraction, red-flag findings, and in-memory BM25 lexical retrieval (PostgreSQL/pgvector not configured).',
@@ -510,7 +758,7 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
     };
 
     await saveExecutionRecord(req.dbUser.id, executionId, result, contentHash, sessionId);
-    res.json(result);
+    res.json(decorateExecution(result));
   } catch (err) {
     const isDbErr = Boolean(err.message?.includes('Database'));
     const isClientValidation = /Invalid |Only PDF|empty|exceeds/i.test(String(err.message || ''));
@@ -535,13 +783,18 @@ function eligibleFromExecution(result) {
   if (!Array.isArray(metrics) || !metrics.length) return null;
   const meta = result.document_metadata || {};
   const company = meta.company_name || meta.company || result.company_name || result.company || null;
-  const periods = [...new Set(metrics.map((m) => String(m.period || '')).filter(Boolean))]
+  const periodMap = new Map();
+  for (const m of metrics) {
+    const resolved = resolveReportingPeriod(m.reporting_period || m.period || '', m.source_text || m.evidence || '');
+    if (!resolved.valid || resolved.frequency !== 'annual') continue;
+    if (!periodMap.has(resolved.canonical_id)) periodMap.set(resolved.canonical_id, resolved);
+  }
+  const periods = [...periodMap.values()]
     .sort((a, b) => {
-      const ka = periodKey(a) || [-1, -1];
-      const kb = periodKey(b) || [-1, -1];
-      if (ka[0] !== kb[0]) return ka[0] - kb[0];
-      return ka[1] - kb[1];
-    });
+      if (a.end_date && b.end_date && a.end_date !== b.end_date) return a.end_date.localeCompare(b.end_date);
+      return (a.fiscal_year || 0) - (b.fiscal_year || 0);
+    })
+    .map((p) => p.display_label);
   const scopes = [...new Set(metrics.map((m) => m.reporting_scope).filter((s) => s === 'standalone' || s === 'consolidated'))].sort();
   return {
     document_id: result.execution_id,
@@ -550,6 +803,7 @@ function eligibleFromExecution(result) {
     company_identity_source: company ? 'document_metadata' : null,
     periods,
     scopes,
+    has_unknown_scope: metrics.some((m) => !m.reporting_scope || m.reporting_scope === 'unknown'),
     metric_count: metrics.length,
     validation_status: result.validation_status || 'unknown',
     orchestration_status: result.orchestration_status || result.status || 'unknown',
@@ -570,10 +824,24 @@ app.get('/api/comparison/year-over-year/:executionId', requireAuth, async (req, 
   try {
     const execution = await getExecutionRecord(req.dbUser.id, req.params.executionId);
     if (!execution) return res.status(404).json({ detail: 'This analysis execution is not available.' });
-    const result = compareLatestYears(execution);
+    const options = {
+      previousPeriod: req.query.previous_period ? String(req.query.previous_period) : undefined,
+      currentPeriod: req.query.current_period ? String(req.query.current_period) : undefined,
+      scope: req.query.scope ? String(req.query.scope) : undefined,
+    };
+    const result = compareLatestYears(execution, options);
     result.comparison_kind = 'year_over_year';
-    const stableId = crypto.createHash('sha256').update(`yoy:${req.dbUser.id}:${req.params.executionId}`).digest('hex');
-    result.configuration = { execution_id: req.params.executionId, method: 'deterministic_latest_two_validated_periods' };
+    result.execution_id = req.params.executionId;
+    result.analyst_explanation = buildYoYExplanation(result, result.company_name);
+    const cacheKey = `yoy:${req.dbUser.id}:${req.params.executionId}:${options.previousPeriod || 'auto'}:${options.currentPeriod || 'auto'}:${options.scope || 'auto'}`;
+    const stableId = crypto.createHash('sha256').update(cacheKey).digest('hex');
+    result.configuration = {
+      execution_id: req.params.executionId,
+      previous_period: result.previous_period,
+      current_period: result.current_period,
+      scope: result.selected_scope,
+      method: options.previousPeriod && options.currentPeriod ? 'user_selected_periods' : 'deterministic_latest_two_validated_periods',
+    };
     result.comparison_id = await saveComparisonRecord(req.dbUser.id, result, stableId);
     res.json(result);
   } catch (err) {
@@ -638,6 +906,7 @@ app.post('/api/comparison/compare', requireAuth, async (req, res) => {
       scope: p.scope || null,
     });
 
+    result.analyst_explanation = buildPeerExplanation(result);
     const comparisonId = await saveComparisonRecord(req.dbUser.id, {
       ...result,
       comparison_kind: 'peer',
@@ -824,18 +1093,43 @@ async function generateResearchAnswer(userId, executionId, question, history) {
   const chunks = searchOut.results || [];
   const citedChunks = chunks.map((chunk, i) => ({
     id: `S${i + 1}`,
+    document_id: chunk.document_id || executionId,
     source: chunk.source || execution.filename || 'Uploaded document',
     section: chunk.section || 'Document',
     section_heading: chunk.section_heading || '',
     section_type: chunk.section_type || 'general',
+    table_id: chunk.table_id || null,
+    table_title: chunk.table_title || chunk.section_heading || null,
+    table_group_id: chunk.table_group_id || null,
+    continued_from_page: chunk.continued_from_page ?? null,
+    column_headings: Array.isArray(chunk.column_headings) ? chunk.column_headings : [],
+    row_headings: Array.isArray(chunk.row_headings) ? chunk.row_headings : [],
+    structured_table: chunk.structured_table || null,
+    supporting_evidence: chunk.supporting_evidence || null,
+    is_table: Boolean(chunk.is_table),
+    currency: chunk.currency || '',
+    unit: chunk.unit || '',
+    periods: Array.isArray(chunk.periods) ? chunk.periods : [],
     page: chunk.page ?? null,
     sheet: chunk.sheet ?? null,
     reporting_scope: chunk.reporting_scope || 'unknown',
     score: chunk.score,
     cosine_similarity: chunk.cosine_similarity,
     bm25_score: chunk.bm25_score,
+    exact_numeric_score: chunk.exact_numeric_score ?? 0,
+    matched_numbers: Array.isArray(chunk.matched_numbers) ? chunk.matched_numbers : [],
+    matched_periods: Array.isArray(chunk.matched_periods) ? chunk.matched_periods : [],
+    table_boost: chunk.table_boost ?? 0,
     text: chunk.text || '',
   }));
+
+  const reconstructed = reconstructFinancialContext({
+    retrievedChunks: citedChunks,
+    validatedMetrics: execution.validated_extraction?.metrics || [],
+    filename: execution.filename || 'Uploaded document',
+    documentId: executionId,
+    maxMetrics: 120,
+  });
 
   let answer = '';
   let provider = 'deterministic_evidence';
@@ -845,7 +1139,7 @@ async function generateResearchAnswer(userId, executionId, question, history) {
       const messages = [
         {
           role: 'system',
-          content: 'You are MarketPulse, an evidence-grounded financial research assistant. Answer using ONLY the supplied validated financial analysis and retrieved passages. Cite passages as [S1], etc. Include page numbers and standalone/consolidated scope. Never invent numbers.',
+          content: 'You are MarketPulse, an evidence-grounded financial research assistant. Answer using ONLY the supplied verified financial metrics, structured tables, and reconstructed source passages. Cite passages as [S1], etc. For EVERY financial figure, state its exact source reference: document, page/sheet, table, row, column, original value, currency, unit, financial year, reporting scope (consolidated/standalone), and verification status. NEVER invent numbers, extrapolate, or make unsupported financial claims. If evidence is missing, state that verified evidence is unavailable.',
         },
         ...history.slice(-10).map((m) => ({ role: m.role, content: String(m.content || '').slice(0, 4000) })),
         {
@@ -853,11 +1147,28 @@ async function generateResearchAnswer(userId, executionId, question, history) {
           content: JSON.stringify({
             saved_financial_analysis: {
               document: { execution_id: execution.execution_id, filename: execution.filename },
-              validated_metrics: (execution.validated_extraction?.metrics || []).slice(0, 120),
+              validated_metrics_context: reconstructed.formatted_metrics_block,
+              validated_metrics_structured: reconstructed.structured_metrics,
               calculations: (execution.validated_extraction?.calculations || []).slice(0, 60),
               red_flags: (execution.red_flags?.findings || []).slice(0, 40),
             },
-            retrieved_source_passages: citedChunks,
+            retrieved_source_passages: reconstructed.reconstructed_passages.map((p) => ({
+              id: p.id,
+              context_header: p.context_header,
+              supporting_evidence: p.supporting_evidence,
+              structured_table: p.structured_table || null,
+              source: p.source,
+              section: p.section,
+              page: p.page,
+              sheet: p.sheet,
+              table: p.table_title,
+              table_id: p.table_id,
+              column_headings: p.column_headings,
+              row_headings: p.row_headings,
+              reporting_scope: p.reporting_scope,
+              is_table: p.is_table,
+              reconstructed_text: p.reconstructed_text,
+            })),
             question,
           }),
         },
@@ -877,6 +1188,15 @@ async function generateResearchAnswer(userId, executionId, question, history) {
     answer = buildGroundedFallbackAnswer(execution, question, citedChunks);
   }
 
+  const claimVerification = auditGeneratedClaims(answer, {
+    validatedMetrics: execution.validated_extraction?.metrics || [],
+    calculations: execution.validated_extraction?.calculations || [],
+    retrievedPassages: citedChunks,
+  });
+  if (!claimVerification.all_supported && claimVerification.unsupported_claims.length) {
+    answer = `${answer}\n\n[Verification Notice: The following numeric figure(s) could not be matched verbatim against the cited document evidence: ${claimVerification.unsupported_claims.join(', ')}. Treat them as unverified.]`;
+  }
+
   return {
     status: 'success',
     agent: 'research',
@@ -885,14 +1205,25 @@ async function generateResearchAnswer(userId, executionId, question, history) {
     answer,
     citations: citedChunks.map((c) => ({
       id: c.id,
+      document_id: c.document_id,
       source: c.source,
       section: c.section,
+      table: c.table_title,
+      table_id: c.table_id,
+      column_headings: c.column_headings,
+      row_headings: c.row_headings,
+      continued_from_page: c.continued_from_page,
       page: c.page,
       sheet: c.sheet,
       section_type: c.section_type,
+      is_table: c.is_table,
       reporting_scope: c.reporting_scope,
       score: c.score,
       cosine_similarity: c.cosine_similarity,
+      matched_numbers: c.matched_numbers,
+      matched_periods: c.matched_periods,
+      supporting_evidence: c.supporting_evidence,
+      structured_table: c.structured_table,
     })),
     rag: {
       status: citedChunks.length ? 'success' : 'unavailable_or_no_matches',
@@ -903,6 +1234,14 @@ async function generateResearchAnswer(userId, executionId, question, history) {
       embedding_error: searchOut.embedding_error || null,
       embedding_model: searchOut.embedding_model,
       retrieved_chunks: citedChunks.length,
+      exact_numeric_matches: searchOut.exact_numeric_matches || 0,
+      context_reconstructed: true,
+      claim_verification: claimVerification,
+      retrieval_signals: {
+        exact_numeric_matches: searchOut.exact_numeric_matches || 0,
+        retrieval_mode: searchOut.retrieval_mode,
+        table_chunks_retrieved: citedChunks.filter((c) => c.is_table).length,
+      },
       persistence: searchOut.persistence || vectorDbMode(),
     },
     source_execution: { filename: execution.filename, execution_id: executionId },
@@ -1178,18 +1517,68 @@ app.get('/api/agents/status/:executionId', requireAuth, async (req, res) => {
 });
 
 // ============================================================
-// Serve Static Frontend
+// Serve React Frontend (Vite middleware in dev, dist/ in prod)
 // ============================================================
-const frontendDir = path.join(__dirname, 'frontend');
-app.use(express.static(frontendDir));
+const distDir = path.join(__dirname, 'dist');
 
-app.get('*', (req, res) => {
-  if (req.path.startsWith('/api/')) {
-    return res.status(404).json({ detail: 'API endpoint not found' });
+async function startServer() {
+  if (!isProduction && fs.existsSync(path.join(__dirname, 'vite.config.ts'))) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/')) return next();
+      return vite.middlewares(req, res, next);
+    });
+    app.get('*', async (req, res, next) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ detail: 'API endpoint not found' });
+      }
+      try {
+        const htmlPath = path.join(__dirname, 'index.html');
+        const template = fs.readFileSync(htmlPath, 'utf8');
+        const html = await vite.transformIndexHtml(req.originalUrl, template);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
+      } catch (err) {
+        next(err);
+      }
+    });
+  } else {
+    app.use(express.static(distDir));
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ detail: 'API endpoint not found' });
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
   }
-  res.sendFile(path.join(frontendDir, 'index.html'));
+
+  // Guarantee all unknown /api/* routes (GET/POST/PUT/PATCH/DELETE) return JSON, never HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ detail: 'API endpoint not found' });
+  });
+
+  // Guarantee Express middleware/body-parser/route errors on /api/* return JSON, never HTML
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (req.originalUrl?.startsWith('/api/') || req.path?.startsWith('/api/')) {
+      const status = Number(err?.status || err?.statusCode) || 500;
+      return res.status(status).json({
+        detail: err?.message || 'Unexpected server error',
+      });
+    }
+    return next(err);
+  });
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`MarketPulse server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start MarketPulse server:', err);
+  process.exit(1);
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`MarketPulse server listening on http://0.0.0.0:${PORT}`);
-});

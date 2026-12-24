@@ -203,15 +203,48 @@ export async function embedTexts(texts, options = {}) {
   };
 }
 
-export async function generateInteractionText({ systemInstruction, prompt, model = DEFAULT_TEXT_MODEL }) {
+function extractInteractionText(interaction) {
+  if (typeof interaction?.output_text === 'string' && interaction.output_text.trim()) {
+    return interaction.output_text;
+  }
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  const parts = [];
+  for (const step of steps) {
+    if (step?.type === 'model_output' && Array.isArray(step?.content)) {
+      for (const block of step.content) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          parts.push(block.text);
+        }
+      }
+    } else if (step?.type === 'model_output' && typeof step?.text === 'string') {
+      parts.push(step.text);
+    }
+  }
+  return parts.join('');
+}
+
+export async function generateInteractionText({
+  systemInstruction,
+  prompt,
+  model = DEFAULT_TEXT_MODEL,
+  responseFormat = null,
+  thinkingLevel = null,
+}) {
   const ai = getGeminiClient();
   if (!ai) throw new Error('GEMINI_API_KEY is not configured.');
-  const interaction = await retryTransient(() => ai.interactions.create({
+  const payload = {
     model,
     system_instruction: systemInstruction,
     input: prompt,
     store: false,
-  }));
+  };
+  if (responseFormat && typeof responseFormat === 'object') {
+    payload.response_format = responseFormat;
+  }
+  if (thinkingLevel && typeof thinkingLevel === 'string') {
+    payload.generation_config = { thinking_level: thinkingLevel };
+  }
+  const interaction = await retryTransient(() => ai.interactions.create(payload));
   const rawTokens =
     interaction?.usage?.total_tokens ??
     interaction?.usage_metadata?.total_token_count ??
@@ -219,9 +252,99 @@ export async function generateInteractionText({ systemInstruction, prompt, model
     null;
   const tokens = rawTokens !== null && Number.isFinite(Number(rawTokens)) ? Number(rawTokens) : null;
   return {
-    text: interaction?.output_text || '',
+    text: extractInteractionText(interaction),
     model,
     provider: 'gemini',
     tokens,
+    status: interaction?.status || 'completed',
   };
+}
+
+/**
+ * Performs multimodal OCR on a scanned or low-text PDF using Gemini Interactions API.
+ * Strictly server-side and invoked only when selectable PDF text extraction is insufficient.
+ */
+export async function ocrPdfWithGemini(pdfBuffer, { model = DEFAULT_TEXT_MODEL } = {}) {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return { status: 'unavailable', text: '', pages: [], error: 'GEMINI_API_KEY is not configured for OCR.' };
+  }
+  const bytes = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer || []);
+  if (!bytes.length) {
+    return { status: 'failed', text: '', pages: [], error: 'Empty PDF buffer supplied to OCR.' };
+  }
+  // Keep inline multimodal OCR bounded to reasonable upload sizes (<= 10 MB)
+  if (bytes.length > 10 * 1024 * 1024) {
+    return {
+      status: 'skipped_size_limit',
+      text: '',
+      pages: [],
+      error: 'Scanned PDF exceeds 10 MB inline OCR limit.',
+    };
+  }
+  try {
+    const base64Pdf = bytes.toString('base64');
+    const interaction = await retryTransient(() =>
+      ai.interactions.create({
+        model,
+        system_instruction:
+          'You are an exact financial-document OCR engine. Transcribe EVERY visible page, financial statement heading, currency/unit line, table header, row label, footnote reference, and number verbatim. Preserve negative numbers in parentheses. Return strict JSON: { "pages": [ { "page": 1, "text": "..." } ] }. Never invent missing values.',
+        input: [
+          {
+            type: 'document',
+            mime_type: 'application/pdf',
+            data: base64Pdf,
+          },
+          {
+            type: 'text',
+            text: 'Transcribe all pages and financial tables verbatim with exact page numbers.',
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              pages: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    page: { type: 'integer' },
+                    text: { type: 'string' },
+                  },
+                  required: ['page', 'text'],
+                },
+              },
+            },
+            required: ['pages'],
+          },
+        },
+        store: false,
+      }),
+    );
+    const raw = extractInteractionText(interaction);
+    const parsed = JSON.parse(String(raw || '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim());
+    const pages = Array.isArray(parsed?.pages)
+      ? parsed.pages
+          .filter((p) => Number.isInteger(Number(p?.page)) && String(p?.text || '').trim())
+          .map((p) => ({ page: Number(p.page), text: String(p.text).trim() }))
+      : [];
+    return {
+      status: pages.length ? 'ok' : 'empty',
+      text: pages.map((p) => p.text).join('\n\n'),
+      pages,
+      model,
+      error: pages.length ? null : 'OCR returned no readable page text.',
+    };
+  } catch (err) {
+    return {
+      status: 'failed',
+      text: '',
+      pages: [],
+      model,
+      error: err?.message || 'Gemini OCR request failed.',
+    };
+  }
 }

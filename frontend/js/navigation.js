@@ -1,4 +1,4 @@
-﻿// navigation.js — hash router and page rendering
+// navigation.js — hash router and page rendering
 // FEATURES is available for future milestone flag checks
 // import { FEATURES } from './config.js';
 import {
@@ -20,7 +20,6 @@ const ROUTES = {
   '#financial-analysis': renderFinancialAnalysis,
   '#financial-health': renderFinancialHealth,
   '#risk-intelligence': renderRiskIntelligence,
-  '#ai-agents': renderAIAgents,
   '#peer-comparison': renderPeerComparison,
   '#reports': renderReports
 };
@@ -76,16 +75,6 @@ function renderOverview() {
           <button class="btn-ghost btn-sm rs-open-btn" data-id="${s.id}">Open</button>
         </div>`).join('');
 
-  const agentStatusHTML = AGENT_ROSTER.map(a => `
-    <div class="agent-status-card">
-      <div class="agent-status-icon" style="background:${a.color}22; color:${a.color}">
-        <i data-lucide="${a.icon}"></i>
-      </div>
-      <div class="agent-status-info">
-        <span class="agent-status-name">${a.name}</span>
-        <span class="badge-not-connected">Not Connected</span>
-      </div>
-    </div>`).join('');
 
   setContent(`
     <div class="page-overview">
@@ -135,11 +124,9 @@ function renderOverview() {
         </div>
         <div class="overview-card">
           <div class="card-header">
-            <h2 class="card-title"><i data-lucide="bot"></i> AI Agent Status</h2>
-            <span class="status-note">Future milestone</span>
+            <h2 class="card-title"><i data-lucide="file-check"></i> Data Policy</h2>
           </div>
-          <div class="agent-status-panel">${agentStatusHTML}</div>
-          <p class="agent-status-footnote">Agents will connect to the Grok API in a future milestone. No analysis has been performed.</p>
+          <p class="agent-status-footnote">Financial values are shown only when verified with clear period, scope, unit, and source references.</p>
         </div>
       </div>
     </div>`);
@@ -957,7 +944,7 @@ function renderFinancialAnalysis() {
         <div class="ph-chart-block"><div class="ph-chart-label">Revenue Trend</div></div>
         <div class="ph-chart-block"><div class="ph-chart-label">Margin Analysis</div></div>
       </div>
-      ${comingSoonOverlay('Financial Analysis', 'Powered by Financial Extraction Agent + Financial Analysis Agent', 'Milestone 3')}
+      ${comingSoonOverlay('Financial Analysis', 'Income statements, balance sheets, and cash flow performance', 'Preview')}
     </div>`);
   reInitIcons();
 }
@@ -978,7 +965,7 @@ function renderFinancialHealth() {
     `<div class="ph-ratio-card"><div class="ph-block ph-block-sm"></div><div class="ph-label">${r}</div></div>`).join('')}
         </div>
       </div>
-      ${comingSoonOverlay('Financial Health', 'Powered by Cash Flow Agent + Financial Analysis Agent', 'Milestone 3')}
+      ${comingSoonOverlay('Financial Health', 'Liquidity, solvency, profitability, and efficiency ratios', 'Preview')}
     </div>`);
   reInitIcons();
 }
@@ -1000,39 +987,7 @@ function renderRiskIntelligence() {
     `<div class="ph-risk-item"><div class="ph-block ph-block-xs"></div><div class="ph-label">${r}</div></div>`).join('')}
         </div>
       </div>
-      ${comingSoonOverlay('Risk Intelligence', 'Powered by Risk Assessment Agent', 'Milestone 4')}
-    </div>`);
-  reInitIcons();
-}
-
-function renderAIAgents() {
-  const agentHTML = AGENT_ROSTER.map(a => `
-    <div class="agent-card">
-      <div class="agent-card-header" style="background:linear-gradient(135deg,${a.color}22,${a.color}11)">
-        <div class="agent-card-icon" style="background:${a.color};color:#fff"><i data-lucide="${a.icon}"></i></div>
-        <span class="badge-not-connected">Not Connected</span>
-      </div>
-      <div class="agent-card-body">
-        <h3 class="agent-card-name">${a.name}</h3>
-        <p class="agent-card-role">${a.role}</p>
-        <div class="agent-card-io">
-          <div class="agent-io-row"><span class="io-label">Inputs: </span><span class="io-value">${a.inputs}</span></div>
-          <div class="agent-io-row"><span class="io-label">Outputs: </span><span class="io-value">${a.outputs}</span></div>
-        </div>
-      </div>
-    </div>`).join('');
-
-  setContent(`
-    <div class="page-ai-agents">
-      <div class="page-header">
-        <h1 class="page-title">AI Agents</h1>
-        <p class="page-subtitle">Seven specialised agents that will power MarketPulse analysis</p>
-      </div>
-      <div class="agents-notice">
-        <i data-lucide="info"></i>
-        <span>These agents will be connected to the Grok API in a future milestone. <strong>No analysis has been performed.</strong> This page shows the planned agent architecture.</span>
-      </div>
-      <div class="agents-grid">${agentHTML}</div>
+      ${comingSoonOverlay('Risk Intelligence', 'Evidence-linked financial risk disclosures', 'Preview')}
     </div>`);
   reInitIcons();
 }
@@ -1176,64 +1131,3 @@ function getFileIconClass(mime) {
   if (mime.includes('wordprocessing')) return 'icon-doc';
   return 'icon-file';
 }
-
-// ─── AGENT ROSTER ────────────────────────────────────────────────────────────
-
-const AGENT_ROSTER = [
-  {
-    name: 'Chief Financial Intelligence Agent',
-    role: 'Orchestrates all six specialist agents, synthesises their outputs into a final research report, and manages the full analysis workflow.',
-    inputs: 'Session context, user query, all agent outputs',
-    outputs: 'Consolidated research report, executive summary',
-    icon: 'crown',
-    color: '#155EEF'
-  },
-  {
-    name: 'Document Intelligence Agent',
-    role: 'Parses and classifies uploaded documents, extracts text chunks, and routes content to the appropriate specialist agents.',
-    inputs: 'Raw PDF, XLSX, CSV files',
-    outputs: 'Classified document type, structured text chunks',
-    icon: 'file-search',
-    color: '#7C3AED'
-  },
-  {
-    name: 'Financial Extraction Agent',
-    role: 'Extracts structured financial figures — revenue, EPS, margins, EBITDA — from document chunks and validates against XBRL tags.',
-    inputs: 'Document chunks',
-    outputs: 'Structured financial data tables',
-    icon: 'database',
-    color: '#059669'
-  },
-  {
-    name: 'Financial Analysis Agent',
-    role: 'Computes financial ratios, benchmarks metrics against industry standards, and identifies period-over-period trends.',
-    inputs: 'Structured financial data',
-    outputs: 'Ratio analysis, trend comparisons, benchmark flags',
-    icon: 'trending-up',
-    color: '#0891B2'
-  },
-  {
-    name: 'Growth Analysis Agent',
-    role: 'Identifies year-over-year and quarter-over-quarter growth rates, segment growth patterns, and guidance delta analysis.',
-    inputs: 'Multi-period financial data, earnings transcripts',
-    outputs: 'Growth rate tables, guidance comparison',
-    icon: 'bar-chart-2',
-    color: '#D97706'
-  },
-  {
-    name: 'Risk Assessment Agent',
-    role: 'Scans document text for risk language, litigation exposure, and regulatory mentions, then flags material risk factors with severity scores.',
-    inputs: 'Full document text, 10-K Part I risk section',
-    outputs: 'Risk heatmap, flagged phrases, severity scores',
-    icon: 'shield-alert',
-    color: '#DC2626'
-  },
-  {
-    name: 'Cash Flow Agent',
-    role: 'Analyses operating, investing, and financing cash flow statements, assessing liquidity, capital allocation, and free cash flow trends.',
-    inputs: 'Cash flow statement data',
-    outputs: 'FCF analysis, capital allocation breakdown, liquidity assessment',
-    icon: 'arrow-left-right',
-    color: '#0B4F6C'
-  }
-];

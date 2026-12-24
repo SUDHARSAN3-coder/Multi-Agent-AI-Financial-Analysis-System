@@ -1,4 +1,4 @@
-﻿// documents.js — MarketPulse document metadata management
+// documents.js — MarketPulse document metadata management
 import { getSessions, getSessionById } from './sessions.js';
 import { saveSessions, generateId, nowISO } from './storage.js';
 
@@ -29,7 +29,7 @@ export function addDocument(sessionId, input) {
     // AI financial analysis
     analysis: input.analysis || '',
 
-    // Evaluation Agent results
+    // Evidence quality evaluation results
     evaluation: input.evaluation || null,
     evaluationStatus: input.evaluationStatus || 'unknown',
 

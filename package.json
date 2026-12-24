@@ -8,15 +8,21 @@
     "dev": "ALLOW_LOCAL_DEMO_AUTH=true tsx server.js",
     "start": "tsx server.js",
     "typecheck": "tsc --noEmit",
-    "build": "node --check server.js && node --check server/store.js && node --check server/geminiClient.js && node --check server/vectorStore.js && node --check server/retrievalEval.js && node --check server/intelligenceEngine.js && node --check server/aiRouter.js && node --check server/documentProcessor.js && node --check server/comparison.js && node --check server/reportExport.js && npm run typecheck",
-    "lint": "node --check server.js && node --check server/store.js && node --check server/geminiClient.js && node --check server/vectorStore.js && node --check server/retrievalEval.js && node --check server/intelligenceEngine.js && node --check server/aiRouter.js && node --check server/documentProcessor.js && node --check server/comparison.js && node --check server/reportExport.js && npm run typecheck"
+    "build": "node --check server.js && node --check server/store.js && node --check server/geminiClient.js && node --check server/ragContext.js && node --check server/vectorStore.js && node --check server/retrievalEval.js && node --check server/intelligenceEngine.js && node --check server/aiRouter.js && node --check server/documentProcessor.js && node --check server/comparison.js && node --check server/reportExport.js && node --check server/langgraphWorkflow.js && node --check server/analystExplanations.js && npm run typecheck && vite build",
+    "lint": "node --check server.js && node --check server/store.js && node --check server/geminiClient.js && node --check server/ragContext.js && node --check server/vectorStore.js && node --check server/retrievalEval.js && node --check server/intelligenceEngine.js && node --check server/aiRouter.js && node --check server/documentProcessor.js && node --check server/comparison.js && node --check server/reportExport.js && node --check server/langgraphWorkflow.js && node --check server/analystExplanations.js && npm run typecheck"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
     "@google/genai": "^3.12.0",
+    "@langchain/core": "^1.5.7",
+    "@langchain/langgraph": "^1.8.2",
+    "@tailwindcss/vite": "^4.3.5",
     "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "drizzle-kit": "^0.31.11",
@@ -24,12 +30,19 @@
     "express": "^4.21.2",
     "firebase": "^13.5.1",
     "firebase-admin": "^14.7.0",
+    "lucide-react": "^1.96.0",
     "multer": "^1.4.5-lts.2",
     "pdf-lib": "^1.17.1",
     "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.11.3",
+    "tailwindcss": "^4.3.5",
     "tsx": "^4.23.16",
     "unpdf": "^0.12.1",
-    "xlsx": "^0.18.5"
+    "vite": "^8.4.6",
+    "xlsx": "^0.18.5",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",

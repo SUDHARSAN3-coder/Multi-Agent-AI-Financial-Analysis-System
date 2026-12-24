@@ -8,6 +8,7 @@ import { and, asc, desc, eq, gte, isNotNull, lte, sql } from 'drizzle-orm';
 import { db, isDbConfigured } from '../src/db/index.ts';
 import { documentChunks } from '../src/db/schema.ts';
 import { embedTexts, embedTextsWithProgress, isGeminiConfigured, EMBEDDING_MODEL } from './geminiClient.js';
+import { computeFinancialRetrievalSignals, extractNumericTokens } from './ragContext.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,11 +21,15 @@ const STOPWORDS = new Set([
 ]);
 
 export function tokenizeForSearch(text) {
-  return String(text || '')
+  const source = String(text || '');
+  const words = source
     .toLowerCase()
     .replace(/[^a-z0-9%]+/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 1 && !STOPWORDS.has(w));
+  // Preserve canonical exact numbers (e.g. "1,62,990" -> "162990", "48,200.50" -> "48200.5")
+  const numbers = extractNumericTokens(source);
+  return [...words, ...numbers];
 }
 
 function assertValidUserId(userId) {
@@ -73,6 +78,9 @@ function buildSqlWhere(userId, filters = {}) {
   }
   if (filters.section_type) {
     conds.push(eq(documentChunks.sectionType, String(filters.section_type).trim().toLowerCase()));
+  }
+  if (filters.is_table === true || filters.is_table === false) {
+    conds.push(eq(documentChunks.isTable, Boolean(filters.is_table)));
   }
   if (Number.isFinite(Number(filters.page_min))) {
     conds.push(gte(documentChunks.page, Number(filters.page_min)));
@@ -148,12 +156,136 @@ function computeBm25Scores(queryTokens, candidates) {
 }
 
 const memChunks = new Map();
+const memChunkMeta = new Map();
+const memTables = new Map();
+
+function tableStoreKey(uid, docId) {
+  return `${uid}::${docId}`;
+}
+
+function parseHeaderField(text, label) {
+  const re = new RegExp(`(?:^|\\|\\s*)${label}:\\s*([^|\\n]+)`, 'i');
+  const m = String(text || '').match(re);
+  return m ? m[1].trim() : null;
+}
+
+function hydrateChunkEvidence(rec) {
+  const meta = memChunkMeta.get(rec.id) || {};
+  const tableId = rec.table_id || meta.table_id || parseHeaderField(rec.text, 'TableID') || null;
+  const tableTitle = rec.table_title || meta.table_title || parseHeaderField(rec.text, 'Table') || rec.section_heading || null;
+  const tableGroupId = rec.table_group_id || meta.table_group_id || null;
+  const continuedFromPage = rec.continued_from_page ?? meta.continued_from_page ?? null;
+  const currency = rec.currency || meta.currency || parseHeaderField(rec.text, 'Currency') || '';
+  const unit = rec.unit || meta.unit || parseHeaderField(rec.text, 'Unit') || '';
+  const headerCols = parseHeaderField(rec.text, 'Columns');
+  const columnHeadings = Array.isArray(rec.column_headings) && rec.column_headings.length
+    ? rec.column_headings
+    : (Array.isArray(meta.column_headings) && meta.column_headings.length
+      ? meta.column_headings
+      : (headerCols ? headerCols.split(',').map((c) => c.trim()).filter(Boolean) : []));
+  const rowHeadings = Array.isArray(rec.row_headings) && rec.row_headings.length
+    ? rec.row_headings
+    : (Array.isArray(meta.row_headings) ? meta.row_headings : []);
+
+  let structuredTable = null;
+  if (tableId) {
+    const docTables = memTables.get(tableStoreKey(rec.user_id, rec.document_id)) || [];
+    structuredTable = docTables.find((t) => t.table_id === tableId) || null;
+  }
+
+  return {
+    table_id: tableId,
+    table_title: tableTitle,
+    table_group_id: tableGroupId,
+    continued_from_page: continuedFromPage,
+    currency,
+    unit,
+    column_headings: columnHeadings,
+    row_headings: rowHeadings,
+    structured_table: structuredTable
+      ? {
+          table_id: structuredTable.table_id,
+          title: structuredTable.title,
+          table_group_id: structuredTable.table_group_id || null,
+          page: structuredTable.page ?? null,
+          sheet: structuredTable.sheet_name ?? null,
+          continued_from_page: structuredTable.continued_from_page ?? null,
+          headers: structuredTable.headers || [],
+          column_headings: structuredTable.column_headings || structuredTable.headers || [],
+          row_headings: structuredTable.row_headings || [],
+          rows: Array.isArray(structuredTable.rows) ? structuredTable.rows.slice(0, 60) : [],
+          row_count: structuredTable.row_count ?? (structuredTable.rows?.length || 0),
+          currency: structuredTable.currency || currency,
+          unit: structuredTable.unit || unit,
+          periods: structuredTable.detected_periods || [],
+          scope: structuredTable.scope || rec.reporting_scope || 'unknown',
+        }
+      : null,
+    supporting_evidence: {
+      document: rec.source,
+      document_id: rec.document_id,
+      page: rec.page ?? null,
+      sheet: rec.sheet ?? null,
+      table: tableTitle,
+      table_id: tableId,
+      continued_from_page: continuedFromPage,
+      column_headings: columnHeadings,
+      row_headings: rowHeadings,
+      currency,
+      unit,
+      reporting_scope: rec.reporting_scope || 'unknown',
+      excerpt: String(rec.text || '').slice(0, 600),
+    },
+  };
+}
 
 class PostgresVectorStore {
+  async indexTables(userId, documentId, tables = []) {
+    const uid = assertValidUserId(userId);
+    const docId = String(documentId || '').trim();
+    if (!docId) return 0;
+    const key = tableStoreKey(uid, docId);
+    const normalized = (Array.isArray(tables) ? tables : []).map((t, idx) => {
+      const tableId = t.table_id || `tbl_${t.page ? `p${t.page}` : `s${idx + 1}`}_${idx + 1}`;
+      const headers = Array.isArray(t.headers) ? t.headers.map(String) : [];
+      const rows = Array.isArray(t.rows) ? t.rows.map((r) => (Array.isArray(r) ? r.map(String) : [String(r)])) : [];
+      const rowHeadings = Array.isArray(t.row_headings) && t.row_headings.length
+        ? t.row_headings.map(String)
+        : rows.map((r) => String(r[0] || '').trim()).filter(Boolean).slice(0, 200);
+      return {
+        ...t,
+        document_id: docId,
+        table_id: tableId,
+        title: t.title || t.section_heading || t.sheet_name || (t.page ? `Table ${idx + 1} (Page ${t.page})` : `Table ${idx + 1}`),
+        headers,
+        column_headings: Array.isArray(t.column_headings) && t.column_headings.length ? t.column_headings.map(String) : headers,
+        row_headings: rowHeadings,
+        rows,
+        row_count: t.row_count ?? rows.length,
+        column_count: t.column_count ?? headers.length,
+      };
+    });
+    memTables.set(key, normalized);
+    return normalized.length;
+  }
+
+  getStructuredTables(userId, documentId) {
+    const uid = assertValidUserId(userId);
+    const docId = String(documentId || '').trim();
+    if (!docId) return [];
+    return memTables.get(tableStoreKey(uid, docId)) || [];
+  }
+
   async deleteDocument(userId, documentId) {
     const uid = assertValidUserId(userId);
     const docId = String(documentId || '').trim();
     if (!docId) return 0;
+    memTables.delete(tableStoreKey(uid, docId));
+    for (const [k, rec] of memChunkMeta.entries()) {
+      if (rec.user_id === uid && rec.document_id === docId) {
+        memChunkMeta.delete(k);
+      }
+    }
     if (!isDbConfigured) {
       let count = 0;
       for (const [k, rec] of memChunks.entries()) {
@@ -244,7 +376,7 @@ class PostgresVectorStore {
           chunk.section ||
             (chunk.page ? `Page ${chunk.page}` : chunk.sheet ? `Sheet: ${chunk.sheet}` : 'Document'),
         ),
-        sectionHeading: String(chunk.section_heading || ''),
+        sectionHeading: String(chunk.section_heading || chunk.table_title || ''),
         sectionType: String(chunk.section_type || 'general').toLowerCase(),
         page: Number.isInteger(Number(chunk.page)) && chunk.page !== null ? Number(chunk.page) : null,
         sheet: chunk.sheet ? String(chunk.sheet) : null,
@@ -254,16 +386,41 @@ class PostgresVectorStore {
         isTable: Boolean(chunk.is_table),
         chunkIndex: idx,
         text: String(chunk.text || ''),
-        tokensJson: tokenizeForSearch(`${chunk.section_heading || ''} ${chunk.text || ''}`),
+        tokensJson: tokenizeForSearch(`${chunk.section_heading || ''} ${chunk.table_title || ''} ${(chunk.row_headings || []).join(' ')} ${(chunk.column_headings || []).join(' ')} ${chunk.text || ''}`),
         embedding: vec,
         embeddingModel: vec ? embeddingModel : null,
         embeddingDimensions: vec ? vec.length : null,
       };
     });
 
+    // Store rich table/evidence metadata alongside chunk IDs (and optional structured tables)
+    for (let i = 0; i < values.length; i++) {
+      const chunk = chunks[i];
+      const v = values[i];
+      memChunkMeta.set(v.id, {
+        user_id: uid,
+        document_id: docId,
+        table_id: chunk.table_id || null,
+        table_title: chunk.table_title || chunk.section_heading || null,
+        table_group_id: chunk.table_group_id || null,
+        continued_from_page: chunk.continued_from_page ?? null,
+        row_headings: Array.isArray(chunk.row_headings) ? chunk.row_headings.map(String) : [],
+        column_headings: Array.isArray(chunk.column_headings) ? chunk.column_headings.map(String) : [],
+        currency: chunk.currency || '',
+        unit: chunk.unit || '',
+      });
+    }
+    if (Array.isArray(options.tables) && options.tables.length) {
+      await this.indexTables(uid, docId, options.tables);
+    }
+
     if (!isDbConfigured) {
-      await this.deleteDocument(uid, docId);
-      for (const v of values) {
+      for (const [k, rec] of memChunks.entries()) {
+        if (rec.user_id === uid && rec.document_id === docId) memChunks.delete(k);
+      }
+      for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        const meta = memChunkMeta.get(v.id) || {};
         memChunks.set(v.id, {
           id: v.id,
           user_id: v.userId,
@@ -279,6 +436,14 @@ class PostgresVectorStore {
           reporting_scope: v.reportingScope,
           is_table: v.isTable,
           chunk_index: v.chunkIndex,
+          table_id: meta.table_id,
+          table_title: meta.table_title,
+          table_group_id: meta.table_group_id,
+          continued_from_page: meta.continued_from_page,
+          row_headings: meta.row_headings,
+          column_headings: meta.column_headings,
+          currency: meta.currency,
+          unit: meta.unit,
           text: v.text,
           tokens: v.tokensJson,
           embedding: v.embedding,
@@ -333,6 +498,8 @@ class PostgresVectorStore {
         if (docId && rec.document_id !== String(docId)) return false;
         if (filters.reporting_scope && rec.reporting_scope !== String(filters.reporting_scope).trim().toLowerCase()) return false;
         if (filters.section_type && rec.section_type !== String(filters.section_type).trim().toLowerCase()) return false;
+        if ((filters.is_table === true || filters.is_table === false) && Boolean(rec.is_table) !== Boolean(filters.is_table)) return false;
+        if (filters.table_id && (rec.table_id || memChunkMeta.get(rec.id)?.table_id) !== String(filters.table_id)) return false;
         if (Number.isFinite(Number(filters.page_min)) && (rec.page == null || rec.page < Number(filters.page_min))) return false;
         if (Number.isFinite(Number(filters.page_max)) && (rec.page == null || rec.page > Number(filters.page_max))) return false;
         return matchesSecondaryFilters(rec, filters);
@@ -341,11 +508,12 @@ class PostgresVectorStore {
         return {
           results: [],
           retrieval_mode: 'no_candidates',
-          bm25_engine: 'in_memory_bm25',
+          bm25_engine: 'in_memory_bm25_plus_numeric',
           semantic_search_active: false,
           vector_used: false,
+          exact_numeric_matches: 0,
           embedding_status: 'in_memory_fallback',
-          embedding_error: 'PostgreSQL is not configured; using in-memory BM25 lexical retrieval.',
+          embedding_error: 'PostgreSQL is not configured; using in-memory BM25 + exact numerical retrieval.',
           embedding_model: null,
           embedded_candidates: 0,
           total_candidates: 0,
@@ -355,35 +523,49 @@ class PostgresVectorStore {
       }
       const queryTokens = tokenizeForSearch(query);
       const ranked = computeBm25Scores(queryTokens, candidates)
-        .sort((a, b) => b.score - a.score);
-      const positive = ranked.filter((item) => item.score > 0);
-      const results = (positive.length ? positive : ranked).slice(0, safeTopK).map(({ rec, score }) => ({
-        id: rec.id,
-        document_id: rec.document_id,
-        source: rec.source,
-        section: rec.section,
-        section_heading: rec.section_heading,
-        section_type: rec.section_type,
-        page: rec.page,
-        sheet: rec.sheet,
-        company_name: rec.company_name,
-        periods: rec.periods,
-        reporting_scope: rec.reporting_scope,
-        is_table: rec.is_table,
-        text: rec.text,
-        score: Math.round(score * 10000) / 10000,
-        bm25_score: Math.round(score * 10000) / 10000,
-        cosine_similarity: null,
-      }));
+        .map(({ rec, score }) => {
+          const signals = computeFinancialRetrievalSignals(query, rec);
+          return { rec, bm25Score: score, signals, totalScore: score + signals.total_boost };
+        })
+        .sort((a, b) => b.totalScore - a.totalScore);
+      const positive = ranked.filter((item) => item.totalScore > 0);
+      const hasNumericHits = ranked.some((item) => item.signals.matched_numbers.length > 0);
+      const results = (positive.length ? positive : ranked).slice(0, safeTopK).map(({ rec, bm25Score, signals, totalScore }) => {
+        const evidenceMeta = hydrateChunkEvidence(rec);
+        return {
+          id: rec.id,
+          document_id: rec.document_id,
+          source: rec.source,
+          section: rec.section,
+          section_heading: rec.section_heading,
+          section_type: rec.section_type,
+          page: rec.page,
+          sheet: rec.sheet,
+          company_name: rec.company_name,
+          periods: rec.periods,
+          reporting_scope: rec.reporting_scope,
+          is_table: rec.is_table,
+          ...evidenceMeta,
+          text: rec.text,
+          score: Math.round(totalScore * 10000) / 10000,
+          bm25_score: Math.round(bm25Score * 10000) / 10000,
+          exact_numeric_score: signals.exact_numeric_score,
+          matched_numbers: signals.matched_numbers,
+          matched_periods: signals.matched_periods,
+          table_boost: signals.table_boost,
+          cosine_similarity: null,
+        };
+      });
       return {
         results,
-        retrieval_mode: 'bm25_lexical_only',
-        bm25_engine: 'in_memory_bm25',
+        retrieval_mode: hasNumericHits ? 'bm25_numeric_lexical' : 'bm25_lexical_only',
+        bm25_engine: 'in_memory_bm25_plus_numeric',
         fts_prefilter_used: false,
         semantic_search_active: false,
         vector_used: false,
+        exact_numeric_matches: results.reduce((sum, r) => sum + (r.matched_numbers?.length || 0), 0),
         embedding_status: 'in_memory_fallback',
-        embedding_error: 'PostgreSQL is not configured; using in-memory BM25 lexical retrieval.',
+        embedding_error: 'PostgreSQL is not configured; using in-memory BM25 + exact numerical retrieval.',
         embedding_model: null,
         embedded_candidates: 0,
         total_candidates: candidates.length,
@@ -586,11 +768,12 @@ class PostgresVectorStore {
       bm25ScoreMap.set(item.rec.id, item.score);
     });
 
-    // 4. Truthful scoring: dense cosine, RRF hybrid (k=60), or BM25-only fallback
+    // 4. Truthful scoring: dense cosine, RRF hybrid (k=60) + exact numeric/period/table signals, or BM25+numeric fallback
     const rrfK = 60;
     const scored = candidates.map((rec) => {
       const bm25Score = bm25ScoreMap.get(rec.id) || 0;
       const vectorScore = vectorScoreMap.get(rec.id) ?? null;
+      const signals = computeFinancialRetrievalSignals(query, rec);
       let combinedScore = 0;
 
       if (vectorUsed && mode === 'vector') {
@@ -600,11 +783,15 @@ class PostgresVectorStore {
         const lRank = bm25RankMap.get(rec.id);
         combinedScore =
           (vRank ? 1 / (rrfK + vRank) : 0) +
-          (lRank && bm25Score > 0 ? 1 / (rrfK + lRank) : 0);
+          (lRank && bm25Score > 0 ? 1 / (rrfK + lRank) : 0) +
+          signals.exact_numeric_score * 0.03 +
+          signals.period_match_score * 0.01 +
+          (signals.table_boost > 0 ? 0.008 : 0);
       } else {
-        combinedScore = bm25Score;
+        combinedScore = bm25Score + signals.total_boost;
       }
 
+      const evidenceMeta = hydrateChunkEvidence(rec);
       return {
         id: rec.id,
         document_id: rec.document_id,
@@ -618,15 +805,21 @@ class PostgresVectorStore {
         periods: rec.periods,
         reporting_scope: rec.reporting_scope,
         is_table: rec.is_table,
+        ...evidenceMeta,
         text: rec.text,
         score: Math.round(combinedScore * 10000) / 10000,
         bm25_score: Math.round(bm25Score * 10000) / 10000,
+        exact_numeric_score: signals.exact_numeric_score,
+        matched_numbers: signals.matched_numbers,
+        matched_periods: signals.matched_periods,
+        table_boost: signals.table_boost,
         cosine_similarity: vectorScore !== null ? Math.round(vectorScore * 10000) / 10000 : null,
       };
     });
 
     scored.sort((a, b) => b.score - a.score);
     const positive = scored.filter((item) => item.score > 0);
+    const hasNumericHits = scored.some((item) => item.matched_numbers.length > 0);
     const results = (vectorUsed ? scored : positive.length ? positive : scored).slice(0, safeTopK);
 
     return {
@@ -634,12 +827,15 @@ class PostgresVectorStore {
       retrieval_mode: vectorUsed
         ? mode === 'vector'
           ? 'dense_vector_cosine'
-          : 'hybrid_vector_bm25_rrf'
-        : 'bm25_lexical_only',
-      bm25_engine: 'postgresql_fts_plus_bm25_rerank',
+          : 'hybrid_vector_bm25_numeric_rrf'
+        : hasNumericHits
+          ? 'bm25_numeric_lexical'
+          : 'bm25_lexical_only',
+      bm25_engine: 'postgresql_fts_plus_bm25_numeric_rerank',
       fts_prefilter_used: ftsUsed,
       semantic_search_active: vectorUsed,
       vector_used: vectorUsed,
+      exact_numeric_matches: results.reduce((sum, r) => sum + (r.matched_numbers?.length || 0), 0),
       embedding_status: embeddingStatus,
       embedding_error: embeddingError,
       embedding_model: vectorModel,

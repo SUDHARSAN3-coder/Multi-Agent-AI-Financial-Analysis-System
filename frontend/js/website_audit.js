@@ -152,17 +152,106 @@
     return migrated;
   }
 
+  let includeEvaluation = true;
+  let reportPreviewTab = 'structured'; // 'structured' | 'pdf'
+  let structuredPreview = null;
+  let structuredPreviewExecId = null;
+  let structuredPreviewIncEval = null;
+  let structuredPreviewLoading = false;
+  let structuredPreviewError = '';
+  let pdfPreviewError = '';
+  let pdfPreviewLoading = false;
+  let wsSearchResults = null;
+  let wsSearchError = '';
+  let wsSearchBusy = false;
+
+  window.mpShouldIncludeEvaluation = () => includeEvaluation;
+  window.mpInvalidateReportPreview = () => {
+    structuredPreview = null;
+    structuredPreviewExecId = null;
+    structuredPreviewError = '';
+    activePreviewExecId = null;
+    if (activePreviewUrl) { URL.revokeObjectURL(activePreviewUrl); activePreviewUrl = null; }
+  };
+  window.mpRefreshReportsView = () => {
+    if (page === 'Reports') {
+      displayCurrentPage();
+    }
+  };
+
   function displayCurrentPage() {
-    if (page === 'Research Workspace') view.innerHTML = research();
-    else if (page === 'Financial Analysis') {
+    if (page === 'Research Workspace') {
+      view.innerHTML = research() + renderWorkspaceSearchPanel();
+      bindWorkspaceSearch();
+    } else if (page === 'Financial Analysis') {
       view.innerHTML = typeof window.mpRenderUpgradedFinancialAnalysis === 'function'
         ? window.mpRenderUpgradedFinancialAnalysis()
         : renderFinancialAnalysisPage();
-    } else if (page === 'Reports') view.innerHTML = renderReportsPage();
+    } else if (page === 'Reports') {
+      view.innerHTML = renderReportsPage();
+      bindReportsControls();
+    }
     if (page === 'Financial Analysis' || page === 'Reports') bindReportButtons();
-    if (page === 'Financial Analysis' && typeof window.mpBindIntelligenceEvents === 'function') window.mpBindIntelligenceEvents();
-    if (page === 'Reports' && currentExecution?.execution_id) loadReportPreviewBlob(currentExecution.execution_id);
+    if ((page === 'Financial Analysis' || page === 'Reports' || page === 'Overview' || page === 'Risk Intelligence') && typeof window.mpBindIntelligenceEvents === 'function') {
+      window.mpBindIntelligenceEvents();
+    }
+    if (page === 'Reports' && currentExecution?.execution_id) {
+      if (reportPreviewTab === 'pdf') loadReportPreviewBlob(currentExecution.execution_id);
+      else loadStructuredReportPreview(currentExecution.execution_id);
+    }
     bindPage();
+  }
+
+  function renderWorkspaceSearchPanel() {
+    const execId = currentExecution?.execution_id || '';
+    const resultsHtml = wsSearchResults
+      ? `<div style="margin-top:10px">
+          <div class="muted" style="margin-bottom:6px">Mode: <span class="mp-badge ${esc(wsSearchResults.vector_used ? 'validated' : 'bm25_lexical_only')}">${esc(wsSearchResults.retrieval_mode)}</span> · ${esc((wsSearchResults.results || []).length)} result(s) from ${esc(wsSearchResults.total_candidates ?? 0)} candidate(s)</div>
+          ${(wsSearchResults.results || []).map(c => `<article class="mp-citation-card"><header><strong>${esc(c.source)} · ${esc(c.section)}</strong><span>Score ${esc(c.score)}${c.cosine_similarity !== null ? ` · cos ${esc(c.cosine_similarity)}` : ''} · bm25 ${esc(c.bm25_score)}</span></header><div>${esc(String(c.text || '').slice(0, 340))}${String(c.text || '').length > 340 ? '…' : ''}</div><div class="muted" style="margin-top:4px">Scope: ${esc(c.reporting_scope)}${(c.periods || []).length ? ` · Periods: ${esc(c.periods.join(', '))}` : ''}</div></article>`).join('') || '<p class="muted">No matching passages found.</p>'}
+        </div>`
+      : '';
+    return `<details class="panel" style="margin-top:16px" ${wsSearchResults || wsSearchError ? 'open' : ''}>
+      <summary style="cursor:pointer;font-weight:700;font-size:14px;color:var(--ink)">Evidence Search across Uploaded Documents</summary>
+      <p class="muted" style="margin:6px 0 10px">Search passages using hybrid (vector + BM25) or lexical keyword retrieval${execId ? ` (currently targeting ${esc(currentExecution.filename || 'selected document')} or all documents)` : ''}.</p>
+      <form id="mpWsSearchForm" class="mp-search-box">
+        <input id="mpWsSearchQuery" placeholder="Search revenue, debt covenants, auditor opinion…" required>
+        <input id="mpWsSearchPeriod" placeholder="Period (optional)">
+        <select id="mpWsSearchScope"><option value="">Any scope</option><option value="consolidated">Consolidated</option><option value="standalone">Standalone</option></select>
+        <select id="mpWsSearchMode"><option value="hybrid">Hybrid (RRF)</option><option value="bm25">BM25 Lexical</option><option value="vector">Dense Vector</option></select>
+        <button class="btn primary" type="submit" ${wsSearchBusy ? 'disabled' : ''}>${wsSearchBusy ? 'Searching…' : 'Search'}</button>
+      </form>
+      ${wsSearchError ? `<div class="notice">${esc(wsSearchError)}</div>` : ''}
+      ${resultsHtml}
+    </details>`;
+  }
+
+  function bindWorkspaceSearch() {
+    const form = document.getElementById('mpWsSearchForm');
+    if (!form) return;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const query = document.getElementById('mpWsSearchQuery')?.value.trim();
+      const period = document.getElementById('mpWsSearchPeriod')?.value.trim();
+      const scope = document.getElementById('mpWsSearchScope')?.value;
+      const mode = document.getElementById('mpWsSearchMode')?.value || 'hybrid';
+      if (!query) return;
+      const filters = {};
+      if (period) filters.period = period;
+      if (scope) filters.reporting_scope = scope;
+      wsSearchBusy = true; wsSearchError = '';
+      try {
+        wsSearchResults = await apiJson('/research/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, filters, top_k: 6, mode }),
+        });
+      } catch (err) {
+        wsSearchError = err.message || 'Search failed.';
+      } finally {
+        wsSearchBusy = false;
+        if (page === 'Research Workspace') displayCurrentPage();
+      }
+    };
   }
 
   function sourceOf(item, fallback) {
@@ -179,45 +268,261 @@
     if (!result) return `<div class="pagehead"><div><h1>Financial Analysis</h1><div class="subtitle">Source-backed financial metrics from saved document processing.</div></div></div>${selector}<div class="panel"><p>${esc(historyError || 'No saved document analysis is available. Upload a report in Research Workspace.')}</p></div>`;
     const metrics = extraction?.metrics || [];
     const calculations = extraction?.calculations || [];
-    return `<div class="pagehead"><div><h1>Financial Analysis</h1><div class="subtitle">Validated values and deterministic calculations from ${esc(result.filename || 'the selected report')}.</div></div><div class="headbuttons">${reportButtons('extraction',['pdf','csv','json'])}</div></div>
+    return `<div class="pagehead"><div><h1>Financial Analysis</h1><div class="subtitle">Verified financial figures from ${esc(result.filename || 'the selected report')}.</div></div><div class="headbuttons">${reportButtons('extraction',['pdf','csv','json'])}</div></div>
       ${selector}
-      <div class="panel"><div class="panelhead"><h2>Processing status</h2><span class="tag">${esc(result.orchestration_status || result.status || 'unknown')}</span></div>
-      <p class="muted">Extraction: ${esc(result.extraction_status || 'unknown')} · Validation: ${esc(result.validation_status || 'unknown')}</p>
-      ${metrics.length ? `<div class="tablewrap"><table><thead><tr><th>Metric</th><th>Value</th><th>Period</th><th>Scope</th><th>Currency / unit</th><th>Source</th></tr></thead><tbody>${metrics.map(item => `<tr><td>${esc(item.name || 'Unnamed metric')}</td><td>${esc(item.value ?? '—')}</td><td>${esc(item.period || 'Unknown')}</td><td>${esc(item.reporting_scope || 'Unknown')}</td><td>${esc([item.currency,item.unit].filter(Boolean).join(' · ') || 'Unknown')}</td><td>${sourceOf(item,result.filename)}<br><small>${esc(item.evidence || item.evidence_snippet || '')}</small></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Insufficient validated financial data to generate this analysis.</p>'}
-      ${calculations.length ? `<h2>Calculated ratios and changes</h2><div class="tablewrap"><table><thead><tr><th>Calculation</th><th>Value</th><th>Period</th><th>Scope</th><th>Formula</th><th>Source</th></tr></thead><tbody>${calculations.map(item => `<tr><td>${esc(item.name || item.formula || 'Calculation')}</td><td>${esc(item.value ?? '—')} ${esc(item.unit || '')}</td><td>${esc(item.period || 'Unknown')}</td><td>${esc(item.reporting_scope || 'Unknown')}</td><td>${esc(item.formula || '—')}</td><td>${sourceOf(item,result.filename)}</td></tr>`).join('')}</tbody></table></div>` : ''}
-      ${extraction?.failed_sections?.length ? `<h3>Sections requiring retry or review</h3>${listHTML(extraction.failed_sections)}` : ''}</div>`;
+      <div class="panel"><div class="panelhead"><h2>Verified Statement Figures</h2></div>
+      ${metrics.length ? `<div class="tablewrap"><table><thead><tr><th>Metric</th><th>Value</th><th>Period</th><th>Scope</th><th>Currency / unit</th><th>Source</th></tr></thead><tbody>${metrics.map(item => `<tr><td>${esc(item.name || 'Unnamed metric')}</td><td>${esc(item.value ?? '—')}</td><td>${esc(item.period || 'Unknown')}</td><td>${esc(item.reporting_scope || 'Unknown')}</td><td>${esc([item.currency,item.unit].filter(Boolean).join(' · ') || 'Unknown')}</td><td>${sourceOf(item,result.filename)}<br><small>${esc(item.evidence || item.evidence_snippet || '')}</small></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Verified data unavailable.</p>'}
+      ${calculations.length ? `<h2>Calculated Ratios &amp; Changes</h2><div class="tablewrap"><table><thead><tr><th>Calculation</th><th>Value</th><th>Period</th><th>Scope</th><th>Formula</th><th>Source</th></tr></thead><tbody>${calculations.map(item => `<tr><td>${esc(item.name || item.formula || 'Calculation')}</td><td>${esc(item.value ?? '—')} ${esc(item.unit || '')}</td><td>${esc(item.period || 'Unknown')}</td><td>${esc(item.reporting_scope || 'Unknown')}</td><td>${esc(item.formula || '—')}</td><td>${sourceOf(item,result.filename)}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>`;
   }
 
   let activePreviewUrl = null;
   let activePreviewExecId = null;
 
-  async function loadReportPreviewBlob(executionId) {
-    const frame = document.getElementById('mpReportPreviewFrame');
-    if (!frame || !executionId) return;
-    if (activePreviewExecId === executionId && activePreviewUrl) {
-      frame.src = activePreviewUrl;
+  async function loadStructuredReportPreview(executionId, force = false) {
+    if (!executionId) return;
+    if (!force && structuredPreview && structuredPreviewExecId === executionId && structuredPreviewIncEval === includeEvaluation) {
       return;
     }
+    structuredPreviewLoading = true;
+    structuredPreviewError = '';
+    const container = document.getElementById('mpReportPreviewContainer');
+    if (container) container.innerHTML = '<div class="notice">Generating report preview from saved analysis…</div>';
     try {
-      const response = await fetch(`${API}/documents/${encodeURIComponent(executionId)}/reports/complete?inline=true`);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await apiJson(`/documents/${encodeURIComponent(executionId)}/reports/preview?agent=complete&include_evaluation=${includeEvaluation ? 'true' : 'false'}`);
+      structuredPreview = data;
+      structuredPreviewExecId = executionId;
+      structuredPreviewIncEval = includeEvaluation;
+    } catch (error) {
+      structuredPreview = null;
+      structuredPreviewError = error.message || 'Could not generate report preview.';
+    } finally {
+      structuredPreviewLoading = false;
+      const live = document.getElementById('mpReportPreviewContainer');
+      if (live && page === 'Reports' && reportPreviewTab === 'structured') {
+        live.innerHTML = renderStructuredPreviewHtml();
+        if (typeof window.mpBindIntelligenceEvents === 'function') window.mpBindIntelligenceEvents();
+      }
+    }
+  }
+
+  function renderStructuredPreviewHtml() {
+    if (structuredPreviewLoading) {
+      return '<div class="notice">Generating structured report preview…</div>';
+    }
+    if (structuredPreviewError) {
+      return `<div class="notice" role="alert"><strong>Preview failed:</strong> ${esc(structuredPreviewError)} <button type="button" class="btn" id="mpRetryPreview" style="margin-left:8px">Retry preview</button></div>`;
+    }
+    const p = structuredPreview;
+    if (!p) {
+      return '<div class="empty">Preview is ready to generate. Select a saved document above.</div>';
+    }
+    const syn = p.executive_summary || {};
+    const perfRows = p.financial_performance || [];
+    const posRows = p.financial_position || [];
+    const ratioRows = p.ratios || [];
+    const yoy = p.yoy_comparison || {};
+    const risks = p.risk_analysis?.findings_8part || [];
+    const rawRisks = p.risk_analysis?.raw_findings || [];
+    const observations = p.key_observations || [];
+    const sources = p.source_references || [];
+    const missing = p.missing_or_conflicting || [];
+    const evalBlock = p.include_evaluation && p.evaluation && typeof window.mpRenderEvaluationBreakdown === 'function'
+      ? window.mpRenderEvaluationBreakdown(p.evaluation.data, p.evaluation.retrieval_evaluation, { showRunButton: false })
+      : '';
+
+    const metricTable = (rows) => rows.length
+      ? `<div class="tablewrap"><table><thead><tr><th>Metric</th><th>Value</th><th>Period</th><th>Scope</th><th>Source</th></tr></thead><tbody>${rows.slice(0, 25).map(m => `<tr><td>${esc(String(m.name || '').replaceAll('_', ' '))}</td><td><strong>${esc(m.original_value ?? m.value)}</strong> ${esc(m.currency || '')} ${esc(m.unit || '')}</td><td>${esc(m.period || '—')}</td><td>${esc(m.reporting_scope || '—')}</td><td>${sourceOf(m, p.filename)}</td></tr>`).join('')}</tbody></table></div>`
+      : '<p class="muted">Verified data unavailable.</p>';
+
+    return `<article class="mp-report-sheet">
+      <header class="mp-rs-head">
+        <div>
+          <h1 style="margin:0 0 6px;font-size:21px;color:#142238">${esc(p.title || 'MarketPulse Financial Report')}</h1>
+          <div class="mp-rs-meta">
+            <strong>Company:</strong> ${esc(p.company_name || p.filename)} &nbsp;·&nbsp;
+            <strong>Document:</strong> ${esc(p.filename)}<br>
+            <strong>Reporting periods:</strong> ${esc((p.reporting_periods || []).join(', ') || 'Unspecified')} &nbsp;·&nbsp;
+            <strong>Scope(s):</strong> ${esc((p.reporting_scopes || []).join(', ') || 'Unspecified')}<br>
+            <strong>Generated:</strong> ${esc(new Date(p.generated_at).toLocaleString())}
+          </div>
+        </div>
+        <span class="mp-badge validated">Verified Report</span>
+      </header>
+
+      <h2>1. Executive Summary</h2>
+      <p style="font-size:13px;line-height:1.6;margin:0 0 8px">${esc(syn.headline || 'Verified data unavailable.')}</p>
+      ${(syn.key_highlights || []).length ? `<ul style="font-size:12.5px;margin:4px 0 8px;padding-left:20px">${syn.key_highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : ''}
+      ${syn.risk_summary ? `<p class="muted" style="margin:0">${esc(syn.risk_summary)}</p>` : ''}
+
+      <h2>2. Financial Performance</h2>
+      ${metricTable(perfRows)}
+
+      <h2>3. Financial Position</h2>
+      ${metricTable(posRows)}
+
+      <h2>4. Ratio Analysis</h2>
+      ${ratioRows.length
+        ? `<div class="tablewrap"><table><thead><tr><th>Ratio</th><th>Value</th><th>Period / Scope</th><th>Formula</th><th>Interpretation</th></tr></thead><tbody>${ratioRows.map(r => `<tr><td><strong>${esc(r.label)}</strong></td><td>${esc(r.value)} ${esc(r.unit || '')}</td><td>${esc(r.period)} · ${esc(r.reporting_scope)}</td><td><small>${esc(r.formula)}</small></td><td>${esc(r.interpretation)}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted">Verified data unavailable.</p>'}
+
+      <h2>5. Year-over-Year Comparison</h2>
+      ${(yoy.comparisons || []).length
+        ? `<p style="font-size:12.5px;margin:0 0 8px">${esc(yoy.summary_text || '')}</p>
+           ${(yoy.scope_warnings || []).length ? `<div class="notice" style="margin:6px 0">${yoy.scope_warnings.map(w => esc(w)).join('<br>')}</div>` : ''}
+           <div class="tablewrap"><table><thead><tr><th>Metric</th><th>${esc(yoy.previous_period)}</th><th>${esc(yoy.current_period)}</th><th>Change</th><th>Change %</th></tr></thead><tbody>${yoy.comparisons.slice(0, 12).map(r => `<tr><td>${esc(String(r.metric || '').replaceAll('_', ' '))}</td><td>${esc(r.left?.value)} ${esc(r.currency || '')} ${esc(r.unit || '')}</td><td>${esc(r.right?.value)} ${esc(r.currency || '')} ${esc(r.unit || '')}</td><td>${esc(r.absolute_change)} ${esc(r.calculation_unit || '')}</td><td>${r.percentage_change === null ? 'Unavailable' : `${esc(r.percentage_change)}%`}</td></tr>`).join('')}</tbody></table></div>`
+        : `<p class="muted">${esc(yoy.summary_text || 'Insufficient verified comparable reporting periods for Year-over-Year comparison.')}</p>`}
+
+      <h2>6. Risk Findings (${esc(risks.length || rawRisks.length)})</h2>
+      ${risks.length
+        ? risks.slice(0, 12).map(f => `<div class="activity" style="display:block;padding:9px 0"><strong>${esc(f.title)}</strong> ${f.finding_classification_label ? `<span class="mp-badge ${esc(String(f.finding_classification || '').toLowerCase())}" style="margin-left:6px">${esc(f.finding_classification_label)}</span>` : ''} <span class="mp-badge ${esc(f.severity)}" style="margin-left:4px">${esc(f.severity)}</span><div style="font-size:12px;color:#3d4f66;margin-top:3px">${esc(f.framework?.what || '')}</div><div class="muted" style="font-size:11px;margin-top:2px">Action: ${esc(f.framework?.recommended_action || '')}</div></div>`).join('')
+        : rawRisks.length
+          ? rawRisks.slice(0, 12).map(f => `<div class="activity" style="display:block"><strong>${esc(f.title || f.code)}</strong> <span class="mp-badge medium">${esc(f.severity || 'unrated')}</span><div style="font-size:12px">${esc(f.explanation || f.reason || '')}</div></div>`).join('')
+          : '<p class="muted">No high-severity risk findings identified.</p>'}
+
+      <h2>7. Key Observations</h2>
+      ${observations.length
+        ? `<ul style="font-size:12.5px;padding-left:20px;color:#2c3d52">${observations.map(o => `<li>${esc(o)}</li>`).join('')}</ul>`
+        : '<p class="muted">Verified data unavailable for additional observations.</p>'}
+
+      <h2>8. Source References</h2>
+      ${sources.length
+        ? `<ul style="font-size:12px;padding-left:20px;color:#4a5a70">${sources.map(s => `<li><strong>${esc(s.source)}</strong> · ${esc(s.location)}${s.period ? ` · ${esc(s.period)}` : ''}${s.scope ? ` (${esc(s.scope)})` : ''}</li>`).join('')}</ul>`
+        : `<p class="muted">Document: ${esc(p.filename)}</p>`}
+
+      ${missing.length ? `<h2>Excluded / Missing Items (${missing.length})</h2><ul style="font-size:12px;padding-left:18px;color:#5a6b80">${missing.slice(0, 15).map(m => `<li><strong>${esc(m.label)}</strong> (${esc(m.period || 'n/a')}, ${esc(m.scope || 'unknown')}): ${esc(m.detail)}</li>`).join('')}</ul>` : ''}
+
+      ${p.include_evaluation && evalBlock ? `<h2>Verification &amp; Quality Summary</h2>${evalBlock}` : ''}
+
+      ${(syn.limitations || []).length ? `<h2>Limitations &amp; Caveats</h2><ul style="font-size:12px;padding-left:18px;color:#5a6b80">${syn.limitations.map(l => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+
+      <p class="muted" style="font-size:11px;border-top:1px solid var(--line);padding-top:10px;margin-top:16px">${esc(p.disclaimer || '')}</p>
+    </article>`;
+  }
+
+  async function loadReportPreviewBlob(executionId) {
+    const container = document.getElementById('mpPdfPreviewStatus');
+    const frame = document.getElementById('mpReportPreviewFrame');
+    if (!executionId) return;
+    if (activePreviewExecId === executionId && activePreviewUrl && structuredPreviewIncEval === includeEvaluation) {
+      if (frame) frame.src = activePreviewUrl;
+      if (container) container.innerHTML = '';
+      return;
+    }
+    pdfPreviewLoading = true;
+    pdfPreviewError = '';
+    if (container) container.innerHTML = '<div class="notice">Rendering PDF preview…</div>';
+    try {
+      const response = await fetch(`${API}/documents/${encodeURIComponent(executionId)}/reports/complete?inline=true&include_evaluation=${includeEvaluation ? 'true' : 'false'}`);
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || `PDF preview failed (HTTP ${response.status})`);
+      }
       const blob = await response.blob();
       if (activePreviewUrl) URL.revokeObjectURL(activePreviewUrl);
       activePreviewUrl = URL.createObjectURL(blob);
       activePreviewExecId = executionId;
+      structuredPreviewIncEval = includeEvaluation;
       const liveFrame = document.getElementById('mpReportPreviewFrame');
       if (liveFrame) liveFrame.src = activePreviewUrl;
+      if (container) container.innerHTML = '<p class="muted" style="margin:6px 0">If your browser blocks embedded PDF rendering, switch to <strong>Structured Preview</strong> or click <strong>Download PDF</strong> above.</p>';
     } catch (error) {
-      console.warn('Could not load authenticated report preview:', error.message);
+      pdfPreviewError = error.message || 'Could not load PDF preview.';
+      if (container) container.innerHTML = `<div class="notice" role="alert"><strong>PDF preview unavailable:</strong> ${esc(pdfPreviewError)} <button type="button" class="btn" id="mpRetryPdf" style="margin-left:8px">Retry</button></div>`;
+    } finally {
+      pdfPreviewLoading = false;
     }
   }
 
   function renderReportsPage() {
-    const options = history.map(item => `<option value="${esc(item.execution_id)}" ${item.execution_id === currentExecution?.execution_id ? 'selected' : ''}>${esc(item.filename)} · ${esc(item.upload_timestamp || item.status || 'saved result')}</option>`).join('');
-    return `<div class="pagehead"><div><h1>Reports</h1><div class="subtitle">Download reports generated from saved analysis results.</div></div><div class="headbuttons"><button class="btn" id="refreshReportHistory">Refresh</button></div></div>
-      <div class="panel"><label for="reportExecution">Saved document</label><select id="reportExecution" style="margin:8px 0 16px;padding:9px;max-width:100%;min-width:280px"><option value="">${history.length ? 'Select an analysis' : 'No saved analyses found'}</option>${options}</select>
-      ${historyError ? `<p class="notice">${esc(historyError)}</p>` : ''}${currentExecution ? `<div class="panelhead"><div><h2>${esc(currentExecution.filename || 'Selected analysis')}</h2><p class="muted">Pipeline: ${esc(currentExecution.orchestration_status || currentExecution.status || 'unknown')} · Evaluation: ${esc(currentExecution.evaluation_status || 'unknown')}</p></div></div><div class="headbuttons">${reportButtons('complete')} ${reportButtons('document',['pdf','json'])} ${reportButtons('extraction',['pdf','csv','json'])} ${reportButtons('validation',['pdf','json'])} ${reportButtons('red_flag',['pdf','json'])} ${reportButtons('orchestrator',['pdf','json'])}</div><h3 style="margin:22px 0 10px">Final report preview</h3><iframe id="mpReportPreviewFrame" title="MarketPulse final report preview" style="width:100%;height:780px;border:1px solid var(--line);border-radius:10px;background:#fff"></iframe><p class="muted">The preview uses the saved execution above. Use the Complete PDF button to download the same report.</p>` : '<p class="muted">Select a saved analysis to generate and preview its final report.</p>'}</div>`;
+    const options = history.map(item => `<option value="${esc(item.execution_id)}" ${item.execution_id === currentExecution?.execution_id ? 'selected' : ''}>${esc(item.filename)} · ${esc(item.evaluation_score !== null && item.evaluation_score !== undefined ? `${item.evaluation_score}/100 · ` : '')}${esc(item.upload_timestamp ? new Date(item.upload_timestamp).toLocaleDateString() : item.status || 'saved')}</option>`).join('');
+    const exec = currentExecution;
+    const evalSection = exec && typeof window.mpRenderEvaluationBreakdown === 'function'
+      ? window.mpRenderEvaluationBreakdown(exec.evaluation, exec.retrieval_evaluation, { showRunButton: true, execId: exec.execution_id })
+      : '';
+    const disagreeSection = exec && typeof window.mpRenderDisagreements === 'function'
+      ? window.mpRenderDisagreements(exec.evidence_verification, exec.execution_id)
+      : '';
+    const afReports = exec && typeof window.mpRenderAFExplanation === 'function'
+      ? window.mpRenderAFExplanation(exec.analyst_explanations?.reports, { openByDefault: false })
+      : '';
+
+    return `<div class="pagehead"><div><h1>Reports</h1><div class="subtitle">Preview and download verified financial reports (PDF, CSV, JSON).</div></div><div class="headbuttons"><button class="btn" id="refreshReportHistory">Refresh</button></div></div>
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;align-items:end;gap:14px;flex-wrap:wrap;margin-bottom:14px">
+          <div>
+            <label for="reportExecution" style="display:block;font-size:12px;font-weight:600;margin-bottom:5px">Saved company report</label>
+            <select id="reportExecution" style="padding:9px 10px;max-width:100%;min-width:270px;border:1px solid var(--line);border-radius:8px;background:#fff"><option value="">${history.length ? 'Select a report' : 'No saved reports found'}</option>${options}</select>
+          </div>
+          ${exec ? `<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#3d4f66;cursor:pointer"><input type="checkbox" id="mpIncludeEvalToggle" ${includeEvaluation ? 'checked' : ''}>Include verification &amp; quality summary</label>` : ''}
+        </div>
+        ${historyError ? `<p class="notice">${esc(historyError)}</p>` : ''}
+        ${exec ? `
+          <div class="panelhead"><div><h2>${esc(exec.filename || 'Selected report')}</h2><p class="muted">${esc(exec.evaluation?.overall_score !== undefined ? `Quality score: ${exec.evaluation.overall_score}/100` : 'Verified financial report')}</p></div></div>
+          <div class="headbuttons" style="margin-bottom:12px">${reportButtons('complete')} ${reportButtons('extraction',['pdf','csv','json'])} ${reportButtons('red_flag',['pdf','json'])}</div>
+          <div class="mp-tab-bar">
+            <button type="button" class="mp-tab-btn ${reportPreviewTab === 'structured' ? 'active' : ''}" data-preview-tab="structured">Structured Report Preview</button>
+            <button type="button" class="mp-tab-btn ${reportPreviewTab === 'pdf' ? 'active' : ''}" data-preview-tab="pdf">PDF Document Preview</button>
+          </div>
+          ${reportPreviewTab === 'structured'
+            ? `<div id="mpReportPreviewContainer">${renderStructuredPreviewHtml()}</div>`
+            : `<div id="mpPdfPreviewStatus">${pdfPreviewLoading ? '<div class="notice">Rendering PDF preview…</div>' : ''}</div><iframe id="mpReportPreviewFrame" title="MarketPulse final PDF report preview" style="width:100%;height:760px;border:1px solid var(--line);border-radius:10px;background:#fff"></iframe>`}
+          ${afReports}
+          ${evalSection}
+          ${disagreeSection}
+        ` : '<p class="muted">Select a saved report or upload a document in Research Workspace to preview and export verified reports.</p>'}
+      </div>`;
   }
+
+  function bindReportsControls() {
+    const evalToggle = document.getElementById('mpIncludeEvalToggle');
+    if (evalToggle) {
+      evalToggle.onchange = () => {
+        includeEvaluation = evalToggle.checked;
+        window.mpInvalidateReportPreview();
+        displayCurrentPage();
+      };
+    }
+    document.querySelectorAll('[data-preview-tab]').forEach(btn => {
+      btn.onclick = () => {
+        reportPreviewTab = btn.dataset.previewTab;
+        displayCurrentPage();
+      };
+    });
+    const runRetBtn = document.getElementById('mpRunRetrievalEval');
+    if (runRetBtn) {
+      runRetBtn.onclick = async () => {
+        const execId = runRetBtn.dataset.exec;
+        if (!execId) return;
+        runRetBtn.disabled = true;
+        runRetBtn.textContent = 'Running evaluation…';
+        try {
+          const result = await apiJson(`/documents/${encodeURIComponent(execId)}/retrieval-evaluation/run`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ top_k: 5, mode: 'hybrid' }),
+          });
+          if (currentExecution && currentExecution.execution_id === execId) {
+            currentExecution.retrieval_evaluation = result;
+          }
+          window.mpInvalidateReportPreview();
+          toast(`Retrieval evaluation complete: Recall@${result.top_k}=${result.average_recall_at_k}, MRR=${result.mrr}`);
+          displayCurrentPage();
+        } catch (err) {
+          toast(`Retrieval evaluation failed: ${err.message}`);
+          runRetBtn.disabled = false;
+          runRetBtn.textContent = 'Run retrieval evaluation';
+        }
+      };
+    }
+  }
+
+  document.addEventListener('click', (ev) => {
+    if (ev.target?.id === 'mpRetryPreview' && currentExecution?.execution_id) {
+      loadStructuredReportPreview(currentExecution.execution_id, true);
+    } else if (ev.target?.id === 'mpRetryPdf' && currentExecution?.execution_id) {
+      loadReportPreviewBlob(currentExecution.execution_id);
+    }
+  });
 
   window.overview = function () {
     const documentCount = sessions.reduce((total, session) => total + (session.documents || []).length, 0);
@@ -227,8 +532,8 @@
     const metricsBlock = metricRows.length
       ? `<div class="grid">${metricRows.map(item => `<div class="card metric"><div class="label">${esc(item.name || 'Metric')}</div><div class="value">${esc(item.value ?? '—')}<small>${esc(` ${item.currency || ''} ${item.unit || ''}`)}</small></div><div class="change">${esc(item.period || 'Period unknown')} · ${esc(item.reporting_scope || 'Scope unknown')}</div><div class="note">${sourceOf(item,currentExecution.filename)}</div></div>`).join('')}</div>`
       : '<p class="muted">No validated financial metrics are available yet. Upload a source report to populate this overview.</p>';
-    return head('Overview','Your source-backed financial research workspace.',`<button class="btn" id="workspaceExport">↓ Export</button><button class="btn primary" onclick="navigate('Research Workspace')">＋ New research</button>`)+
-      `<div class="grid"><div class="card metric"><div class="label">Research sessions</div><div class="value">${sessions.length}</div><div class="note">Backend sessions and preserved browser sessions</div></div><div class="card metric"><div class="label">Documents</div><div class="value">${documentCount}</div><div class="note">Session document references</div></div><div class="card metric"><div class="label">Saved analyses</div><div class="value">${analysisCount}</div><div class="note">Results available in this browser</div></div><div class="card metric"><div class="label">Latest pipeline</div><div class="value">${esc(currentExecution?.orchestration_status || '—')}</div><div class="note">${esc(currentExecution?.filename || 'No report selected')}</div></div></div><div class="panel"><div class="panelhead"><h2>Latest validated metrics</h2><span class="muted">${esc(currentExecution?.filename || 'No analyzed report')}</span></div>${metricsBlock}</div><div class="lower"><div class="panel"><div class="panelhead"><h2>Research sessions</h2><span class="muted">${sessions.length} saved</span></div>${sessions.length ? sessions.slice(0,4).map(item => `<div class="activity"><span>${esc(item.name)}</span><span class="muted">${(item.documents || []).length} documents</span></div>`).join('') : '<div class="empty">Create a research session to begin.</div>'}<button class="btn" onclick="navigate('Research Workspace')">Open research workspace →</button></div><div class="panel"><h2>Analysis status</h2><p>${esc(currentExecution?.status || 'No saved document analysis yet.')}</p><p class="muted">Numbers and evidence shown here come from the selected backend execution.</p><button class="btn" onclick="navigate('AI Agents')">Inspect agent results →</button></div></div>`;
+    return head('Overview','Executive financial snapshot grounded in verified filings.',`<button class="btn" id="workspaceExport">↓ Export</button><button class="btn primary" onclick="navigate('Research Workspace')">＋ New research</button>`)+
+      `<div class="grid"><div class="card metric"><div class="label">Research sessions</div><div class="value">${sessions.length}</div><div class="note">Saved workspaces</div></div><div class="card metric"><div class="label">Documents</div><div class="value">${documentCount}</div><div class="note">Session document references</div></div><div class="card metric"><div class="label">Saved analyses</div><div class="value">${analysisCount}</div><div class="note">Processed reports</div></div></div><div class="panel"><div class="panelhead"><h2>Latest verified metrics</h2><span class="muted">${esc(currentExecution?.filename || 'No analyzed report')}</span></div>${metricsBlock}</div><div class="lower"><div class="panel"><div class="panelhead"><h2>Research sessions</h2><span class="muted">${sessions.length} saved</span></div>${sessions.length ? sessions.slice(0,4).map(item => `<div class="activity"><span>${esc(item.name)}</span><span class="muted">${(item.documents || []).length} documents</span></div>`).join('') : '<div class="empty">Create a research session to begin.</div>'}<button class="btn" onclick="navigate('Research Workspace')">Open research workspace →</button></div><div class="panel"><h2>Reports &amp; Quality Summary</h2><p class="muted">Preview structured financial reports and export PDF, CSV, or JSON files from Reports.</p><button class="btn" onclick="navigate('Reports')">Open reports →</button></div></div>`;
   };
 
   document.addEventListener('click', event => {
@@ -309,7 +614,13 @@
     try {
       const [health, usage] = await Promise.all([apiJson('/health'), apiJson('/usage')]);
       const providers = (usage.provider_configuration || []).map(item => `<tr><td>${esc(item.provider)}</td><td>${item.configured ? 'Configured' : 'Not configured'}</td><td>${esc(item.model || '—')}</td></tr>`).join('');
-      target.innerHTML = `<h2>Backend</h2><p><span class="tag">${esc(health.status || 'unknown')}</span> ${esc(health.message || '')}</p><h2>AI providers</h2><p class="muted">Keys are never displayed here.</p><div class="tablewrap"><table><thead><tr><th>Provider</th><th>Credential status</th><th>Model</th></tr></thead><tbody>${providers || '<tr><td colspan="3">No provider configuration was returned.</td></tr>'}</tbody></table></div><p>Request queue and usage are visible on the AI Agents page.</p>`;
+      const usageSummary = `<div class="grid" style="margin-top:12px">
+        <div class="card metric" style="padding:13px"><div class="label">Total requests</div><div class="value" style="font-size:20px">${esc(usage.total_requests ?? 0)}</div></div>
+        <div class="card metric" style="padding:13px"><div class="label">Succeeded</div><div class="value" style="font-size:20px">${esc(usage.successful_requests ?? 0)}</div></div>
+        <div class="card metric" style="padding:13px"><div class="label">Cache hits</div><div class="value" style="font-size:20px">${esc(usage.cache_hits ?? 0)}</div></div>
+        <div class="card metric" style="padding:13px"><div class="label">Tokens used</div><div class="value" style="font-size:20px">${esc(usage.total_tokens ?? 0)}</div></div>
+      </div>`;
+      target.innerHTML = `<h2>Backend</h2><p><span class="tag">${esc(health.status || 'unknown')}</span> ${esc(health.message || '')}</p><h2>AI providers</h2><p class="muted">Keys are never displayed here. Deterministic extraction, comparisons, and reports remain available without external provider keys.</p><div class="tablewrap"><table><thead><tr><th>Provider</th><th>Credential status</th><th>Model</th></tr></thead><tbody>${providers || '<tr><td colspan="3">No provider configuration was returned.</td></tr>'}</tbody></table></div><h2 style="margin-top:18px">Usage summary</h2>${usageSummary}`;
       if (notify) toast('Service status refreshed.');
     } catch (error) {
       target.innerHTML = `<p class="notice">Backend status unavailable: ${esc(error.message)}</p>`;
@@ -392,7 +703,8 @@
     if (accepted.length !== files.length) { toast('Only PDF, XLSX and CSV files are supported.'); input.value = ''; return; }
     if (accepted.some(file => file.size <= 0 || file.size > 25 * 1024 * 1024)) { toast('Each file must be non-empty and 25 MB or smaller.'); input.value = ''; return; }
     uploadBusy = true;
-    showUploadHud('Uploading and analysing…', `${accepted.length} file(s) queued. You can navigate to other pages; keep this tab open.`);
+    startUploadHudTask();
+    showUploadHud('Uploading and analysing…', `${accepted.length} file(s) queued. You can continue navigating; keep this tab open.`);
     const choose = document.getElementById('chooseFiles');
     if (choose) { choose.disabled = true; choose.textContent = 'Uploading and analysing…'; }
     let completed = 0, failures = [];
@@ -403,12 +715,13 @@
           const body = new FormData();
           body.append('file', file);
           if (remoteSession?.id) body.append('session_id', remoteSession.id);
-          showUploadHud(`Uploading ${file.name}`, 'The upload and analysis request is continuing in the background while you use other pages.');
+          showUploadHud(`Uploading ${file.name}`, 'Processing in the background while you use other pages.');
           const data = await apiJson('/documents/upload', { method: 'POST', body });
           if (!data.execution_id) throw new Error('The API did not return an execution ID.');
           const savedResult = compactExecution(data);
           currentExecution = savedResult;
           yoyComparison = null;
+          window.mpInvalidateReportPreview();
           let targetSession = getSession(remoteSession.id) || remoteSession;
           if (data.analysis) {
             targetSession.analysis = data.analysis;
@@ -460,13 +773,14 @@
       }
       await syncSessions();
       originalNavigate('Research Workspace');
-      if (failures.length) toast(`${completed} uploaded; ${failures.length} item(s) need attention. See the workspace and execution results.`);
+      if (page === 'Research Workspace') displayCurrentPage();
+      if (failures.length) toast(`${completed} uploaded; ${failures.length} item(s) need attention.`);
       else toast(`${completed} document(s) uploaded and linked to the selected session.`);
     } catch (error) {
       toast(`Upload stopped: ${error.message}`);
     } finally {
       uploadBusy = false; if (choose) { choose.disabled = false; choose.textContent = 'Choose files'; }
-      showUploadHud('Upload task finished', `${completed} completed · ${failures.length} issue(s). You can close this message.`);
+      showUploadHud('Upload finished', `${completed} completed · ${failures.length} issue(s).`, true);
       input.value = '';
     }
   }, true);
@@ -514,24 +828,45 @@
     }
     await syncSessions();
     if (originalLoadLatestExecution) await originalLoadLatestExecution();
-    if (page === 'Overview') originalNavigate('Overview');
-    else if (page === 'Research Workspace' || page === 'Reports' || page === 'Financial Analysis') displayCurrentPage();
+    if (page === 'Overview') {
+      originalNavigate('Overview');
+      if (typeof window.mpBindIntelligenceEvents === 'function') window.mpBindIntelligenceEvents();
+    } else if (page === 'Research Workspace' || page === 'Reports' || page === 'Financial Analysis') displayCurrentPage();
   }
 
   window.addEventListener('load', hydrateAuthenticatedWorkspace);
   window.addEventListener('marketpulse:signed-in', hydrateAuthenticatedWorkspace);
 
-  // Persistent page-level upload indicator: the task lives in this script, not in a page/modal node.
+  // Dismissible, non-overlapping upload notification HUD (styling lives in intelligence.css).
   const uploadHud = document.createElement('div');
   uploadHud.id = 'marketpulseUploadHud';
-  uploadHud.style.cssText = 'display:none;position:fixed;left:270px;right:24px;bottom:18px;z-index:10000;background:#142238;color:#fff;padding:12px 16px;border-radius:12px;box-shadow:0 8px 30px #0003;font:13px system-ui';
-  uploadHud.innerHTML = '<strong id="mpUploadTitle">Uploading document…</strong><div id="mpUploadDetail" style="opacity:.8;margin-top:3px">You can continue using other pages. Keep this tab open.</div><button id="mpUploadDismiss" type="button" style="float:right;background:transparent;border:0;color:#fff;cursor:pointer">Dismiss</button>';
-  uploadHud.querySelector('#mpUploadDismiss').addEventListener('click', () => { if (!uploadBusy) uploadHud.style.display = 'none'; });
+  uploadHud.setAttribute('role', 'status');
+  uploadHud.setAttribute('aria-live', 'polite');
+  uploadHud.innerHTML = '<button id="mpUploadDismiss" class="mp-hud-close" type="button" aria-label="Close notification" title="Close">×</button><strong id="mpUploadTitle">Uploading document…</strong><div id="mpUploadDetail" class="mp-hud-detail">You can continue using other pages. Keep this tab open.</div>';
+  let hudDismissedForTask = false;
+  let hudAutoHideTimer = null;
+  function dismissUploadHud() {
+    hudDismissedForTask = true;
+    clearTimeout(hudAutoHideTimer);
+    uploadHud.style.display = 'none';
+  }
+  function startUploadHudTask() {
+    hudDismissedForTask = false;
+    clearTimeout(hudAutoHideTimer);
+  }
+  uploadHud.querySelector('#mpUploadDismiss').addEventListener('click', dismissUploadHud);
   document.body.appendChild(uploadHud);
-  function showUploadHud(title, detail) {
+  function showUploadHud(title, detail, autoHide = false) {
+    if (hudDismissedForTask) return;
+    clearTimeout(hudAutoHideTimer);
     uploadHud.style.display = 'block';
     document.getElementById('mpUploadTitle').textContent = title;
     document.getElementById('mpUploadDetail').textContent = detail;
+    if (autoHide) {
+      hudAutoHideTimer = setTimeout(() => {
+        if (!uploadBusy) uploadHud.style.display = 'none';
+      }, 8000);
+    }
   }
   window.addEventListener('beforeunload', event => {
     if (!uploadBusy) return;

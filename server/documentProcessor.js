@@ -4,13 +4,18 @@ import path from 'node:path';
 import * as XLSX from 'xlsx';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { vectorStore } from './vectorStore.js';
-import { complete, hasConfiguredProvider } from './aiRouter.js';
+import { complete, hasConfiguredProvider, parseRobustJson } from './aiRouter.js';
 import {
+  runNormalizationAgent,
   runFinancialAnalysisAgent,
   runRiskAnalysisAgent,
   runEvidenceVerificationAgent,
   runSynthesisAgent,
+  filterVerifiedMetrics,
 } from './intelligenceEngine.js';
+import { runLangGraphSixAgentWorkflow } from './langgraphWorkflow.js';
+import { ocrPdfWithGemini, isGeminiConfigured } from './geminiClient.js';
+import { toStructuredFinancialRecord, buildEvidenceObject, resolveVerificationStatus, formatEvidenceRef } from './ragContext.js';
 
 // ============================================================
 // Upload Security & Magic-Byte Validation
@@ -63,11 +68,11 @@ const METRIC_PATTERNS = [
   ['operating_revenue', /\b(?:revenue from operations?|operating revenue|income from operations?)\b/i, 0.95],
   ['revenue', /\b(?:total revenue|total income|revenue|sales|turnover)\b/i, 0.9],
   ['ebitda', /\b(?:ebitda|operating profit before depreciation(?: and amorti[sz]ation)?|earnings before interest[,\s]+tax(?:es)?[,\s]+depreciation(?: and amorti[sz]ation)?)\b/i, 0.96],
-  ['ebit', /\b(?:ebit|earnings before interest and tax(?:es)?|operating profit|profit from operations?)\b/i, 0.94],
+  ['ebit', /\b(?:ebit|earnings before interest and tax(?:es)?|profit\s*\/?\s*loss\s+before\s+(?:finance\s+costs?|interest)\s+and\s+tax(?:\s+expenses?)?|operating profit|profit from operations?)\b/i, 0.94],
   ['gross_profit', /\bgross profit\b/i, 0.92],
   ['profit_before_tax', /\b(?:profit before tax(?:es)?|\bpbt\b|income before tax(?:es)?|earnings before tax(?:es)?|\bebt\b|profit before exceptional items and tax)\b/i, 0.96],
   ['profit_after_tax', /\b(?:profit after tax|\bpat\b|net profit|net income|profit for the (?:year|period)|profit attributable to shareholders)\b/i, 0.95],
-  ['interest_expenses', /\b(?:interest expense(?:s)?|finance costs?|interest and finance charges|borrowing costs?)\b/i, 0.93],
+  ['interest_expenses', /(?<!before\s+)(?<!ex[-\s])\b(?:interest expense(?:s)?|finance costs?|interest and finance charges|borrowing costs?)\b/i, 0.93],
   ['employee_expenses', /\b(?:employee benefits? expense|employee expenses?)\b/i, 0.92],
   ['depreciation', /\bdepreciation(?: and amorti[sz]ation)?(?: expense)?\b/i, 0.92],
   ['other_expenses', /\bother expenses?\b/i, 0.88],
@@ -77,6 +82,7 @@ const METRIC_PATTERNS = [
   ['current_liabilities', /\b(?:total )?current liabilities\b/i, 0.94],
   ['total_liabilities', /\btotal liabilities\b/i, 0.95],
   ['shareholders_equity', /\b(?:shareholders'? equity|total shareholders'? equity|total equity|equity attributable to owners|net worth)\b/i, 0.94],
+  ['cash_and_cash_equivalents', /\b(?:cash and cash equivalents?|cash and bank balances?|cash & cash equivalents?|closing cash balance)\b/i, 0.94],
   ['total_debt', /\b(?:total debt|total borrowings?|long[- ]term borrowings?|short[- ]term borrowings?|borrowings)\b/i, 0.92],
   ['operating_cash_flow', /\b(?:operating cash flow|net cash (?:generated )?from operating activities|cash flow from operating activities|cash generated from operations)\b/i, 0.95],
   ['investing_cash_flow', /\b(?:investing cash flow|net cash (?:used in|from) investing activities|cash flow from investing activities)\b/i, 0.95],
@@ -120,6 +126,7 @@ const EXPECTED_CATEGORIES = [
   'investing_cash_flow',
   'financing_cash_flow',
   'total_debt',
+  'cash_and_cash_equivalents',
   'interest_expenses',
 ];
 
@@ -354,35 +361,70 @@ export function parseFinancialNumber(rawToken) {
   };
 }
 
+const TAGLINE_RE = /\b(?:in the age of|navigating your next|reimagining|transforming|empowering|building\s+\w+\s+for|shaping the future|driving growth|accelerating|unleashing|annual report\s+20\d{2})\b/i;
+
 function detectCompanyName(text, filename) {
   const firstLines = String(text || '')
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
-    .slice(0, 25);
+    .slice(0, 40);
+
+  // Pass 1: Strict capitalized legal-entity suffixes (avoids matching lowercase "enterprises" in taglines)
   for (const line of firstLines) {
-    if (/\b(?:Limited|Ltd\.?|Inc\.?|Corporation|Corp\.?|PLC|Holdings|Group|Technologies|Industries|Enterprises|Company)\b/i.test(line) && line.length < 95) {
-      return line.replace(/^(?:annual report(?: of)?|financial statements?(?: of)?|unaudited financial results(?: of)?)\s*[-:–]?\s*/i, '').trim();
+    if (line.length > 95 || TAGLINE_RE.test(line)) continue;
+    if (/\b(?:Limited|Ltd\.?|Inc\.?|Corporation|Corp\.?|PLC|LLP|GmbH|N\.V\.|S\.A\.|AG)\b/.test(line)) {
+      const cleanedLine = line.replace(/^(?:annual report(?: of)?|integrated annual report(?: of)?|financial statements?(?: of)?|unaudited financial results(?: of)?)\s*[-:–]?\s*/i, '').trim();
+      if (cleanedLine.length >= 2 && !TAGLINE_RE.test(cleanedLine)) return cleanedLine;
     }
   }
+
+  // Pass 2: Capitalized organization suffixes, still skipping marketing taglines
+  for (const line of firstLines) {
+    if (line.length > 95 || TAGLINE_RE.test(line)) continue;
+    if (/^[A-Z]/.test(line) && /\b(?:Holdings|Group|Technologies|Industries|Enterprises|Company|Bank|Financial Services)\b/.test(line)) {
+      const cleanedLine = line.replace(/^(?:annual report(?: of)?|integrated annual report(?: of)?|financial statements?(?: of)?|unaudited financial results(?: of)?)\s*[-:–]?\s*/i, '').trim();
+      if (cleanedLine.length >= 2 && !TAGLINE_RE.test(cleanedLine)) return cleanedLine;
+    }
+  }
+
+  // Fallback: clean filename stem (e.g. infosys-ar-25.pdf -> Infosys)
   const stem = path.basename(filename || '', path.extname(filename || '')).replace(/[_-]+/g, ' ').trim();
-  const cleaned = stem.replace(/\b(?:annual|report|financial|statements?|fy\s*\d{2,4}|20\d{2}|standalone|consolidated)\b/gi, '').replace(/\s+/g, ' ').trim();
-  return cleaned.length >= 2 ? cleaned : null;
+  const cleaned = stem
+    .replace(/\b(?:annual|report|integrated|ar|financial|statements?|fy\s*\d{2,4}|20\d{2}|\d{2}|standalone|consolidated)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length >= 2) {
+    return cleaned.length <= 32 ? cleaned.replace(/\b[a-z]/g, (ch) => ch.toUpperCase()) : cleaned;
+  }
+  return null;
 }
 
-// Detects structured multi-column tables from PDF page text
-function extractTablesFromText(text, pageNum) {
+// Detects structured multi-column tables from PDF page text while preserving
+// table titles, table IDs, row/column headings, and multi-page continuations.
+const TABLE_CAPTION_RE = /^(?:table\s+\d+(?:\.\d+)?(?:\s*[:.\-–—]\s*.*)?|statement\s+of\s+(?:profit|loss|income|financial\s+position|cash\s+flows?).*|balance\s+sheet.*|consolidated\s+(?:statement|balance\s+sheet|profit|income|cash\s+flow).*|standalone\s+(?:statement|balance\s+sheet|profit|income|cash\s+flow).*|note\s+\d+(?:\.\d+)?\s*[:.\-–—]?\s*.*|financial\s+highlights.*|segment\s+results.*)$/i;
+const CONTINUED_RE = /\(\s*cont(?:d\.?|inued)\s*\)|\bcontinued\s+from\b/i;
+
+function normalizeHeaderSig(headers) {
+  return (Array.isArray(headers) ? headers : [])
+    .map((h) => String(h || '').toLowerCase().replace(/\s+/g, '').replace(/[^a-z0-9]/g, ''))
+    .filter(Boolean)
+    .join('|');
+}
+
+function extractTablesFromText(text, pageNum, prevState = null) {
   const lines = String(text || '').split(/\r?\n/);
   const tables = [];
   let currentRows = [];
+  let pendingTitle = null;
+  let lastTable = prevState?.lastTable || null;
+  let tableSeq = 0;
 
   const splitRow = (line) => {
     if (line.includes('|')) return line.split('|').map((c) => c.trim());
     if (line.includes('\t')) return line.split(/\t+/).map((c) => c.trim());
     const spaced = line.split(/\s{2,}/).map((c) => c.trim());
     if (spaced.length >= 2) return spaced;
-    // Fallback for PDFs where unpdf collapsed column gaps to single spaces:
-    // detect a label followed by 2+ numeric columns at the end of the line.
     const collapsed = line.match(/^([A-Za-z][A-Za-z0-9&(),./'\-\s]{2,80}?)\s+((?:\(\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?[\d,]+(?:\.\d+)?)(?:\s+(?:\(\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?[\d,]+(?:\.\d+)?))+)$/);
     if (collapsed) {
       const label = collapsed[1].trim();
@@ -392,40 +434,100 @@ function extractTablesFromText(text, pageNum) {
     return spaced;
   };
 
+  const looksLikeHeaderRow = (row) => {
+    if (!Array.isArray(row) || row.length < 2) return false;
+    const joined = row.join(' ');
+    const hasPeriods = extractPeriods(joined).length >= 1;
+    const hasHeaderWord = /\b(particulars|description|metric|item|line\s+item|note|fy|period|year|as\s+at|march)\b/i.test(joined);
+    const hasBigCurrency = /\d{1,3}(?:,\d{2,3})+|\d+\.\d{2}/.test(joined);
+    return (hasPeriods || hasHeaderWord) && !hasBigCurrency;
+  };
+
   const flush = () => {
     if (currentRows.length >= 2) {
-      const headers = currentRows[0];
+      tableSeq += 1;
+      const firstRow = currentRows[0];
+      const firstIsHeader = looksLikeHeaderRow(firstRow);
+      const colCount = Math.max(...currentRows.map((r) => r.length));
+      const samePageAsPrev = Boolean(lastTable && lastTable.page === pageNum - 1);
+      const titleIndicatesCont = Boolean(pendingTitle && CONTINUED_RE.test(pendingTitle));
+      const sameSig = firstIsHeader && lastTable && normalizeHeaderSig(firstRow) === normalizeHeaderSig(lastTable.headers);
+      const isContinuation = samePageAsPrev && (
+        titleIndicatesCont ||
+        sameSig ||
+        (!firstIsHeader && !pendingTitle && colCount === lastTable.column_count)
+      );
+
+      let headers = firstIsHeader ? firstRow : [];
+      let dataRows = firstIsHeader ? currentRows.slice(1) : currentRows.slice();
+      if (!headers.length && isContinuation && lastTable?.headers?.length) {
+        headers = [...lastTable.headers];
+      } else if (!headers.length) {
+        headers = firstRow;
+        dataRows = currentRows.slice(1);
+      }
+
+      const tableId = `tbl_p${pageNum}_${tableSeq}`;
+      const baseTitle = pendingTitle
+        || (isContinuation && lastTable?.title ? `${lastTable.title} (contd.)` : null)
+        || `Table ${tableSeq} (Page ${pageNum})`;
       const periods = extractPeriods(headers.join(' '));
-      tables.push({
+      const rowHeadings = dataRows.map((r) => String(r[0] || '').trim()).filter(Boolean);
+      const tableObj = {
+        table_id: tableId,
+        table_group_id: isContinuation && lastTable?.table_group_id ? lastTable.table_group_id : tableId,
+        title: baseTitle,
         page: pageNum,
         sheet_name: null,
+        continued_from_table_id: isContinuation ? lastTable.table_id : null,
+        continued_from_page: isContinuation ? lastTable.page : null,
         headers,
-        rows: currentRows.slice(1),
-        row_count: currentRows.length - 1,
-        column_count: Math.max(...currentRows.map((r) => r.length)),
-        detected_periods: periods,
-        scope: detectScope(currentRows.map((r) => r.join(' ')).join(' ')),
-      });
+        column_headings: headers,
+        row_headings: rowHeadings,
+        rows: dataRows,
+        row_count: dataRows.length,
+        column_count: colCount,
+        detected_periods: periods.length ? periods : (isContinuation && lastTable?.detected_periods ? lastTable.detected_periods : []),
+        currency: detectCurrency([baseTitle, ...currentRows.slice(0, 6).map((r) => r.join(' '))].join(' ')) || (isContinuation ? lastTable?.currency || '' : ''),
+        unit: detectUnit([baseTitle, ...currentRows.slice(0, 6).map((r) => r.join(' '))].join(' '), 'revenue') || (isContinuation ? lastTable?.unit || '' : ''),
+        scope: detectScope([baseTitle, ...currentRows.map((r) => r.join(' '))].join(' ')) || (isContinuation ? lastTable?.scope || 'unknown' : 'unknown'),
+      };
+      tables.push(tableObj);
+      lastTable = tableObj;
     }
     currentRows = [];
+    // Do NOT clear pendingTitle if no table was flushed yet (blank line between caption and table)
   };
 
   for (const raw of lines) {
     const trimmed = raw.trim();
     if (!trimmed) {
-      flush();
+      if (currentRows.length) {
+        flush();
+        pendingTitle = null;
+      }
       continue;
     }
     const cols = splitRow(trimmed);
     const hasNumeric = cols.some((c) => /\d/.test(c));
     if (cols.length >= 2 && (hasNumeric || currentRows.length === 0)) {
-      currentRows.push(cols);
+      if (currentRows.length === 0 && cols.length === 1) {
+        pendingTitle = trimmed.slice(0, 140);
+      } else {
+        currentRows.push(cols);
+      }
     } else {
-      flush();
+      if (currentRows.length) {
+        flush();
+        pendingTitle = null;
+      }
+      if (TABLE_CAPTION_RE.test(trimmed) && trimmed.length <= 160) {
+        pendingTitle = trimmed.slice(0, 140);
+      }
     }
   }
-  flush();
-  return tables;
+  if (currentRows.length) flush();
+  return { tables, lastTable };
 }
 
 // ============================================================
@@ -445,6 +547,7 @@ export async function parseDocumentBuffer(buffer, originalName) {
     const { text } = await extractText(pdf, { mergePages: false });
     const pageTexts = Array.isArray(text) ? text : [String(text || '')];
     let lowTextPages = 0;
+    let prevTableState = null;
 
     for (let i = 0; i < pageTexts.length; i++) {
       const pageNum = i + 1;
@@ -456,7 +559,9 @@ export async function parseDocumentBuffer(buffer, originalName) {
       const currency = detectCurrency(pageText);
       const unit = detectUnit(pageText, 'revenue');
       const periods = extractPeriods(pageText);
-      const pageTables = extractTablesFromText(pageText, pageNum);
+      const tableOut = extractTablesFromText(pageText, pageNum, prevTableState);
+      const pageTables = tableOut.tables;
+      prevTableState = { lastTable: tableOut.lastTable };
       tables.push(...pageTables);
 
       const currencyHeadings = [];
@@ -479,14 +584,66 @@ export async function parseDocumentBuffer(buffer, originalName) {
 
     content = pages.map((p) => p.text).join('\n\n');
     const ocrRequired = !content.trim() || lowTextPages > 0;
-    if (!content.trim()) {
-      warnings.push('No selectable text could be extracted from this PDF. It appears to be scanned/image-only and requires OCR (OCR is not currently available in this deployment).');
-    } else if (lowTextPages > 0) {
-      warnings.push(`${lowTextPages} of ${pages.length} page(s) contained very little selectable text (< 40 chars); scanned tables on those pages may be incomplete because OCR is not available.`);
-    }
     var docOcrRequired = ocrRequired;
+    var docOcrAttempted = false;
+    var docOcrAvailable = isGeminiConfigured();
+    var docOcrStatus = ocrRequired ? (docOcrAvailable ? 'pending' : 'unavailable_no_key') : 'not_needed';
+    var docOcrPagesRecovered = 0;
+
+    if (ocrRequired && docOcrAvailable) {
+      docOcrAttempted = true;
+      const ocrOut = await ocrPdfWithGemini(buffer);
+      docOcrStatus = ocrOut.status;
+      if (ocrOut.status === 'ok' && ocrOut.pages.length) {
+        const ocrByPage = new Map(ocrOut.pages.map((p) => [p.page, p.text]));
+        for (let i = 0; i < pages.length; i++) {
+          const p = pages[i];
+          const ocrText = ocrByPage.get(p.page);
+          if (ocrText && p.character_count < 40 && ocrText.length > p.character_count) {
+            const oLines = ocrText.split(/\r?\n/);
+            const oTables = extractTablesFromText(ocrText, p.page).tables;
+            tables.push(...oTables);
+            pages[i] = {
+              ...p,
+              text: ocrText,
+              character_count: ocrText.length,
+              section_heading: detectHeading(oLines) || p.section_heading,
+              section_type: classifySectionType(ocrText),
+              reporting_scope: detectScope(ocrText) || p.reporting_scope,
+              detected_periods: extractPeriods(ocrText),
+              table_count: p.table_count + oTables.length,
+              low_text_warning: false,
+              ocr_recovered: true,
+            };
+            docOcrPagesRecovered += 1;
+          }
+        }
+        content = pages.map((p) => p.text).join('\n\n');
+        lowTextPages = pages.filter((p) => p.low_text_warning).length;
+      } else if (ocrOut.error) {
+        warnings.push(`OCR attempt returned "${ocrOut.status}": ${ocrOut.error}`);
+      }
+    }
+
+    if (!content.trim()) {
+      warnings.push(
+        docOcrAvailable
+          ? 'No selectable text could be extracted from this PDF even after OCR attempt.'
+          : 'No selectable text could be extracted from this PDF. It appears to be scanned/image-only and requires GEMINI_API_KEY for OCR.',
+      );
+    } else if (lowTextPages > 0) {
+      warnings.push(
+        docOcrAvailable
+          ? `${lowTextPages} of ${pages.length} page(s) still contained very little text (< 40 chars) after OCR inspection.`
+          : `${lowTextPages} of ${pages.length} page(s) contained very little selectable text (< 40 chars); configure GEMINI_API_KEY to enable OCR recovery.`,
+      );
+    }
   } else if (ext === '.xlsx' || ext === '.csv') {
     var docOcrRequired = false;
+    var docOcrAttempted = false;
+    var docOcrAvailable = false;
+    var docOcrStatus = 'not_needed';
+    var docOcrPagesRecovered = 0;
     const workbook = ext === '.csv'
       ? XLSX.read(buffer.toString('utf8'), { type: 'string', raw: true })
       : XLSX.read(buffer, { type: 'buffer' });
@@ -504,14 +661,26 @@ export async function parseDocumentBuffer(buffer, originalName) {
         detected_periods: extractPeriods(joined),
       });
       if (rows.length) {
+        const hdrs = rows[0].map(String);
+        const bodyRows = rows.slice(1).map((r) => r.map(String));
+        const safeSlug = String(sheetName).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'sheet';
         tables.push({
+          table_id: `tbl_sheet_${safeSlug}`,
+          table_group_id: `tbl_sheet_${safeSlug}`,
+          title: sheetName,
           page: null,
           sheet_name: sheetName,
-          headers: rows[0].map(String),
-          rows: rows.slice(1).map((r) => r.map(String)),
-          row_count: rows.length - 1,
-          column_count: rows[0].length,
+          continued_from_table_id: null,
+          continued_from_page: null,
+          headers: hdrs,
+          column_headings: hdrs,
+          row_headings: bodyRows.map((r) => String(r[0] || '').trim()).filter(Boolean),
+          rows: bodyRows,
+          row_count: bodyRows.length,
+          column_count: hdrs.length,
           detected_periods: extractPeriods(rows.slice(0, 6).map((r) => r.join(' ')).join(' ')),
+          currency: detectCurrency(joined) || '',
+          unit: detectUnit(joined, 'revenue') || '',
           scope: detectScope(`${sheetName}\n${joined}`),
         });
       }
@@ -552,7 +721,10 @@ export async function parseDocumentBuffer(buffer, originalName) {
       currency: currency || undefined,
       numbering_format: /\b\d{1,2},\d{2},\d{3}\b/.test(content) ? 'indian_grouping' : 'international',
       ocr_required: Boolean(docOcrRequired),
-      ocr_available: false,
+      ocr_available: Boolean(docOcrAvailable),
+      ocr_attempted: Boolean(docOcrAttempted),
+      ocr_status: docOcrStatus,
+      ocr_pages_recovered: docOcrPagesRecovered,
     },
   };
 }
@@ -584,41 +756,127 @@ function stripExplicitPeriodTokens(text) {
   );
 }
 
+const ZERO_ALLOWED_METRICS = new Set([
+  'profit_after_tax',
+  'profit_before_tax',
+  'net_profit',
+  'total_debt',
+  'interest_expenses',
+  'operating_cash_flow',
+  'investing_cash_flow',
+  'financing_cash_flow',
+]);
+
+function isLikelyNoteReferenceCell(cellText, headerIsNote = false) {
+  const s = String(cellText || '').trim();
+  if (!s) return false;
+  if (headerIsNote) return true;
+  if (/^(?:note|notes|sch\.?|schedule)\s*\d+[a-z0-9().,-]*/i.test(s)) return true;
+  // Ind-AS / IFRS style dotted note numbers like "2.18", "3.4", "24(a)"
+  if (/^\d{1,2}\.\d{1,2}(?:\([a-z0-9]+\))?$/i.test(s)) return true;
+  if (/^\d{1,2}\([a-z0-9]+\)$/i.test(s)) return true;
+  return false;
+}
+
+function mergeWrappedLines(lines) {
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const cur = String(lines[i] || '').trim();
+    if (!cur) continue;
+    const next = String(lines[i + 1] || '').trim();
+    const curHasNoDigits = !/\d/.test(cur);
+    const curShortLabel = cur.length >= 4 && cur.length <= 48 && /^[A-Za-z][A-Za-z\s,&/-]+$/.test(cur);
+    const nextCompletesLabel =
+      next &&
+      /^(?:operations?|activities|equivalents?|expenses?|income|profit|loss|assets?|liabilities|equity|borrowings?|costs?|tax(?:es)?|year|period|shareholders|owners|amorti[sz]ation|depreciation)/i.test(next) &&
+      /\d/.test(next);
+    if (curHasNoDigits && curShortLabel && nextCompletesLabel) {
+      out.push(`${cur} ${next}`);
+      i += 1;
+      continue;
+    }
+    out.push(cur);
+  }
+  return out;
+}
+
 function extractMetricsFromLines(lines, contextMeta) {
   const extracted = [];
   const seen = new Set();
+  const pageTables = Array.isArray(contextMeta.pageTables) ? contextMeta.pageTables : [];
   let activeScope = contextMeta.scope || 'unknown';
   let activeHeading = contextMeta.sectionHeading || '';
   let activeCurrency = contextMeta.currency || '';
   let activeUnit = contextMeta.unit || '';
+  let activeTableTitle = pageTables[0]?.title || contextMeta.tableTitle || null;
+  let activeTableId = pageTables[0]?.table_id || contextMeta.tableId || null;
+  let activeHeaders = Array.isArray(pageTables[0]?.headers) && pageTables[0].headers.length
+    ? pageTables[0].headers
+    : [];
+  let noteColumnIndex = -1;
   let activePeriods = contextMeta.headerPeriods?.length
     ? contextMeta.headerPeriods
     : contextMeta.docPeriods?.length
       ? contextMeta.docPeriods
       : [];
 
-  for (const rawLine of lines) {
+  const preparedLines = mergeWrappedLines(lines);
+
+  const matchTableForRow = (rowLabel, rawLine) => {
+    const cleanLabel = String(rowLabel || '').trim().toLowerCase();
+    for (const tbl of pageTables) {
+      if (cleanLabel && (tbl.row_headings || []).some((rh) => String(rh || '').trim().toLowerCase() === cleanLabel)) {
+        return tbl;
+      }
+      if (tbl.rows?.some((r) => String(r.join(' | ')).trim() === String(rawLine || '').trim())) {
+        return tbl;
+      }
+    }
+    return pageTables.find((t) => t.table_id === activeTableId) || null;
+  };
+
+  for (const rawLine of preparedLines) {
     const line = String(rawLine || '').trim();
     if (!line || line.length < 4) continue;
 
-    // Update running section heading & scope context as we scan top-to-bottom
+    // Update running section heading, table title, scope, currency & unit context as we scan top-to-bottom
     const lineScope = detectScope(line);
     if (lineScope && line.length < 110 && !/\d{3,}/.test(line)) {
       activeScope = lineScope;
+    }
+    if (TABLE_CAPTION_RE.test(line) && line.length <= 160 && !/\d{1,3}(?:,\d{2,3})+/.test(line)) {
+      activeTableTitle = line;
+      const matchedCaptionTbl = pageTables.find((t) => t.title && t.title.toLowerCase().startsWith(line.slice(0, 24).toLowerCase()));
+      if (matchedCaptionTbl) activeTableId = matchedCaptionTbl.table_id;
     }
     if (/^(?:standalone|consolidated|balance sheet|statement of profit|cash flow|notes to)/i.test(line) && line.length < 110) {
       activeHeading = line;
     }
     const lineCur = detectCurrency(line);
-    if (lineCur && /(?:in\s+crores?|in\s+lakhs?|in\s+millions?|in\s+billions?|in\s+thousands?|₹|INR|USD|EUR|GBP)/i.test(line) && line.length < 120) {
+    if (lineCur && /(?:in\s+crores?|in\s+cr\.?|in\s+lakhs?|in\s+lacs?|in\s+millions?|in\s+billions?|in\s+thousands?|₹|INR|USD|EUR|GBP)/i.test(line) && line.length < 140) {
       activeCurrency = lineCur;
+      const detectedU = detectUnit(line, 'revenue');
+      if (detectedU) activeUnit = detectedU;
+    } else if (/\(\s*(?:in|₹\s*in|rs\.?\s*in)\s*(?:crores?|cr\.?|lakhs?|lacs?|millions?|billions?|thousands?)\s*\)/i.test(line)) {
       const detectedU = detectUnit(line, 'revenue');
       if (detectedU) activeUnit = detectedU;
     }
 
+    // Track explicit column header array and "Note" column position in tabular headers
+    if (line.includes('|') || line.includes('\t')) {
+      const headerCells = (line.includes('|') ? line.split('|') : line.split(/\t+/)).map((c) => c.trim());
+      const noteIdx = headerCells.findIndex((c) => /^(?:note|notes|note\s*no\.?|sch\.?|schedule)$/i.test(c));
+      if (noteIdx >= 0 && !/\d{3,}/.test(line)) {
+        noteColumnIndex = noteIdx;
+      }
+      const isHdrPeriods = extractPeriods(line).length >= 1 && !METRIC_PATTERNS.some(([, re]) => re.test(line)) && !/\d{1,3}(?:,\d{2,3})+/.test(line);
+      if (isHdrPeriods) {
+        activeHeaders = headerCells;
+      }
+    }
+
     const matchesMetricLabel = METRIC_PATTERNS.some(([, re]) => re.test(line));
     const rowPeriods = extractPeriods(line);
-    // Only treat a line as a column header row when it does NOT carry a financial metric label + numeric values
     if (rowPeriods.length >= 2 && !matchesMetricLabel && !/\d[\d,]*\.\d{2}/.test(line.replace(/20\d{2}/g, ''))) {
       activePeriods = rowPeriods;
       continue;
@@ -629,59 +887,99 @@ function extractMetricsFromLines(lines, contextMeta) {
 
       let pairedEntries = [];
       let parsedTokens = [];
-      if (line.includes('|')) {
-        const cells = line.split('|').map((c) => c.trim());
+      let rowHeading = null;
+      let columnHeadingsForTokens = [];
+      if (line.includes('|') || line.includes('\t')) {
+        const delim = line.includes('|') ? '|' : /\t+/;
+        const cells = line.split(delim).map((c) => c.trim());
         const labelIdx = cells.findIndex((c) => regex.test(c));
         if (labelIdx >= 0) {
-          parsedTokens = cells.slice(labelIdx + 1).map(parseFinancialNumber).filter(Boolean);
-        }
-      } else if (line.includes('\t')) {
-        const cells = line.split(/\t+/).map((c) => c.trim());
-        const labelIdx = cells.findIndex((c) => regex.test(c));
-        if (labelIdx >= 0) {
-          parsedTokens = cells.slice(labelIdx + 1).map(parseFinancialNumber).filter(Boolean);
+          rowHeading = cells[labelIdx];
+          const matchedTbl = matchTableForRow(rowHeading, line);
+          const tblHeaders = matchedTbl?.headers?.length ? matchedTbl.headers : activeHeaders;
+          const dataCells = cells.slice(labelIdx + 1);
+          const candidateNumbers = [];
+          for (let ci = 0; ci < dataCells.length; ci++) {
+            const absIdx = labelIdx + 1 + ci;
+            const rawCell = dataCells[ci];
+            const headerIsNote = noteColumnIndex === absIdx;
+            if (isLikelyNoteReferenceCell(rawCell, headerIsNote)) {
+              continue;
+            }
+            const parsed = parseFinancialNumber(rawCell);
+            if (parsed) {
+              candidateNumbers.push({ parsed, rawCell, absIdx, colHeader: tblHeaders[absIdx] || null });
+            }
+          }
+          if (
+            candidateNumbers.length >= 3 &&
+            /^\d{1,2}(?:\.\d{1,2})?$/.test(candidateNumbers[0].rawCell.trim()) &&
+            !candidateNumbers[0].parsed.detected_currency &&
+            !candidateNumbers[0].parsed.detected_unit &&
+            candidateNumbers.slice(1).every((c) => Math.abs(c.parsed.value) >= 100 || /[,]/.test(c.rawCell))
+          ) {
+            candidateNumbers.shift();
+          }
+          parsedTokens = candidateNumbers.map((c) => c.parsed);
+          columnHeadingsForTokens = candidateNumbers.map((c) => c.colHeader);
         }
       } else {
         const match = line.match(regex);
+        rowHeading = match ? match[0].trim() : null;
         const after = match ? line.slice(match.index + match[0].length) : line;
-        // First try explicit inline period-value pairs (e.g. "FY2024 2500 crore, FY2023 2100 crore")
         pairedEntries = parseInlinePeriodValuePairs(after);
         if (!pairedEntries.length) {
           const cleanedAfter = stripExplicitPeriodTokens(after);
-          // Match Indian & international grouped numbers or parenthesized negatives
           const numMatches = cleanedAfter.match(/\(\s*[-+]?\s*[₹$€£]?\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?\s*\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|[-+]?[₹$€£]?\s*\d+(?:\.\d+)?/g) || [];
-          parsedTokens = numMatches
-            .map(parseFinancialNumber)
-            .filter((p) => {
-              if (!p) return false;
-              const strVal = String(Math.trunc(Math.abs(p.value)));
-              if (rowPeriods.includes(strVal) && !p.detected_unit && !p.detected_currency) return false;
-              if (p.value >= 1990 && p.value <= 2039 && numMatches.length > 2 && !p.detected_unit && !p.detected_currency) return false;
+          const filtered = numMatches
+            .map((tok) => ({ tok: tok.trim(), parsed: parseFinancialNumber(tok) }))
+            .filter(({ tok, parsed }) => {
+              if (!parsed) return false;
+              if (isLikelyNoteReferenceCell(tok, false) && numMatches.length >= 2) return false;
+              const strVal = String(Math.trunc(Math.abs(parsed.value)));
+              if (rowPeriods.includes(strVal) && !parsed.detected_unit && !parsed.detected_currency) return false;
+              if (parsed.value >= 1990 && parsed.value <= 2039 && numMatches.length > 2 && !parsed.detected_unit && !parsed.detected_currency) return false;
               return true;
             });
+          if (
+            filtered.length >= 3 &&
+            /^\d{1,2}(?:\.\d{1,2})?$/.test(filtered[0].tok) &&
+            !filtered[0].parsed.detected_currency &&
+            !filtered[0].parsed.detected_unit &&
+            filtered.slice(1).every((c) => Math.abs(c.parsed.value) >= 100 || /[,]/.test(c.tok))
+          ) {
+            filtered.shift();
+          }
+          parsedTokens = filtered.map((f) => f.parsed);
         }
       }
 
+      const maxCols = Math.min(parsedTokens.length, Math.max(activePeriods.length, rowPeriods.length, 2), 4);
       const workItems = pairedEntries.length
-        ? pairedEntries.slice(0, 4)
-        : parsedTokens.slice(0, Math.min(parsedTokens.length, Math.max(1, activePeriods.length || 1), 3)).map((parsed, i) => ({
-            period: rowPeriods[i] || activePeriods[i] || activePeriods[0] || 'Unspecified period',
+        ? pairedEntries.slice(0, 4).map((item) => ({ ...item, colHeader: item.period || null }))
+        : parsedTokens.slice(0, maxCols).map((parsed, i) => ({
+            period: rowPeriods[i] || activePeriods[i] || (i === 0 ? activePeriods[0] : '') || 'Unspecified period',
+            colHeader: columnHeadingsForTokens[i] || rowPeriods[i] || activePeriods[i] || null,
             parsed,
           }));
 
       if (!workItems.length) continue;
 
+      const matchedTbl = matchTableForRow(rowHeading, line);
+      const resolvedTableTitle = matchedTbl?.title || activeTableTitle || activeHeading || null;
+      const resolvedTableId = matchedTbl?.table_id || activeTableId || null;
+
       for (const item of workItems) {
         const parsed = item.parsed;
         if (!Number.isFinite(parsed.value)) continue;
-        if (parsed.value === 0 && !['profit_after_tax', 'profit_before_tax', 'net_profit'].includes(metricName)) continue;
+        if (parsed.value === 0 && !ZERO_ALLOWED_METRICS.has(metricName)) continue;
 
         const period = item.period || 'Unspecified period';
-        const resolvedUnit = parsed.detected_unit || detectUnit(line, metricName) || activeUnit || (metricName === 'eps' ? 'per share' : '');
+        const resolvedUnit = parsed.detected_unit || detectUnit(line, metricName) || matchedTbl?.unit || activeUnit || (metricName === 'eps' ? 'per share' : '');
         const resolvedCurrency = RATIO_NAMES.has(metricName)
           ? ''
-          : (parsed.detected_currency || detectCurrency(line) || activeCurrency || contextMeta.currency || '');
-        const scope = activeScope || 'unknown';
+          : (parsed.detected_currency || detectCurrency(line) || matchedTbl?.currency || activeCurrency || contextMeta.currency || '');
+        const scope = activeScope !== 'unknown' ? activeScope : (matchedTbl?.scope || 'unknown');
         const dedupKey = `${metricName}|${period}|${scope}|${contextMeta.page ?? ''}|${contextMeta.sheet ?? ''}`;
         if (seen.has(dedupKey)) continue;
         seen.add(dedupKey);
@@ -691,7 +989,6 @@ function extractMetricsFromLines(lines, contextMeta) {
           : normalizeUnitValue(parsed.value, resolvedUnit, false);
         const unitAmbiguous = !RATIO_NAMES.has(metricName) && (!resolvedUnit || !norm.unit_normalized || (parsed.unit_ambiguous && !activeUnit));
 
-        // Calibrated extraction confidence score
         let confidence = baseConfidence;
         if (period === 'Unspecified period') confidence -= 0.15;
         if (scope === 'unknown') confidence -= 0.08;
@@ -715,23 +1012,29 @@ function extractMetricsFromLines(lines, contextMeta) {
           reporting_scope: scope,
           document_id: contextMeta.documentId,
           source: contextMeta.filename,
+          extraction_method: 'deterministic_table_parser',
           page: contextMeta.page ?? null,
           sheet: contextMeta.sheet ?? null,
-          section_heading: activeHeading || null,
+          table: resolvedTableTitle,
+          table_id: resolvedTableId,
+          row: rowHeading,
+          column: item.colHeader || period,
+          section_heading: activeHeading || resolvedTableTitle || null,
           source_text: line.slice(0, 320),
-          evidence: line.slice(0, 320),
           extraction_confidence: confidence,
           validation_status: unitAmbiguous ? 'review_required' : 'pending',
           validation_notes: unitAmbiguous ? ['Unit missing or ambiguous; verify scale before cross-statement comparison.'] : [],
         };
+        record.evidence = buildEvidenceObject(record, contextMeta.filename, contextMeta.documentId);
         extracted.push(record);
 
-        // Emit backward-compatible net_profit alias when profit_after_tax is extracted
         if (metricName === 'profit_after_tax') {
           const aliasKey = `net_profit|${period}|${scope}|${contextMeta.page ?? ''}|${contextMeta.sheet ?? ''}`;
           if (!seen.has(aliasKey)) {
             seen.add(aliasKey);
-            extracted.push({ ...record, name: 'net_profit' });
+            const aliasRec = { ...record, name: 'net_profit' };
+            aliasRec.evidence = buildEvidenceObject(aliasRec, contextMeta.filename, contextMeta.documentId);
+            extracted.push(aliasRec);
           }
         }
       }
@@ -742,12 +1045,221 @@ function extractMetricsFromLines(lines, contextMeta) {
   return extracted;
 }
 
-function runExtraction(doc, documentId) {
+const LLM_EXTRACTION_SCHEMA = {
+  type: 'object',
+  properties: {
+    metrics: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Canonical metric key such as operating_revenue, revenue, operating_expenses, ebitda, ebit, profit_before_tax, profit_after_tax, net_profit, total_assets, total_liabilities, current_assets, current_liabilities, shareholders_equity, total_debt, cash_and_cash_equivalents, operating_cash_flow, investing_cash_flow, financing_cash_flow, interest_expenses, eps' },
+          value: { type: 'number', description: 'Exact numeric value as reported (negative for losses/outflows).' },
+          original_value: { type: 'string', description: 'Exact numeric token string copied verbatim from the source text.' },
+          currency: { type: 'string', description: 'ISO currency code e.g. INR, USD, EUR, GBP.' },
+          unit: { type: 'string', description: 'Scale unit: crore, lakh, million, billion, thousand, rupees, per share, %, or ratio.' },
+          period: { type: 'string', description: 'Reporting period e.g. FY2025, FY2024, Q4 FY2025.' },
+          reporting_scope: { type: 'string', description: 'consolidated or standalone (use unknown only if truly absent).' },
+          page: { type: 'number', description: '1-based source page number if from PDF.' },
+          sheet: { type: 'string', description: 'Sheet name if from XLSX/CSV.' },
+          table: { type: 'string', description: 'Table title or caption e.g. Table 3 or Consolidated Statement of Profit and Loss.' },
+          row: { type: 'string', description: 'Exact verbatim row heading label from the table.' },
+          column: { type: 'string', description: 'Exact verbatim column heading e.g. FY2025 or 2025.' },
+          source_text: { type: 'string', description: 'Exact verbatim line/row from the source text supporting this value.' },
+        },
+        required: ['name', 'value', 'original_value', 'period', 'reporting_scope', 'source_text'],
+      },
+    },
+  },
+  required: ['metrics'],
+};
+
+const ALLOWED_LLM_METRIC_NAMES = new Set([
+  'operating_revenue',
+  'revenue',
+  'operating_expenses',
+  'employee_expenses',
+  'other_expenses',
+  'depreciation',
+  'ebitda',
+  'ebit',
+  'gross_profit',
+  'profit_before_tax',
+  'profit_after_tax',
+  'net_profit',
+  'interest_expenses',
+  'total_assets',
+  'total_liabilities',
+  'current_assets',
+  'current_liabilities',
+  'shareholders_equity',
+  'total_debt',
+  'cash_and_cash_equivalents',
+  'operating_cash_flow',
+  'investing_cash_flow',
+  'financing_cash_flow',
+  'free_cash_flow',
+  'eps',
+  'profit_margin',
+  'operating_margin',
+  'current_ratio',
+  'debt_to_equity_ratio',
+]);
+
+function selectStatementSectionsForLLM(doc) {
+  const maxPages = Math.max(2, Math.min(Number(process.env.MAX_LLM_EXTRACTION_PAGES) || 12, 30));
+  const scored = [];
+  for (const page of doc.pages || []) {
+    const txt = String(page.text || '');
+    if (txt.length < 40) continue;
+    let score = 0;
+    if (['profit_and_loss', 'balance_sheet', 'cash_flow_statement'].includes(page.section_type)) score += 6;
+    if (page.table_count > 0) score += 3;
+    const metricHits = METRIC_PATTERNS.filter(([, re]) => re.test(txt)).length;
+    score += Math.min(metricHits * 2, 12);
+    if (score >= 4) scored.push({ kind: 'page', page: page.page, sheet: null, text: txt.slice(0, 6000), scope: page.reporting_scope || null, score });
+  }
+  for (const sheet of doc.sheets || []) {
+    const txt = (sheet.rows || []).slice(0, 120).map((r) => r.join(' | ')).join('\n');
+    if (txt.length < 25) continue;
+    const metricHits = METRIC_PATTERNS.filter(([, re]) => re.test(txt)).length;
+    const score = metricHits * 2 + (['profit_and_loss', 'balance_sheet', 'cash_flow_statement'].includes(sheet.section_type) ? 6 : 2);
+    if (score >= 3) scored.push({ kind: 'sheet', page: null, sheet: sheet.sheet_name, text: txt.slice(0, 6000), scope: sheet.reporting_scope || null, score });
+  }
+  return scored.sort((a, b) => b.score - a.score).slice(0, maxPages);
+}
+
+async function extractMetricsWithLLM(doc, documentId, { userId = null, skipLlmExtraction = false } = {}) {
+  if (skipLlmExtraction) {
+    return { metrics: [], status: 'skipped_by_option', provider: null, model: null, pages_scanned: 0, error: null, repaired_json: false };
+  }
+  if (!hasConfiguredProvider()) {
+    return { metrics: [], status: 'skipped_no_provider', provider: null, model: null, pages_scanned: 0, error: null, repaired_json: false };
+  }
+
+  const sections = selectStatementSectionsForLLM(doc);
+  if (!sections.length) {
+    return { metrics: [], status: 'skipped_no_statement_sections', provider: null, model: null, pages_scanned: 0, error: null, repaired_json: false };
+  }
+
+  const extracted = [];
+  let providerUsed = null;
+  let modelUsed = null;
+  let lastError = null;
+  let repairedAny = false;
+  let batchesRun = 0;
+
+  // Batch up to 3 statement sections per call to stay well within output-token budgets
+  for (let i = 0; i < sections.length; i += 3) {
+    const batch = sections.slice(i, i + 3);
+    const payloadText = batch
+      .map((s) => `=== ${s.page ? `PAGE ${s.page}` : `SHEET "${s.sheet}"`}${s.scope ? ` (${s.scope})` : ''} ===\n${s.text}`)
+      .join('\n\n');
+    try {
+      batchesRun += 1;
+      const res = await complete(documentId, 'financial_extraction_structured', {
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Extract ALL explicitly reported financial statement metrics from the provided text. ' +
+              'Return strict JSON with exact shape: { "metrics": [ { "name": "<canonical>", "value": 1234.5, "original_value": "1,234.5", "currency": "INR", "unit": "crore", "period": "FY2025", "reporting_scope": "consolidated", "page": 1, "sheet": null, "source_text": "exact line from document" } ] }. ' +
+              `Allowed canonical names: ${[...ALLOWED_LLM_METRIC_NAMES].join(', ')}. ` +
+              'NEVER invent values, NEVER confuse Ind-AS/IFRS note numbers (e.g. "2.18", "Note 24") with financial values, ' +
+              'preserve exact sign (parentheses = negative), copy original_value verbatim, and include exact reporting_scope ("consolidated" or "standalone"), currency, unit (crore/lakh/million/billion/thousand/rupees/per share/%/ratio), period (e.g. FY2025, FY2024), page/sheet, and verbatim source_text.',
+          },
+          {
+            role: 'user',
+            content: `Filename: ${doc.filename}\n\n${payloadText}`,
+          },
+        ],
+        temperature: 0.0,
+        maxCompletionTokens: 2800,
+        userId,
+        jsonSchema: LLM_EXTRACTION_SCHEMA,
+        jsonMode: true,
+        thinkingLevel: 'low',
+      });
+      providerUsed = res.provider || providerUsed;
+      modelUsed = res.model || modelUsed;
+      const parsed = parseRobustJson(res.text);
+      if (parsed.repaired) repairedAny = true;
+      if (!parsed.parsed || !Array.isArray(parsed.parsed.metrics)) {
+        lastError = parsed.error || 'LLM returned non-array metrics payload.';
+        continue;
+      }
+      for (const raw of parsed.parsed.metrics) {
+        const cleanName = String(raw?.name || '').trim().toLowerCase().replace(/\s+/g, '_');
+        if (!ALLOWED_LLM_METRIC_NAMES.has(cleanName)) continue;
+        const val = Number(raw?.value);
+        if (!Number.isFinite(val)) continue;
+        const unit = String(raw?.unit || '').trim().toLowerCase();
+        const currency = RATIO_NAMES.has(cleanName) ? '' : String(raw?.currency || '').trim().toUpperCase();
+        const period = String(raw?.period || '').trim();
+        const scope = ['consolidated', 'standalone'].includes(String(raw?.reporting_scope || '').trim().toLowerCase())
+          ? String(raw.reporting_scope).trim().toLowerCase()
+          : 'unknown';
+        const srcText = String(raw?.source_text || '').trim().slice(0, 320);
+        if (!period || !srcText) continue;
+        const norm = RATIO_NAMES.has(cleanName)
+          ? { normalized_value: val, normalization_factor: 1, unit_normalized: true, unit_ambiguous: false }
+          : normalizeUnitValue(val, unit, false);
+        const unitAmbiguous = !RATIO_NAMES.has(cleanName) && (!unit || !norm.unit_normalized);
+        const llmRec = {
+          name: cleanName,
+          value: val,
+          original_value: String(raw?.original_value ?? val).trim(),
+          currency,
+          unit,
+          normalized_value: norm.normalized_value,
+          normalization_factor: norm.normalization_factor,
+          unit_normalized: norm.unit_normalized,
+          unit_ambiguous: unitAmbiguous,
+          reporting_period: period,
+          period,
+          reporting_scope: scope,
+          document_id: documentId,
+          source: doc.filename,
+          extraction_method: 'llm_structured',
+          llm_provider: res.provider,
+          llm_model: res.model,
+          page: Number.isInteger(Number(raw?.page)) && Number(raw.page) > 0 ? Number(raw.page) : (batch[0].page ?? null),
+          sheet: raw?.sheet ? String(raw.sheet) : (batch[0].sheet ?? null),
+          table: raw?.table ? String(raw.table).trim() : null,
+          row: raw?.row ? String(raw.row).trim() : null,
+          column: raw?.column ? String(raw.column).trim() : period,
+          section_heading: raw?.table ? String(raw.table).trim() : null,
+          source_text: srcText,
+          extraction_confidence: unitAmbiguous || scope === 'unknown' ? 0.62 : 0.86,
+          validation_status: unitAmbiguous ? 'review_required' : 'pending',
+          validation_notes: [`Extracted via ${res.provider || 'LLM'} structured JSON; subject to verbatim source verification.`],
+        };
+        llmRec.evidence = buildEvidenceObject(llmRec, doc.filename, documentId);
+        extracted.push(llmRec);
+      }
+    } catch (err) {
+      lastError = err?.message || 'Structured LLM extraction failed.';
+    }
+  }
+
+  return {
+    metrics: extracted,
+    status: extracted.length ? 'success' : (lastError ? 'failed_fallback_deterministic' : 'empty_response'),
+    provider: providerUsed,
+    model: modelUsed,
+    pages_scanned: sections.length,
+    batches_run: batchesRun,
+    repaired_json: repairedAny,
+    error: lastError,
+  };
+}
+
+async function runExtraction(doc, documentId, options = {}) {
   const docPeriods = extractPeriods(doc.content);
   const docScope = detectScope(doc.content) || 'unknown';
   const docCurrency = detectCurrency(doc.content) || '';
   const docUnit = detectUnit(doc.content, 'revenue') || '';
-  const metrics = [];
+  const detMetrics = [];
 
   if (doc.sheets && doc.sheets.length) {
     for (const sheet of doc.sheets) {
@@ -762,7 +1274,8 @@ function runExtraction(doc, documentId) {
         }
       }
       const lines = sheet.rows.map((r) => r.join(' | '));
-      metrics.push(
+      const sheetTables = (doc.tables || []).filter((t) => t.sheet_name === sheet.sheet_name);
+      detMetrics.push(
         ...extractMetricsFromLines(lines, {
           documentId,
           filename: doc.filename,
@@ -774,14 +1287,30 @@ function runExtraction(doc, documentId) {
           scope: sheet.reporting_scope || docScope,
           currency: detectCurrency(lines.join('\n')) || docCurrency,
           unit: detectUnit(lines.join('\n'), 'revenue') || docUnit,
+          pageTables: sheetTables,
         })
       );
     }
   } else if (doc.pages && doc.pages.length) {
+    let carriedScope = docScope;
+    let carriedCurrency = docCurrency;
+    let carriedUnit = docUnit;
+    let carriedPeriods = docPeriods;
     for (const page of doc.pages) {
-      const lines = String(page.text || '').split(/\r?\n/);
-      const pagePeriods = page.detected_periods?.length ? page.detected_periods : docPeriods;
-      metrics.push(
+      const pageText = String(page.text || '');
+      const lines = pageText.split(/\r?\n/);
+      const pageScope = page.reporting_scope || carriedScope || docScope;
+      const pageCur = detectCurrency(pageText) || carriedCurrency || docCurrency;
+      const pageUnit = detectUnit(pageText, 'revenue') || carriedUnit || docUnit;
+      const pagePeriods = page.detected_periods?.length ? page.detected_periods : carriedPeriods;
+      if (['profit_and_loss', 'balance_sheet', 'cash_flow_statement'].includes(page.section_type)) {
+        if (page.reporting_scope) carriedScope = page.reporting_scope;
+        if (detectCurrency(pageText)) carriedCurrency = detectCurrency(pageText);
+        if (detectUnit(pageText, 'revenue')) carriedUnit = detectUnit(pageText, 'revenue');
+        if (page.detected_periods?.length >= 2) carriedPeriods = page.detected_periods;
+      }
+      const pageTables = (doc.tables || []).filter((t) => t.page === page.page);
+      detMetrics.push(
         ...extractMetricsFromLines(lines, {
           documentId,
           filename: doc.filename,
@@ -790,14 +1319,15 @@ function runExtraction(doc, documentId) {
           sectionHeading: page.section_heading || '',
           headerPeriods: pagePeriods,
           docPeriods,
-          scope: page.reporting_scope || docScope,
-          currency: detectCurrency(page.text) || docCurrency,
-          unit: detectUnit(page.text, 'revenue') || docUnit,
+          scope: pageScope,
+          currency: pageCur,
+          unit: pageUnit,
+          pageTables,
         })
       );
     }
   } else if (doc.content) {
-    metrics.push(
+    detMetrics.push(
       ...extractMetricsFromLines(doc.content.split(/\r?\n/), {
         documentId,
         filename: doc.filename,
@@ -813,10 +1343,21 @@ function runExtraction(doc, documentId) {
     );
   }
 
-  // Deduplicate keeping highest confidence match per (name, period, scope)
+  // Stage 2B: Real structured-JSON LLM extraction (supplements deterministic parsing when providers are configured)
+  const llmResult = await extractMetricsWithLLM(doc, documentId, options);
+  const allCandidates = [...detMetrics, ...(llmResult.metrics || [])];
+
+  // Deduplicate keeping highest completeness/confidence match per (name, period, scope)
   const uniqueMap = new Map();
   const reviewMetrics = [];
-  for (const m of metrics) {
+  const scoreRecord = (m) =>
+    (m.extraction_confidence || 0) +
+    (m.unit ? 0.1 : 0) +
+    (m.currency ? 0.05 : 0) +
+    (m.reporting_scope && m.reporting_scope !== 'unknown' ? 0.1 : 0) +
+    (m.extraction_method === 'deterministic_table_parser' ? 0.05 : 0);
+
+  for (const m of allCandidates) {
     const key = `${m.name}|${m.period}|${m.reporting_scope}`;
     if (!uniqueMap.has(key)) {
       uniqueMap.set(key, m);
@@ -826,26 +1367,154 @@ function runExtraction(doc, documentId) {
         reviewMetrics.push({
           ...m,
           validation_status: 'review_required',
-          reason: `Conflicting value found for ${m.name} (${m.period}, ${m.reporting_scope}): ${prev.original_value} vs ${m.original_value}`,
+          reason: `Conflicting value found for ${m.name} (${m.period}, ${m.reporting_scope}): ${prev.original_value} (${prev.extraction_method || 'parser'}) vs ${m.original_value} (${m.extraction_method || 'parser'})`,
         });
+      } else if (scoreRecord(m) > scoreRecord(prev)) {
+        uniqueMap.set(key, m);
       }
     }
   }
   const dedupedMetrics = [...uniqueMap.values()];
-  const calculations = computeCalculations(dedupedMetrics);
-  const foundNames = new Set(dedupedMetrics.map((m) => m.name));
+  const foundNamesBeforeRetry = new Set(dedupedMetrics.map((m) => m.name));
+  const coreTargets = ['revenue', 'operating_revenue', 'net_profit', 'profit_after_tax', 'total_assets', 'total_liabilities', 'shareholders_equity', 'operating_cash_flow'];
+  const missingCore = coreTargets.filter((name) => {
+    if (name === 'revenue' && foundNamesBeforeRetry.has('operating_revenue')) return false;
+    if (name === 'operating_revenue' && foundNamesBeforeRetry.has('revenue')) return false;
+    if (name === 'net_profit' && foundNamesBeforeRetry.has('profit_after_tax')) return false;
+    if (name === 'profit_after_tax' && foundNamesBeforeRetry.has('net_profit')) return false;
+    return !foundNamesBeforeRetry.has(name);
+  });
+  const conflictMetrics = [...new Set(reviewMetrics.map((r) => r.name).filter(Boolean))];
+
+  // Stage 2C: Targeted re-extraction for missing core metrics or conflicting disclosures
+  let targetedRuns = 0;
+  let targetedRecovered = 0;
+  let targetedStatus = 'not_needed';
+  if (!options.skipLlmExtraction && hasConfiguredProvider() && (missingCore.length > 0 || conflictMetrics.length > 0)) {
+    const focusNames = [...new Set([...missingCore, ...conflictMetrics])].slice(0, 8);
+    const conflictPages = new Set(reviewMetrics.map((r) => r.page).filter((p) => Number.isInteger(Number(p))));
+    const candidatePages = (doc.pages || [])
+      .filter((p) => p.text && p.text.length >= 60)
+      .filter((p) =>
+        conflictPages.has(p.page) ||
+        ['profit_and_loss', 'balance_sheet', 'cash_flow_statement', 'financial_highlights'].includes(p.section_type) ||
+        /\b(revenue|net profit|total assets|total liabilities|equity|cash flow|operating profit)\b/i.test(p.text),
+      )
+      .slice(0, 3);
+
+    if (candidatePages.length > 0 && focusNames.length > 0) {
+      targetedRuns = 1;
+      try {
+        const snippetPayload = candidatePages
+          .map((p) => `--- PAGE ${p.page} (${p.section_heading || p.section_type || 'statement'}) ---\n${String(p.text).slice(0, 4200)}`)
+          .join('\n\n');
+        const reRes = await complete(documentId, 'extraction_targeted_retry', {
+          messages: [
+            {
+              role: 'system',
+              content:
+                `Perform targeted re-extraction ONLY for these missing or conflicting financial metrics: ${focusNames.join(', ')}. ` +
+                'Return strict JSON: { "metrics": [ { "name": "<canonical>", "value": 1234.5, "original_value": "1,234.5", "currency": "INR", "unit": "crore", "period": "FY2025", "reporting_scope": "consolidated", "page": 1, "sheet": null, "source_text": "exact verbatim line" } ] }. ' +
+                'NEVER invent values, skip Ind-AS/IFRS note numbers (e.g. 2.18), copy exact page and verbatim source_text.',
+            },
+            { role: 'user', content: `Filename: ${doc.filename}\n\n${snippetPayload}` },
+          ],
+          temperature: 0.0,
+          maxCompletionTokens: 1600,
+          userId: options.userId || null,
+          jsonSchema: LLM_EXTRACTION_SCHEMA,
+          jsonMode: true,
+          thinkingLevel: 'low',
+        });
+        const parsed = parseRobustJson(reRes.text);
+        const reList = Array.isArray(parsed.parsed?.metrics) ? parsed.parsed.metrics : [];
+        for (const raw of reList) {
+          const cleanName = String(raw?.name || '').trim().toLowerCase().replace(/\s+/g, '_');
+          if (!ALLOWED_LLM_METRIC_NAMES.has(cleanName)) continue;
+          const val = Number(raw?.value);
+          const period = String(raw?.period || '').trim();
+          const srcText = String(raw?.source_text || '').trim().slice(0, 320);
+          if (!Number.isFinite(val) || !period || !srcText) continue;
+          const scope = ['consolidated', 'standalone'].includes(String(raw?.reporting_scope || '').trim().toLowerCase())
+            ? String(raw.reporting_scope).trim().toLowerCase()
+            : 'unknown';
+          const key = `${cleanName}|${period}|${scope}`;
+          if (uniqueMap.has(key)) continue;
+          const unit = String(raw?.unit || '').trim().toLowerCase();
+          const currency = RATIO_NAMES.has(cleanName) ? '' : String(raw?.currency || '').trim().toUpperCase();
+          const norm = RATIO_NAMES.has(cleanName)
+            ? { normalized_value: val, normalization_factor: 1, unit_normalized: true, unit_ambiguous: false }
+            : normalizeUnitValue(val, unit, false);
+          const rec = {
+            name: cleanName,
+            value: val,
+            original_value: String(raw?.original_value ?? val).trim(),
+            currency,
+            unit,
+            normalized_value: norm.normalized_value,
+            normalization_factor: norm.normalization_factor,
+            unit_normalized: norm.unit_normalized,
+            unit_ambiguous: !RATIO_NAMES.has(cleanName) && (!unit || !norm.unit_normalized),
+            reporting_period: period,
+            period,
+            reporting_scope: scope,
+            document_id: documentId,
+            source: doc.filename,
+            extraction_method: 'llm_structured',
+            targeted_reextraction: true,
+            llm_provider: reRes.provider,
+            llm_model: reRes.model,
+            page: Number.isInteger(Number(raw?.page)) && Number(raw.page) > 0 ? Number(raw.page) : (candidatePages[0].page ?? null),
+            sheet: raw?.sheet ? String(raw.sheet) : null,
+            table: raw?.table ? String(raw.table).trim() : null,
+            row: raw?.row ? String(raw.row).trim() : null,
+            column: raw?.column ? String(raw.column).trim() : period,
+            source_text: srcText,
+            extraction_confidence: scope === 'unknown' ? 0.62 : 0.84,
+            validation_status: 'pending',
+            validation_notes: ['Recovered via targeted re-extraction pass; subject to verbatim source verification.'],
+          };
+          rec.evidence = buildEvidenceObject(rec, doc.filename, documentId);
+          uniqueMap.set(key, rec);
+          targetedRecovered += 1;
+        }
+        targetedStatus = targetedRecovered > 0 ? 'recovered' : 'no_new_verified_matches';
+      } catch {
+        targetedStatus = 'failed_skipped';
+      }
+    }
+  }
+
+  const finalMetrics = [...uniqueMap.values()];
+  const calculations = computeCalculations(finalMetrics);
+  const foundNames = new Set(finalMetrics.map((m) => m.name));
   const missingMetrics = EXPECTED_CATEGORIES.filter((c) => !foundNames.has(c));
 
   return {
-    status: dedupedMetrics.length ? 'success' : 'partial',
+    status: finalMetrics.length ? 'success' : 'partial',
     source: doc.filename,
-    metrics: dedupedMetrics,
+    metrics: finalMetrics,
     calculations,
     missing_metrics: missingMetrics,
     failed_sections: (doc.pages || [])
       .filter((p) => p.low_text_warning)
       .map((p) => ({ source: doc.filename, page: p.page, error: 'Low selectable text (< 40 characters); may be scanned image.' })),
     review_metrics: reviewMetrics,
+    extraction_meta: {
+      deterministic_candidates: detMetrics.length,
+      llm_candidates: (llmResult.metrics || []).length,
+      llm_extraction_status: llmResult.status,
+      llm_provider_used: llmResult.provider,
+      llm_model_used: llmResult.model,
+      llm_pages_scanned: llmResult.pages_scanned,
+      llm_repaired_json: llmResult.repaired_json,
+      llm_error: llmResult.error,
+      targeted_reextraction_runs: targetedRuns,
+      targeted_reextraction_recovered: targetedRecovered,
+      targeted_reextraction_status: targetedStatus,
+      merged_unique_metrics: finalMetrics.length,
+      conflicts_detected: reviewMetrics.length,
+    },
   };
 }
 
@@ -868,10 +1537,7 @@ function comparableValuePair(a, b) {
   if (a.unit && b.unit && a.unit === b.unit) {
     return [Number(a.value), Number(b.value)];
   }
-  // If both units are empty in the same statement/page, still allow with ambiguous flag handled upstream
-  if (!a.unit && !b.unit) {
-    return [Number(a.value), Number(b.value)];
-  }
+  // Never treat missing/empty units as compatible
   return null;
 }
 
@@ -969,38 +1635,40 @@ function computeCalculations(metrics) {
 // ============================================================
 // Evidence Validation Against Actual Source Page / Sheet Text
 // ============================================================
-function runValidation(doc, extraction) {
+function runValidation(doc, extraction, documentId = '') {
   const validated = [];
   const rejected = [];
   const reviewRequired = [...(extraction.review_metrics || [])];
+  const docId = documentId || doc.document_id || extraction.document_id || '';
 
   const pageMap = new Map((doc.pages || []).map((p) => [p.page, p.text]));
   const sheetMap = new Map((doc.sheets || []).map((s) => [s.sheet_name, s.rows.map((r) => r.join(' | ')).join('\n')]));
+  const tableById = new Map((doc.tables || []).filter((t) => t.table_id).map((t) => [t.table_id, t]));
 
   for (const m of extraction.metrics || []) {
     const notes = [];
+    const evBase = buildEvidenceObject(m, doc.filename, docId);
     if (!Number.isFinite(Number(m.value))) {
-      rejected.push({ ...m, validation_status: 'rejected', validation_notes: ['Non-finite numeric value.'], reason: 'Non-finite or invalid numeric value.' });
+      rejected.push({ ...m, evidence: evBase, verification_status: 'REJECTED', validation_status: 'rejected', validation_notes: ['Non-finite numeric value.'], reason: 'Non-finite or invalid numeric value.' });
       continue;
     }
     if (!m.source || !m.source_text) {
-      rejected.push({ ...m, validation_status: 'rejected', validation_notes: ['Missing source citation or verbatim snippet.'], reason: 'Missing source citation or supporting evidence text.' });
+      rejected.push({ ...m, evidence: evBase, verification_status: 'REJECTED', validation_status: 'rejected', validation_notes: ['Missing source citation or verbatim snippet.'], reason: 'Missing source citation or supporting evidence text.' });
       continue;
     }
 
-    // Verify cited page/sheet genuinely exists and contains the original numeric token
     let sourceBody = null;
     if (m.page !== null && m.page !== undefined) {
       sourceBody = pageMap.get(m.page) ?? null;
       if (sourceBody === null) {
-        rejected.push({ ...m, validation_status: 'rejected', validation_notes: [`Cited page ${m.page} does not exist in document.`], reason: `Fabricated or invalid page reference: ${m.page}` });
+        rejected.push({ ...m, evidence: evBase, verification_status: 'REJECTED', validation_status: 'rejected', validation_notes: [`Cited page ${m.page} does not exist in document.`], reason: `Fabricated or invalid page reference: ${m.page}` });
         continue;
       }
       notes.push(`Page ${m.page} verified`);
     } else if (m.sheet) {
       sourceBody = sheetMap.get(m.sheet) ?? null;
       if (sourceBody === null) {
-        rejected.push({ ...m, validation_status: 'rejected', validation_notes: [`Cited sheet ${m.sheet} does not exist.`], reason: `Invalid sheet reference: ${m.sheet}` });
+        rejected.push({ ...m, evidence: evBase, verification_status: 'REJECTED', validation_status: 'rejected', validation_notes: [`Cited sheet ${m.sheet} does not exist.`], reason: `Invalid sheet reference: ${m.sheet}` });
         continue;
       }
       notes.push(`Sheet "${m.sheet}" verified`);
@@ -1009,23 +1677,56 @@ function runValidation(doc, extraction) {
     }
 
     const rawSnippet = String(m.original_value || '').replace(/[()]/g, '').trim();
-    if (rawSnippet && sourceBody && !sourceBody.includes(rawSnippet)) {
+    const compactBody = String(sourceBody || '').replace(/[\s,]+/g, '');
+    const compactSnippet = rawSnippet.replace(/[\s,₹$€£]+/g, '').replace(/(?:crores?|cr\.?|lakhs?|lacs?|millions?|mn\.?|billions?|bn\.?)$/i, '');
+    const exactHit = rawSnippet && sourceBody && sourceBody.includes(rawSnippet);
+    const normalizedHit = compactSnippet && compactBody && compactBody.includes(compactSnippet);
+    let tableCellVerified = false;
+    if (m.table_id && tableById.has(m.table_id)) {
+      const tbl = tableById.get(m.table_id);
+      const tblText = [tbl.headers?.join(' | ') || '', ...(tbl.rows || []).map((r) => r.join(' | '))].join('\n').replace(/[\s,]+/g, '');
+      if (compactSnippet && tblText.includes(compactSnippet)) {
+        tableCellVerified = true;
+        notes.push(`Structured table cell verified (${tbl.title || tbl.table_id})`);
+      }
+    }
+
+    if (rawSnippet && sourceBody && !exactHit && !normalizedHit && !tableCellVerified) {
+      if (m.extraction_method === 'llm_structured') {
+        rejected.push({
+          ...m,
+          evidence: evBase,
+          verification_status: 'REJECTED',
+          validation_status: 'rejected',
+          validation_notes: ['LLM-extracted token not matched in cited page/sheet text.'],
+          reason: `Ungrounded LLM value "${rawSnippet}" not found on cited source.`,
+        });
+        continue;
+      }
       reviewRequired.push({
         ...m,
+        evidence: evBase,
+        verification_status: 'NEEDS_REVIEW',
         validation_status: 'review_required',
         validation_notes: ['Original formatted value token not matched verbatim on cited page/sheet.'],
         reason: 'Raw value token requires analyst verification against source.',
       });
     } else {
-      notes.push('Original value verified verbatim');
+      notes.push(exactHit ? 'Original value verified verbatim' : 'Original value verified after whitespace/comma normalization');
     }
 
-    const status = m.extraction_confidence >= 0.65 ? 'validated' : 'review_required';
-    validated.push({
+    const status = m.extraction_confidence >= 0.65 && !m.unit_ambiguous ? 'validated' : 'review_required';
+    const verificationStatus = resolveVerificationStatus({ validation_status: status });
+    const enriched = {
       ...m,
+      document_id: docId || m.document_id || null,
       validation_status: status,
+      verification_status: verificationStatus,
       validation_notes: notes,
-    });
+    };
+    enriched.evidence = buildEvidenceObject(enriched, doc.filename, docId);
+    enriched.schema_record = toStructuredFinancialRecord(enriched, doc.filename, docId);
+    validated.push(enriched);
   }
 
   return {
@@ -1044,33 +1745,271 @@ function runValidation(doc, extraction) {
 }
 
 // ============================================================
-// Red Flag Screening
+// Red Flag Screening & Context-Aware Material Weakness Classifier
 // ============================================================
-function runRedFlags(doc, validatedExtraction) {
+function extractFullSentence(text, matchIndex, matchLength) {
+  const source = String(text || '');
+  // Walk backwards/forwards to sentence boundaries (., ;, newline) without truncating abbreviations awkwardly
+  let left = matchIndex;
+  while (left > 0) {
+    const ch = source[left - 1];
+    if (ch === '\n' || ch === ';' || (ch === '.' && (left < 2 || /\s/.test(source[left] || ' ')) && !/\b(?:No|vs|Mr|Mrs|Ms|Dr|Ltd|Inc|Rs|Cr|p|pp)$/i.test(source.slice(Math.max(0, left - 6), left - 1)))) {
+      break;
+    }
+    left--;
+    if (matchIndex - left > 420) break;
+  }
+  let right = matchIndex + matchLength;
+  while (right < source.length) {
+    const ch = source[right];
+    if (ch === '\n' || ch === ';' || (ch === '.' && (right + 1 >= source.length || /\s/.test(source[right + 1])))) {
+      if (ch === '.') right++;
+      break;
+    }
+    right++;
+    if (right - (matchIndex + matchLength) > 420) break;
+  }
+  return source.slice(left, right).replace(/\s+/g, ' ').trim().slice(0, 700);
+}
+
+function extractContextWindow(text, matchIndex, matchLength, pad = 380) {
+  const source = String(text || '');
+  const left = Math.max(0, matchIndex - pad);
+  const right = Math.min(source.length, matchIndex + matchLength + pad);
+  return source.slice(left, right).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Classifies a "material weakness" mention in financial/audit text so audit boilerplate,
+ * ICFR definitions, audit procedure descriptions, negated statements, and risk factors
+ * are NOT misclassified as confirmed company-wide material weaknesses.
+ */
+export function classifyMaterialWeaknessContext(sentence, matchText = 'material weakness', sectionHeading = '', surroundingContext = '') {
+  const s = String(sentence || '').replace(/\s+/g, ' ').trim();
+  const ctx = String(surroundingContext || sentence || '').replace(/\s+/g, ' ').trim();
+  const lower = s.toLowerCase();
+  const heading = String(sectionHeading || '').toLowerCase();
+
+  // 1. Standard ICFR / SOX definition of material weakness
+  if (
+    /\bmaterial weakness(?:es)?\s+(?:is|are|means?|refers?\s+to)\s+(?:a\s+)?(?:deficienc|control|condition|situation|combination)/i.test(ctx) ||
+    /\breasonable possibility that a material misstatement\b/i.test(ctx) ||
+    /\ba\s+significant deficiency\b.*\bmaterial weakness\b/i.test(ctx) ||
+    /\bdefinition of\b.*\bmaterial weakness\b/i.test(ctx)
+  ) {
+    return {
+      context_classification: 'CONTROL_DEFINITION',
+      is_alert: false,
+      severity: 'Informational',
+      confidence: 92,
+      review_status: 'SUPPRESSED_BOILERPLATE',
+      reason: 'Standard definition of internal financial controls / material weakness, not a reported failure.',
+    };
+  }
+
+  // 2. Negated statement (full-sentence / multi-clause awareness — NOT limited to 5 words)
+  if (
+    /\bno\s+(?:such\s+)?material weakness(?:es)?\b/i.test(s) ||
+    /\bnot\s+(?:aware\s+of|identified|noted|found|observed|reported)\s+any\b.*\bmaterial weakness(?:es)?\b/i.test(s) ||
+    /\bdid\s+not\s+(?:identify|find|note|detect|discover|observe)\b.*\bmaterial weakness(?:es)?\b/i.test(s) ||
+    /\bwithout\s+(?:any\s+)?(?:identifying\s+)?(?:a\s+|any\s+)?material weakness(?:es)?\b/i.test(s) ||
+    /\bnone\s+of\s+which\b.*\bmaterial weakness(?:es)?\b/i.test(s) ||
+    /\bfree\s+(?:of|from)\s+(?:any\s+)?material weakness(?:es)?\b/i.test(s) ||
+    /\bhave\s+not\s+(?:identified|experienced|detected|reported)\b.*\bmaterial weakness(?:es)?\b/i.test(s) ||
+    /\bhas\s+not\s+(?:identified|experienced|detected|reported)\b.*\bmaterial weakness(?:es)?\b/i.test(s) ||
+    /\bwere\s+not\s+(?:considered|deemed|determined)\s+to\s+be\s+(?:a\s+)?material weakness(?:es)?\b/i.test(s) ||
+    /\bdo(?:es)?\s+not\s+constitute\s+(?:a\s+)?material weakness(?:es)?\b/i.test(s) ||
+    /\bno\s+deficiencies\b.*\bmaterial weakness(?:es)?\b/i.test(s) ||
+    /\babsence\s+of\s+(?:any\s+)?material weakness(?:es)?\b/i.test(s)
+  ) {
+    return {
+      context_classification: 'NEGATED_STATEMENT',
+      is_alert: false,
+      severity: 'Informational',
+      confidence: 90,
+      review_status: 'SUPPRESSED_NEGATED',
+      reason: 'Statement explicitly negates or reports absence of a material weakness.',
+    };
+  }
+
+  // 3. Auditor explanation of audit procedures / scope / objectives (evaluated against wider unwrapped context)
+  const hasAuditBoilerplateTerm =
+    /\b(?:our\s+audit|audit\s+procedures?|auditing\s+standards?|auditor(?:'s)?\s+(?:report|responsibilit)|PCAOB|SA\s*315|ICFR|internal\s+control(?:s)?\s+(?:framework|over\s+financial\s+reporting)|internal\s+financial\s+controls?\s+with\s+reference)\b/i.test(ctx) ||
+    /\b(?:independent\s+auditor|internal\s+financial\s+controls?)\b/.test(heading);
+  const hasProcedurePhrase =
+    /\b(?:designed\s+to|included\s+(?:assessing|obtaining|performing|testing)|obtain(?:ing)?\s+(?:an\s+understanding|reasonable\s+assurance)|evaluate\s+whether|assess(?:ing)?\s+the\s+risk\s+that\s+a\s+material\s+weakness\s+exists|testing\s+and\s+evaluating\s+the\s+design\s+and\s+operating|whether\s+(?:a|any)\s+material weakness|identify\s+(?:any|whether)|purpose\s+of\s+(?:expressing|this\s+audit)|not\s+designed\s+to\s+identify|might\s+exist)\b/i.test(ctx);
+  const isStandalonePcaobBoilerplate =
+    /\bassessing\s+the\s+risk\s+that\s+a\s+material\s+weakness\s+exists\b/i.test(ctx) &&
+    /\btesting\s+and\s+evaluating\s+the\s+design\b/i.test(ctx);
+
+  if (isStandalonePcaobBoilerplate || (hasAuditBoilerplateTerm && hasProcedurePhrase)) {
+    return {
+      context_classification: 'AUDIT_PROCEDURE_EXPLANATION',
+      is_alert: false,
+      severity: 'Informational',
+      confidence: 88,
+      review_status: 'SUPPRESSED_BOILERPLATE',
+      reason: 'Auditor explanation of standard audit scope/procedures, not a confirmed material weakness finding.',
+    };
+  }
+
+  // 4. Risk factor / forward-looking hypothetical discussion
+  if (
+    /\b(?:could|may|might|would|should)\s+(?:lead\s+to|result\s+in|cause|identify|experience|suffer|discover|have|exist)\b.*\bmaterial weakness(?:es)?\b/i.test(ctx) ||
+    /\bif\s+we\s+(?:fail|are\s+unable|do\s+not)\b.*\bmaterial weakness(?:es)?\b/i.test(ctx) ||
+    /\bmaterial weakness(?:es)?\s+(?:could|may|might|would)\b/i.test(ctx) ||
+    /\brisk\s+(?:factor|of)\b.*\bmaterial weakness(?:es)?\b/i.test(ctx) ||
+    /risk\s+factors?/.test(heading)
+  ) {
+    return {
+      context_classification: 'RISK_DISCUSSION',
+      is_alert: true,
+      severity: 'Low',
+      confidence: 76,
+      review_status: 'NEEDS_REVIEW',
+      reason: 'Forward-looking or hypothetical risk-factor discussion mentioning potential material weakness.',
+    };
+  }
+
+  // 5. Actual reported material weakness (affirmative determination by auditor or management)
+  const affirmativeRe = /\b(?:we\s+(?:have\s+)?identified|management\s+(?:has\s+)?(?:identified|concluded|determined)|the\s+company\s+(?:has\s+)?identified|reported|disclosed|remediated|existed|exists)\b.{0,100}\bmaterial weakness(?:es)?\b|\bmaterial weakness(?:es)?\s+(?:was|were|has\s+been|have\s+been)\s+(?:identified|reported|determined|found|discovered|noted)\b|\bnot\s+effective\s+(?:as\s+of|because\s+of|due\s+to)\b.{0,80}\bmaterial weakness(?:es)?\b|\badverse\s+opinion\b.{0,120}\bmaterial weakness(?:es)?\b|\bfollowing\s+material weakness(?:es)?\b/i;
+  if (affirmativeRe.test(s) && !/\b(?:whether|if|risk\s+that)\s+(?:a|any)\s+material weakness\b/i.test(lower)) {
+    return {
+      context_classification: 'ACTUAL_MATERIAL_WEAKNESS',
+      is_alert: true,
+      severity: 'High',
+      confidence: 89,
+      review_status: 'OPEN',
+      reason: 'Affirmative statement indicating an identified or reported material weakness in internal controls.',
+    };
+  }
+
+  // 6. Standard ICFR/internal control disclosure phrase clipped across pages (still check if negated in wider context)
+  if (
+    /\b(?:no\s+(?:such\s+)?material\s+weakness|not\s+aware\s+of\s+any\s+material\s+weakness|did\s+not\s+identify\s+any\s+material\s+weakness)\b/i.test(ctx)
+  ) {
+    return {
+      context_classification: 'NEGATED_STATEMENT',
+      is_alert: false,
+      severity: 'Informational',
+      confidence: 86,
+      review_status: 'SUPPRESSED_NEGATED',
+      reason: 'Surrounding paragraph explicitly negates or reports absence of a material weakness.',
+    };
+  }
+
+  // 7. Ambiguous reference — NEVER automatically escalate to confirmed High-severity failure
+  return {
+    context_classification: 'AMBIGUOUS_REFERENCE',
+    is_alert: true,
+    severity: 'Medium',
+    confidence: 55,
+    review_status: 'NEEDS_REVIEW',
+    reason: 'Ambiguous reference to material weakness; manual analyst review of surrounding audit opinion required.',
+  };
+}
+
+function runRedFlags(doc, validatedExtraction, financialAnalysis = null) {
   const findings = [];
   const reviewRequired = [];
+  const suppressedBoilerplate = [];
   const sections = [];
+  const reportingEntity =
+    doc?.document_metadata?.company_name ||
+    doc?.document_metadata?.company ||
+    doc?.filename ||
+    'Unknown entity';
 
   for (const page of doc.pages || []) {
-    sections.push({ page: page.page, sheet: null, text: String(page.text || '') });
+    sections.push({
+      page: page.page,
+      sheet: null,
+      text: String(page.text || ''),
+      heading: page.section_heading || '',
+      scope: page.reporting_scope || doc.document_metadata?.reporting_scope || 'unknown',
+    });
   }
   for (const sheet of doc.sheets || []) {
-    sections.push({ page: null, sheet: sheet.sheet_name, text: (sheet.rows || []).map((r) => r.join(' | ')).join('\n') });
+    const text = (sheet.rows || []).map((r) => r.join(' | ')).join('\n');
+    sections.push({
+      page: null,
+      sheet: sheet.sheet_name,
+      text,
+      heading: sheet.sheet_name || '',
+      scope: sheet.reporting_scope || doc.document_metadata?.reporting_scope || 'unknown',
+    });
   }
   if (!sections.length && doc.content) {
-    sections.push({ page: null, sheet: null, text: doc.content });
+    sections.push({
+      page: null,
+      sheet: null,
+      text: doc.content,
+      heading: '',
+      scope: doc.document_metadata?.reporting_scope || 'unknown',
+    });
   }
 
+  const seenQuotes = new Set();
   for (const sec of sections) {
     for (const [code, re, severity] of AUDITOR_PATTERNS) {
       re.lastIndex = 0;
       let match;
       while ((match = re.exec(sec.text)) !== null) {
+        const evidence = extractFullSentence(sec.text, match.index, match[0].length);
+        const quoteKey = `${code}|${sec.page}|${sec.sheet}|${evidence.slice(0, 120)}`;
+        if (seenQuotes.has(quoteKey)) continue;
+        seenQuotes.add(quoteKey);
+
+        if (code === 'material_weakness') {
+          const contextWindow = extractContextWindow(sec.text, match.index, match[0].length, 380);
+          const cls = classifyMaterialWeaknessContext(evidence, match[0], sec.heading, contextWindow);
+          const item = {
+            code,
+            flag_type: code,
+            severity: cls.severity,
+            title: cls.context_classification === 'ACTUAL_MATERIAL_WEAKNESS'
+              ? 'Reported Material Weakness'
+              : cls.context_classification === 'RISK_DISCUSSION'
+                ? 'Material Weakness Risk Discussion'
+                : 'Material Weakness Reference (Needs Review)',
+            explanation: cls.reason,
+            reason: cls.reason,
+            evidence,
+            source_quotation: evidence,
+            page: sec.page,
+            sheet: sec.sheet,
+            reporting_entity: reportingEntity,
+            reporting_scope: sec.scope,
+            context_classification: cls.context_classification,
+            confidence: cls.confidence,
+            review_status: cls.review_status,
+            supporting_metrics: [],
+            sources: [{ source: doc.filename, page: sec.page, sheet: sec.sheet, evidence }],
+          };
+          if (!cls.is_alert) {
+            suppressedBoilerplate.push(item);
+          } else {
+            findings.push(item);
+            if (cls.review_status === 'NEEDS_REVIEW') {
+              reviewRequired.push(`${item.title} (${sec.page ? `p.${sec.page}` : sec.sheet || 'source'}): ${cls.context_classification}`);
+            }
+          }
+          continue;
+        }
+
+        // Full-sentence negation guard for other auditor opinion patterns
         const prefix = sec.text.slice(Math.max(0, match.index - 40), match.index);
-        if (NEGATION_RE.test(prefix)) continue;
-        const left = sec.text.lastIndexOf('.', match.index) + 1;
-        const right = sec.text.indexOf('.', match.index + match[0].length);
-        const evidence = sec.text.slice(left, right >= 0 ? right : sec.text.length).trim().slice(0, 600);
+        if (NEGATION_RE.test(prefix) || /\b(?:no|not|without|never|did not|absence of)\b.{0,35}$/i.test(prefix)) {
+          suppressedBoilerplate.push({
+            code,
+            page: sec.page,
+            sheet: sec.sheet,
+            context_classification: 'NEGATED_STATEMENT',
+            source_quotation: evidence,
+          });
+          continue;
+        }
+
         findings.push({
           code,
           flag_type: code,
@@ -1079,6 +2018,14 @@ function runRedFlags(doc, validatedExtraction) {
           explanation: `Filing text contains "${match[0]}". Verify context against the cited source.`,
           reason: `Matched ${code} pattern in source document text.`,
           evidence,
+          source_quotation: evidence,
+          page: sec.page,
+          sheet: sec.sheet,
+          reporting_entity: reportingEntity,
+          reporting_scope: sec.scope,
+          context_classification: 'AUDIT_DISCLOSURE',
+          confidence: 78,
+          review_status: 'NEEDS_REVIEW',
           supporting_metrics: [],
           sources: [{ source: doc.filename, page: sec.page, sheet: sec.sheet, evidence }],
         });
@@ -1095,6 +2042,9 @@ function runRedFlags(doc, validatedExtraction) {
         title: 'Negative Profit After Tax',
         explanation: `Reported profit after tax is ${m.original_value} ${m.currency || ''} ${m.unit || ''} for ${m.period} (${m.reporting_scope}).`,
         reason: 'Profit after tax value is below zero.',
+        page: m.page ?? null,
+        reporting_entity: reportingEntity,
+        reporting_scope: m.reporting_scope || 'unknown',
         supporting_metrics: [m],
         sources: [{ source: m.source, page: m.page, sheet: m.sheet, evidence: m.source_text }],
       });
@@ -1107,13 +2057,22 @@ function runRedFlags(doc, validatedExtraction) {
         title: 'Negative Operating Cash Flow',
         explanation: `Reported operating cash flow is ${m.original_value} ${m.currency || ''} ${m.unit || ''} for ${m.period} (${m.reporting_scope}).`,
         reason: 'Operating cash flow is below zero.',
+        page: m.page ?? null,
+        reporting_entity: reportingEntity,
+        reporting_scope: m.reporting_scope || 'unknown',
         supporting_metrics: [m],
         sources: [{ source: m.source, page: m.page, sheet: m.sheet, evidence: m.source_text }],
       });
     }
   }
 
-  for (const c of validatedExtraction.calculations || []) {
+  // Prefer validated, non-anomalous calculations from Agent 5 when available
+  const safeCalcs = financialAnalysis?.ratios
+    ? financialAnalysis.ratios.filter((r) => r.calculation_status === 'CALCULATED')
+    : (validatedExtraction.calculations || []);
+
+  for (const c of safeCalcs) {
+    const srcList = c.inputs || c.sources || [];
     if (c.name === 'current_ratio' && Number(c.value) < 1) {
       findings.push({
         code: 'low_current_ratio',
@@ -1122,11 +2081,14 @@ function runRedFlags(doc, validatedExtraction) {
         title: 'Current Ratio Below 1.0x',
         explanation: `Calculated current ratio is ${c.value}x for ${c.period} (${c.reporting_scope}).`,
         reason: 'Current assets are less than current liabilities.',
-        supporting_metrics: c.sources || [],
-        sources: (c.sources || []).map((s) => ({ source: s.source, page: s.page, sheet: s.sheet, evidence: s.source_text })),
+        page: srcList[0]?.page ?? null,
+        reporting_entity: reportingEntity,
+        reporting_scope: c.reporting_scope || 'unknown',
+        supporting_metrics: srcList,
+        sources: srcList.map((s) => ({ source: s.source, page: s.page, sheet: s.sheet, evidence: s.source_text })),
       });
     }
-    if (c.name === 'debt_to_equity' && Number(c.value) > 2) {
+    if ((c.name === 'debt_to_equity' || c.name === 'debt_to_equity_ratio') && Number(c.value) > 2) {
       findings.push({
         code: 'high_leverage',
         flag_type: 'leverage',
@@ -1134,8 +2096,11 @@ function runRedFlags(doc, validatedExtraction) {
         title: 'Elevated Debt-to-Equity Ratio',
         explanation: `Calculated debt-to-equity ratio is ${c.value}x for ${c.period} (${c.reporting_scope}).`,
         reason: 'Debt-to-equity ratio exceeds 2.0x.',
-        supporting_metrics: c.sources || [],
-        sources: (c.sources || []).map((s) => ({ source: s.source, page: s.page, sheet: s.sheet, evidence: s.source_text })),
+        page: srcList[0]?.page ?? null,
+        reporting_entity: reportingEntity,
+        reporting_scope: c.reporting_scope || 'unknown',
+        supporting_metrics: srcList,
+        sources: srcList.map((s) => ({ source: s.source, page: s.page, sheet: s.sheet, evidence: s.source_text })),
       });
     }
     if (c.name === 'interest_coverage_ratio' && Number(c.value) < 1.5) {
@@ -1146,13 +2111,21 @@ function runRedFlags(doc, validatedExtraction) {
         title: 'Weak Interest Coverage Ratio',
         explanation: `Calculated interest coverage ratio (EBIT / Interest) is ${c.value}x for ${c.period} (${c.reporting_scope}).`,
         reason: 'Interest coverage ratio is below 1.5x.',
-        supporting_metrics: c.sources || [],
-        sources: (c.sources || []).map((s) => ({ source: s.source, page: s.page, sheet: s.sheet, evidence: s.source_text })),
+        page: srcList[0]?.page ?? null,
+        reporting_entity: reportingEntity,
+        reporting_scope: c.reporting_scope || 'unknown',
+        supporting_metrics: srcList,
+        sources: srcList.map((s) => ({ source: s.source, page: s.page, sheet: s.sheet, evidence: s.source_text })),
       });
     }
   }
 
-  return { status: 'success', findings, review_required: reviewRequired };
+  return {
+    status: reviewRequired.length ? 'needs_review' : 'success',
+    findings,
+    review_required: reviewRequired,
+    suppressed_boilerplate: suppressedBoilerplate,
+  };
 }
 
 // ============================================================
@@ -1245,17 +2218,38 @@ function runEvaluation(extraction, validation, redFlags) {
 // ============================================================
 // Section-Aware Semantic Chunk Builder
 // ============================================================
-export function buildSemanticChunks(doc) {
+export function buildSemanticChunks(doc, executionId = '') {
   const chunks = [];
+  const docId = executionId || doc.document_id || '';
   const company = doc.document_metadata?.company_name || null;
   const maxChunkChars = 1400;
-  const overlapChars = 200;
+  const overlapLines = 3;
 
-  const pushTextChunks = ({ text, page, sheet, sectionHeading, sectionType, scope, periods }) => {
+  const formatContextHeader = ({ sectionHeading, tableId, columnHeadings, page, sheet, scope, periods, currency, unit, isTable }) =>
+    [
+      `Document: ${doc.filename}`,
+      docId ? `DocID: ${docId}` : null,
+      sectionHeading ? (isTable ? `Table: ${sectionHeading}` : `Section: ${sectionHeading}`) : null,
+      tableId ? `TableID: ${tableId}` : null,
+      isTable ? 'Type: Financial Table' : null,
+      scope && scope !== 'unknown' ? `Scope: ${scope}` : null,
+      currency ? `Currency: ${currency}` : null,
+      unit ? `Unit: ${unit}` : null,
+      Array.isArray(periods) && periods.length ? `Periods: ${periods.join(', ')}` : null,
+      Array.isArray(columnHeadings) && columnHeadings.length ? `Columns: ${columnHeadings.join(', ')}` : null,
+      page !== null && page !== undefined ? `Page: ${page}` : (sheet ? `Sheet: ${sheet}` : null),
+    ].filter(Boolean).join(' | ');
+
+  // Line-boundary-preserving chunking so rows/figures are never sliced mid-line
+  const pushTextChunks = ({ text, page, sheet, sectionHeading, sectionType, scope, periods, currency, unit }) => {
     const clean = String(text || '').trim();
     if (!clean) return;
+    const header = formatContextHeader({ sectionHeading, page, sheet, scope, periods, currency, unit, isTable: false });
+    const lines = clean.split(/\r?\n/);
+
     if (clean.length <= maxChunkChars) {
       chunks.push({
+        document_id: docId || null,
         source: doc.filename,
         section: page ? `Page ${page}${sectionHeading ? ` · ${sectionHeading}` : ''}` : `Sheet: ${sheet}`,
         section_heading: sectionHeading || '',
@@ -1263,42 +2257,77 @@ export function buildSemanticChunks(doc) {
         page: page ?? null,
         sheet: sheet ?? null,
         company_name: company,
+        currency: currency || '',
+        unit: unit || '',
         periods: periods || [],
         reporting_scope: scope || 'unknown',
         is_table: false,
-        text: clean,
+        text: `${header}\n${clean}`,
       });
       return;
     }
-    for (let pos = 0; pos < clean.length; pos += maxChunkChars - overlapChars) {
-      const slice = clean.slice(pos, pos + maxChunkChars).trim();
-      if (!slice) continue;
-      chunks.push({
-        source: doc.filename,
-        section: page ? `Page ${page}${sectionHeading ? ` · ${sectionHeading}` : ''}` : `Sheet: ${sheet}`,
-        section_heading: sectionHeading || '',
-        section_type: sectionType || 'general',
-        page: page ?? null,
-        sheet: sheet ?? null,
-        company_name: company,
-        periods: periods || [],
-        reporting_scope: scope || 'unknown',
-        is_table: false,
-        text: slice,
-      });
-      if (pos + maxChunkChars >= clean.length) break;
+
+    let start = 0;
+    while (start < lines.length) {
+      let end = start;
+      let charLen = 0;
+      while (end < lines.length) {
+        const nextLen = lines[end].length + 1;
+        if (end > start && charLen + nextLen > maxChunkChars) break;
+        charLen += nextLen;
+        end += 1;
+      }
+      const slice = lines.slice(start, end).join('\n').trim();
+      if (slice) {
+        chunks.push({
+          document_id: docId || null,
+          source: doc.filename,
+          section: page ? `Page ${page}${sectionHeading ? ` · ${sectionHeading}` : ''}` : `Sheet: ${sheet}`,
+          section_heading: sectionHeading || '',
+          section_type: sectionType || 'general',
+          page: page ?? null,
+          sheet: sheet ?? null,
+          company_name: company,
+          currency: currency || '',
+          unit: unit || '',
+          periods: periods || [],
+          reporting_scope: scope || 'unknown',
+          is_table: false,
+          text: `${header}\n${slice}`,
+        });
+      }
+      if (end >= lines.length) break;
+      start = Math.max(start + 1, end - overlapLines);
     }
   };
 
+  let carriedScope = doc.document_metadata?.reporting_scope || 'unknown';
+  let carriedCurrency = doc.document_metadata?.currency || '';
+  let carriedUnit = detectUnit(doc.content || '', 'revenue') || '';
+  let carriedPeriods = doc.document_metadata?.detected_periods || [];
+
   for (const page of doc.pages || []) {
+    const pText = String(page.text || '');
+    const pCurrency = page.currency_headings?.[0]?.currency || detectCurrency(pText) || carriedCurrency;
+    const pUnit = page.currency_headings?.[0]?.unit || detectUnit(pText, 'revenue') || carriedUnit;
+    const pScope = page.reporting_scope && page.reporting_scope !== 'unknown' ? page.reporting_scope : carriedScope;
+    const pPeriods = page.detected_periods?.length ? page.detected_periods : carriedPeriods;
+    if (['profit_and_loss', 'balance_sheet', 'cash_flow_statement'].includes(page.section_type)) {
+      if (page.reporting_scope && page.reporting_scope !== 'unknown') carriedScope = page.reporting_scope;
+      if (pCurrency) carriedCurrency = pCurrency;
+      if (pUnit) carriedUnit = pUnit;
+      if (page.detected_periods?.length >= 2) carriedPeriods = page.detected_periods;
+    }
     pushTextChunks({
-      text: page.text,
+      text: pText,
       page: page.page,
       sheet: null,
       sectionHeading: page.section_heading,
       sectionType: page.section_type,
-      scope: page.reporting_scope || doc.document_metadata?.reporting_scope || 'unknown',
-      periods: page.detected_periods?.length ? page.detected_periods : (doc.document_metadata?.detected_periods || []),
+      scope: pScope,
+      periods: pPeriods,
+      currency: pCurrency,
+      unit: pUnit,
     });
   }
 
@@ -1312,54 +2341,144 @@ export function buildSemanticChunks(doc) {
       sectionType: sheet.section_type,
       scope: sheet.reporting_scope || doc.document_metadata?.reporting_scope || 'unknown',
       periods: sheet.detected_periods?.length ? sheet.detected_periods : (doc.document_metadata?.detected_periods || []),
+      currency: detectCurrency(text) || doc.document_metadata?.currency || '',
+      unit: detectUnit(text, 'revenue') || '',
     });
   }
 
-  // Configurable dedicated table chunk limits (default raised from 40/35 to 80/60)
-  const maxTableChunks = Math.max(10, Math.min(Number(process.env.MAX_TABLE_CHUNKS) || 80, 300));
-  const maxTableRows = Math.max(15, Math.min(Number(process.env.MAX_TABLE_ROWS) || 60, 250));
+  // Multi-block financial table chunking: ALWAYS repeat table title, header row, currency, unit, scope, and periods
+  const maxTableChunks = Math.max(10, Math.min(Number(process.env.MAX_TABLE_CHUNKS) || 120, 400));
+  const rowsPerTableChunk = Math.max(10, Math.min(Number(process.env.MAX_TABLE_ROWS_PER_CHUNK) || 35, 100));
+  const tableRowOverlap = 2;
   const allTables = doc.tables || [];
-  let excludedTables = Math.max(0, allTables.length - maxTableChunks);
+  let indexedTableChunks = 0;
+  let excludedTables = 0;
   let excludedRows = 0;
 
-  for (const tbl of allTables.slice(0, maxTableChunks)) {
-    const rawRows = tbl.rows || [];
-    if (rawRows.length > maxTableRows) {
-      excludedRows += rawRows.length - maxTableRows;
+  for (const tbl of allTables) {
+    if (indexedTableChunks >= maxTableChunks) {
+      excludedTables += 1;
+      continue;
     }
-    const tableText = [
-      (tbl.headers || []).join(' | '),
-      ...rawRows.slice(0, maxTableRows).map((r) => r.join(' | ')),
-    ].join('\n').trim();
-    if (!tableText || tableText.length < 25) continue;
-    chunks.push({
-      source: doc.filename,
-      section: tbl.page ? `Page ${tbl.page} · Table` : `Sheet: ${tbl.sheet_name} · Table`,
-      section_heading: tbl.sheet_name || (tbl.page ? `Table on page ${tbl.page}` : 'Financial table'),
-      section_type: 'financial_table',
+    const allRows = Array.isArray(tbl.rows) ? tbl.rows : [];
+    const hasExplicitHeaders = Array.isArray(tbl.headers) && tbl.headers.length > 0;
+    const headerRow = hasExplicitHeaders
+      ? tbl.headers.join(' | ')
+      : (allRows.length > 0 ? allRows[0].join(' | ') : '');
+    const rawRows = hasExplicitHeaders ? allRows : allRows.slice(1);
+    const tblPeriods = (Array.isArray(tbl.detected_periods) && tbl.detected_periods.length)
+      ? tbl.detected_periods
+      : (Array.isArray(tbl.periods) && tbl.periods.length
+        ? tbl.periods
+        : (carriedPeriods.length ? carriedPeriods : (doc.document_metadata?.detected_periods || [])));
+    const tblScope = tbl.scope || tbl.reporting_scope || carriedScope || doc.document_metadata?.reporting_scope || 'unknown';
+    const joinedSample = [headerRow, ...rawRows.slice(0, 10).map((r) => r.join(' | '))].join('\n');
+    const tblCurrency = tbl.currency || detectCurrency(joinedSample) || carriedCurrency || doc.document_metadata?.currency || '';
+    const tblUnit = tbl.unit || detectUnit(joinedSample, 'revenue') || carriedUnit || doc.document_metadata?.unit || '';
+    const tblTitle = tbl.title || tbl.section_heading || tbl.sheet_name || (tbl.page ? `Financial Table (Page ${tbl.page})` : 'Financial Table');
+    const tblId = tbl.table_id || `tbl_${tbl.page ? `p${tbl.page}` : 's'}_${indexedTableChunks + 1}`;
+    const columnHeadings = Array.isArray(tbl.column_headings) && tbl.column_headings.length
+      ? tbl.column_headings.map(String)
+      : (hasExplicitHeaders ? tbl.headers.map(String) : (allRows.length > 0 ? allRows[0].map(String) : []));
+    const tblRowHeadings = Array.isArray(tbl.row_headings) && tbl.row_headings.length
+      ? tbl.row_headings.map(String)
+      : rawRows.map((r) => String(r[0] || '').trim()).filter(Boolean);
+    const ctxHeader = formatContextHeader({
+      sectionHeading: tblTitle,
+      tableId: tblId,
+      columnHeadings,
       page: tbl.page ?? null,
       sheet: tbl.sheet_name ?? null,
-      company_name: company,
-      periods: tbl.detected_periods?.length ? tbl.detected_periods : (doc.document_metadata?.detected_periods || []),
-      reporting_scope: tbl.scope || doc.document_metadata?.reporting_scope || 'unknown',
-      is_table: true,
-      text: tableText.slice(0, 4800),
+      scope: tblScope,
+      periods: tblPeriods,
+      currency: tblCurrency,
+      unit: tblUnit,
+      isTable: true,
     });
+
+    if (!rawRows.length) {
+      if (headerRow.length < 15) continue;
+      chunks.push({
+        document_id: docId || null,
+        source: doc.filename,
+        section: tbl.page ? `Page ${tbl.page} · ${tblTitle}` : `Sheet: ${tbl.sheet_name} · Table`,
+        section_heading: tblTitle,
+        section_type: 'financial_table',
+        table_id: tblId,
+        table_title: tblTitle,
+        table_group_id: tbl.table_group_id || tblId,
+        continued_from_page: tbl.continued_from_page ?? null,
+        column_headings: columnHeadings,
+        row_headings: tblRowHeadings,
+        page: tbl.page ?? null,
+        sheet: tbl.sheet_name ?? null,
+        company_name: company,
+        currency: tblCurrency,
+        unit: tblUnit,
+        periods: tblPeriods,
+        reporting_scope: tblScope,
+        is_table: true,
+        text: `${ctxHeader}\n${headerRow}`,
+      });
+      indexedTableChunks += 1;
+      continue;
+    }
+
+    let rStart = 0;
+    while (rStart < rawRows.length) {
+      if (indexedTableChunks >= maxTableChunks) {
+        excludedRows += rawRows.length - rStart;
+        break;
+      }
+      const rEnd = Math.min(rStart + rowsPerTableChunk, rawRows.length);
+      const sliceRows = rawRows.slice(rStart, rEnd);
+      const sliceRowHeadings = sliceRows.map((r) => String(r[0] || '').trim()).filter(Boolean);
+      const bodyLines = sliceRows.map((r) => r.join(' | '));
+      const blockText = [ctxHeader, headerRow, ...bodyLines].filter(Boolean).join('\n').trim();
+      if (blockText.length >= 25) {
+        chunks.push({
+          document_id: docId || null,
+          source: doc.filename,
+          section: tbl.page ? `Page ${tbl.page} · ${tblTitle}` : `Sheet: ${tbl.sheet_name} · Table`,
+          section_heading: tblTitle,
+          section_type: 'financial_table',
+          table_id: tblId,
+          table_title: tblTitle,
+          table_group_id: tbl.table_group_id || tblId,
+          continued_from_page: tbl.continued_from_page ?? null,
+          column_headings: columnHeadings,
+          row_headings: sliceRowHeadings.length ? sliceRowHeadings : tblRowHeadings,
+          page: tbl.page ?? null,
+          sheet: tbl.sheet_name ?? null,
+          company_name: company,
+          currency: tblCurrency,
+          unit: tblUnit,
+          periods: tblPeriods,
+          reporting_scope: tblScope,
+          is_table: true,
+          text: blockText.slice(0, 4800),
+        });
+        indexedTableChunks += 1;
+      }
+      if (rEnd >= rawRows.length) break;
+      rStart = Math.max(rStart + 1, rEnd - tableRowOverlap);
+    }
   }
 
   if (excludedTables > 0 || excludedRows > 0) {
     doc.warnings = doc.warnings || [];
     doc.warnings.push(
-      `Dedicated table chunk indexing excluded ${excludedTables} table(s) and ${excludedRows} row(s) due to limits (MAX_TABLE_CHUNKS=${maxTableChunks}, MAX_TABLE_ROWS=${maxTableRows}). Full page/sheet text chunks remain indexed.`,
+      `Dedicated table chunk indexing reached limit (MAX_TABLE_CHUNKS=${maxTableChunks}): excluded ${excludedTables} table(s) and ${excludedRows} row(s). Full page/sheet text chunks remain indexed.`,
     );
   }
   doc.table_extraction_meta = {
     total_tables: allTables.length,
-    indexed_tables: Math.min(allTables.length, maxTableChunks),
+    indexed_tables: allTables.length - excludedTables,
+    indexed_table_chunks: indexedTableChunks,
     excluded_tables: excludedTables,
     excluded_rows: excludedRows,
     max_table_chunks: maxTableChunks,
-    max_table_rows: maxTableRows,
+    rows_per_table_chunk: rowsPerTableChunk,
   };
 
   return chunks;
@@ -1402,188 +2521,376 @@ function buildDeterministicSummary(doc, validatedExtraction, redFlags, evaluatio
   return lines.join('\n');
 }
 
-// ============================================================
-// Sequential Orchestrator
-// ============================================================
-export async function orchestrateDocument(doc, executionId, { userId } = {}) {
-  const stageErrors = [];
-  const agentTrace = [];
-  const trace = (agent, status, startedAt, detail = '') => {
-    agentTrace.push({
-      agent,
-      status,
-      duration_ms: Math.max(0, Date.now() - startedAt),
-      detail,
-    });
+function buildCompletenessDiagnostics(doc, extraction, validation, normalization) {
+  const extMeta = extraction?.extraction_meta || {};
+  const normalizedMetrics = normalization?.normalized_metrics || [];
+  const validatedMetrics = validation?.validated_metrics || [];
+  const rejectedMetrics = validation?.rejected_metrics || [];
+  const reviewMetrics = validation?.review_required_metrics || [];
+  const verifiedDisplayMetrics = filterVerifiedMetrics(normalizedMetrics.length ? normalizedMetrics : validatedMetrics);
+
+  const droppedReasons = {};
+  const bump = (reason) => {
+    droppedReasons[reason] = (droppedReasons[reason] || 0) + 1;
   };
-
-  trace('document_intelligence', 'success', Date.now(), `${(doc.pages || []).length} page(s), ${(doc.sheets || []).length} sheet(s), ${doc.table_count || 0} table(s)`);
-
-  // 1. Extraction Agent
-  let t0 = Date.now();
-  const extraction = runExtraction(doc, executionId);
-  const extractionStatus = extraction.metrics.length ? 'success' : 'partial';
-  trace('extraction_agent', extractionStatus, t0, `${extraction.metrics.length} metric entries extracted`);
-
-  // 2. Validation Agent
-  t0 = Date.now();
-  const validation = runValidation(doc, extraction);
-  const validatedExtraction = validation.validated_extraction;
-  const validationStatus = validation.status;
-  trace('validation_agent', validationStatus, t0, `${validation.validated_metrics.length} verified, ${validation.rejected_metrics.length} rejected, ${validation.review_required_metrics.length} review`);
-
-  // 3. Base Red Flag Screening + 10-Category Risk Analysis Agent
-  t0 = Date.now();
-  const redFlags = runRedFlags(doc, validatedExtraction);
-  const redFlagStatus = redFlags.status;
-
-  // 4. Financial Analysis Agent (comprehensive ratios + growth + working capital)
-  const faStart = Date.now();
-  const financialAnalysis = runFinancialAnalysisAgent(validatedExtraction);
-  trace('financial_analysis_agent', financialAnalysis.status, faStart, `${financialAnalysis.ratios.length} ratio(s), ${financialAnalysis.growth_metrics.length} growth metric(s)`);
-
-  const riskAnalysis = runRiskAnalysisAgent(doc, validatedExtraction, financialAnalysis, redFlags);
-  trace('risk_analysis_agent', riskAnalysis.status, t0, `${riskAnalysis.findings_8part.length} 8-part finding(s)`);
-
-  // 5. Research Agent — Semantic Chunking & Persistent Vector Store Indexing
-  t0 = Date.now();
-  let ragMeta = {
-    indexed_chunks: 0,
-    embedded_chunks: 0,
-    vector_status: 'embeddings_unavailable',
-    embedding_status: 'embeddings_unavailable',
-    embedding_model: null,
-    embedding_dimensions: null,
-    embedding_error: null,
-    persistence: 'postgresql_pgvector',
-  };
-  let retrievedChunks = 0;
-  let ragStatus = 'partial';
-  let ragError = null;
-  try {
-    const chunks = buildSemanticChunks(doc);
-    ragMeta = await vectorStore.indexChunks(userId, executionId, chunks);
-    const probe = await vectorStore.search('revenue profit cash flow debt', {
-      userId,
-      filters: { document_id: executionId },
-      topK: 6,
-    });
-    retrievedChunks = probe.results.length;
-    ragStatus = ragMeta.vector_status === 'embedded' ? 'success' : 'partial';
-    ragError = ragMeta.embedding_error;
-  } catch (err) {
-    ragStatus = 'failed';
-    ragError = err.message;
-    stageErrors.push({ stage: 'rag', error: err.message });
+  for (const r of rejectedMetrics) {
+    bump(/llm/i.test(r.reason || '') ? 'ungrounded_llm_token' : 'validation_rejected');
   }
-  trace('research_agent', ragStatus, t0, `${ragMeta.indexed_chunks} indexed, ${ragMeta.embedded_chunks} embedded (${ragMeta.vector_status})`);
-
-  // 6. Evidence Verification & Disagreement Detection Agent
-  t0 = Date.now();
-  const evidenceVerification = runEvidenceVerificationAgent({
-    extraction,
-    validation,
-    financialAnalysis,
-    riskAnalysis,
-  });
-  trace('evidence_verification_agent', evidenceVerification.status, t0, `${evidenceVerification.citation_coverage_percent}% citation coverage, ${evidenceVerification.disagreements.length} disagreement(s)`);
-
-  // 7. Evaluation Agent
-  t0 = Date.now();
-  const evaluation = runEvaluation(extraction, validation, redFlags);
-  const evaluationStatus = 'success';
-  trace('evaluation_agent', evaluationStatus, t0, `Technical score ${evaluation.overall_score}/100`);
-
-  // 8. Final Explanation Synthesis Agent (zero fabrication)
-  t0 = Date.now();
-  const synthesis = runSynthesisAgent({
-    doc,
-    validatedExtraction,
-    financialAnalysis,
-    riskAnalysis,
-    verification: evidenceVerification,
-    ragMeta,
-  });
-
-  let analysis = buildDeterministicSummary(doc, validatedExtraction, redFlags, evaluation, ragMeta);
-  const analysisStatus = 'success';
-  let synthesisWarning = null;
-  if (hasConfiguredProvider() && validatedExtraction.metrics.length) {
-    try {
-      const response = await complete(executionId, 'analysis', {
-        messages: [
-          {
-            role: 'system',
-            content: 'Summarize ONLY the supplied validated financial metrics, ratios, and 8-part risk findings. Preserve exact figures, periods, standalone/consolidated scope, and source page citations. Never invent numbers.',
-          },
-          {
-            role: 'user',
-            content: JSON.stringify({
-              filename: doc.filename,
-              synthesis,
-              ratios: financialAnalysis.ratios.slice(0, 25),
-              risks: riskAnalysis.findings_8part.slice(0, 12).map((r) => ({ title: r.title, severity: r.severity, what: r.framework.what, evidence: r.framework.evidence })),
-            }),
-          },
-        ],
-        temperature: 0.1,
-        maxCompletionTokens: 900,
-        userId,
-      });
-      if (response.text) analysis = response.text;
-    } catch (err) {
-      synthesisWarning = `LLM synthesis unavailable; deterministic evidence summary retained (${err.message}).`;
-      stageErrors.push({ stage: 'synthesis_llm', error: err.message });
-    }
+  for (const m of (normalizedMetrics.length ? normalizedMetrics : validatedMetrics)) {
+    if (verifiedDisplayMetrics.includes(m)) continue;
+    if (!m.reporting_scope || m.reporting_scope === 'unknown') bump('unknown_reporting_scope');
+    else if (!m.unit) bump('missing_unit');
+    else if (!m.currency && !['%', 'ratio', 'per share'].includes(String(m.unit).toLowerCase())) bump('missing_currency');
+    else if (m.footnote_contaminated) bump('footnote_contaminated');
+    else if (m.has_duplicate_conflict) bump('conflicting_duplicate');
+    else if (m.unit_ambiguous) bump('unit_ambiguous');
+    else if (m.validation_status === 'review_required' || m.validation_status === 'needs_review') bump('needs_analyst_review');
+    else bump('other_verification_gate');
   }
-  trace('synthesis_agent', synthesisWarning ? 'partial' : 'success', t0, synthesisWarning || `${synthesis.key_highlights.length} highlight(s), ${synthesis.recommended_actions.length} action(s)`);
-
-  const orchestrationStatus =
-    extractionStatus === 'success' && validationStatus === 'success' && ragStatus !== 'failed'
-      ? (ragMeta.vector_status === 'embedded' ? 'success' : 'partial')
-      : 'partial';
 
   return {
-    document_agent: {
-      status: doc.document_metadata?.ocr_required ? 'partial' : 'success',
-      document_type: doc.document_type,
-      low_text_pages: (doc.pages || []).filter((p) => p.low_text_warning).map((p) => p.page),
-      ocr_required: Boolean(doc.document_metadata?.ocr_required),
-      ocr_available: false,
-      table_extraction_meta: doc.table_extraction_meta || null,
+    pages_parsed: (doc.pages || []).length,
+    sheets_parsed: (doc.sheets || []).length,
+    low_text_pages: (doc.pages || []).filter((p) => p.low_text_warning).length,
+    tables_detected: doc.table_count || 0,
+    table_chunks_excluded: doc.table_extraction_meta?.excluded_tables || 0,
+    table_rows_excluded: doc.table_extraction_meta?.excluded_rows || 0,
+    deterministic_candidates: extMeta.deterministic_candidates ?? (extraction?.metrics || []).length,
+    llm_candidates: extMeta.llm_candidates ?? 0,
+    llm_extraction_status: extMeta.llm_extraction_status || 'not_run',
+    llm_provider_used: extMeta.llm_provider_used || null,
+    llm_model_used: extMeta.llm_model_used || null,
+    llm_pages_scanned: extMeta.llm_pages_scanned ?? 0,
+    llm_repaired_json: Boolean(extMeta.llm_repaired_json),
+    llm_error: extMeta.llm_error || null,
+    targeted_reextraction_runs: extMeta.targeted_reextraction_runs ?? 0,
+    targeted_reextraction_recovered: extMeta.targeted_reextraction_recovered ?? 0,
+    targeted_reextraction_status: extMeta.targeted_reextraction_status || 'not_needed',
+    ocr_status: doc.document_metadata?.ocr_status || 'not_needed',
+    ocr_pages_recovered: doc.document_metadata?.ocr_pages_recovered ?? 0,
+    merged_unique_metrics: extMeta.merged_unique_metrics ?? (extraction?.metrics || []).length,
+    validated_count: validatedMetrics.length,
+    review_required_count: reviewMetrics.length,
+    rejected_count: rejectedMetrics.length,
+    normalized_count: normalizedMetrics.length,
+    verified_display_count: verifiedDisplayMetrics.length,
+    dropped_by_reason: droppedReasons,
+  };
+}
+
+// ============================================================
+// Strict Six-Agent Sequential Orchestrator (Powered by LangGraph.js)
+// Sequence:
+//   1. Document Intelligence Agent
+//   2. Financial Extraction Agent (Deterministic + Structured LLM)
+//   3. Validation & Reconciliation Agent
+//   4. Normalization Agent
+//   5. Financial Calculation Agent
+//   6. Financial Analysis & Reporting Agent
+// Upstream FAILED stages strictly BLOCK all downstream stages.
+// Supports safe retry & resume without rerunning COMPLETED stages.
+// ============================================================
+export async function orchestrateDocument(doc, executionId, options = {}) {
+  const { userId, skipLlmExtraction = false } = options || {};
+
+  const runners = {
+    stage1: async ({ doc: d, override }) => {
+      const out = override
+        ? await override(d)
+        : {
+          status: d.document_metadata?.ocr_required ? 'partial' : 'success',
+          document_type: d.document_type,
+          pages_count: (d.pages || []).length,
+          sheets_count: (d.sheets || []).length,
+          table_count: d.table_count || 0,
+          low_text_pages: (d.pages || []).filter((p) => p.low_text_warning).map((p) => p.page),
+          ocr_required: Boolean(d.document_metadata?.ocr_required),
+          ocr_available: false,
+          table_extraction_meta: d.table_extraction_meta || null,
+          doc_warnings: [...(d.warnings || [])],
+        };
+      const warnings = [...(out.doc_warnings || [])];
+      if (out.ocr_required) warnings.push('One or more pages have low selectable text; OCR review recommended.');
+      return {
+        output: out,
+        records_processed: (d.pages || []).length + (d.sheets || []).length,
+        warnings,
+        conflicts: [],
+        status: out.ocr_required ? 'NEEDS_REVIEW' : 'COMPLETED',
+        output_summary: `${out.pages_count ?? (d.pages || []).length} page(s), ${out.sheets_count ?? (d.sheets || []).length} sheet(s), ${out.table_count ?? d.table_count ?? 0} table(s)`,
+      };
     },
-    extraction_status: extractionStatus,
+
+    stage2: async ({ doc: d, executionId: eid, savedOutputs, override, options: runOpts }) => {
+      const extraction = override
+        ? await override(d, savedOutputs.document_agent)
+        : await runExtraction(d, eid, { userId: runOpts?.userId ?? userId, skipLlmExtraction: Boolean(runOpts?.skipLlmExtraction ?? skipLlmExtraction) });
+      const warnings = (extraction.failed_sections || []).map((f) => `${f.source || d.filename}${f.page ? ` p.${f.page}` : ''}: ${f.error}`);
+      const conflicts = (extraction.review_metrics || []).map((r) => r.reason || `Review needed: ${r.name}`);
+      const recordsProcessed = (extraction.metrics || []).length;
+      return {
+        output: extraction,
+        records_processed: recordsProcessed,
+        warnings,
+        conflicts,
+        status: recordsProcessed ? (conflicts.length ? 'NEEDS_REVIEW' : 'COMPLETED') : 'NEEDS_REVIEW',
+        output_summary: `${recordsProcessed} metric entries extracted (${extraction.extraction_meta?.llm_candidates || 0} via LLM), ${(extraction.missing_metrics || []).length} expected categories absent`,
+      };
+    },
+
+    stage3: async ({ doc: d, executionId: eid, savedOutputs, override }) => {
+      const validation = override
+        ? await override(d, savedOutputs.extraction)
+        : runValidation(d, savedOutputs.extraction, eid);
+      const warnings = (validation.rejected_metrics || []).map((r) => `${r.name}: ${r.reason || 'rejected'}`);
+      const conflicts = (validation.review_required_metrics || []).map((r) => `${r.name}: ${r.reason || 'needs review'}`);
+      return {
+        output: validation,
+        records_processed: validation.checked_metrics ?? (validation.validated_metrics || []).length,
+        warnings,
+        conflicts,
+        status: (validation.rejected_metrics || []).length || (validation.review_required_metrics || []).length ? 'NEEDS_REVIEW' : 'COMPLETED',
+        output_summary: `${(validation.validated_metrics || []).length} validated, ${(validation.rejected_metrics || []).length} rejected, ${(validation.review_required_metrics || []).length} review required`,
+      };
+    },
+
+    stage4: async ({ savedOutputs, override }) => {
+      const normalization = override
+        ? await override(savedOutputs.validation.validated_extraction)
+        : runNormalizationAgent(savedOutputs.validation.validated_extraction);
+      return {
+        output: normalization,
+        records_processed: normalization.normalized_records_count,
+        warnings: (normalization.warnings || []).slice(0, 25).map((w) => w.warning),
+        conflicts: (normalization.conflicts || []).map((c) => c.reason),
+        status: normalization.status === 'needs_review' ? 'NEEDS_REVIEW' : 'COMPLETED',
+        output_summary: `${normalization.normalized_records_count} normalized, ${(normalization.alias_merges || []).length} alias merge(s), ${(normalization.conflicts || []).length} conflict(s)`,
+      };
+    },
+
+    stage5: async ({ savedOutputs, override }) => {
+      const financialAnalysis = override
+        ? await override(savedOutputs.normalization)
+        : runFinancialAnalysisAgent(savedOutputs.normalization);
+      return {
+        output: financialAnalysis,
+        records_processed: (financialAnalysis.ratios || []).length + (financialAnalysis.growth_metrics || []).length,
+        warnings: [
+          ...(financialAnalysis.anomalies || []).map((a) => `ANOMALY (${a.name}, ${a.period}): ${a.anomaly_reasons?.[0] || 'Extreme ratio flagged NEEDS_REVIEW'}`),
+          ...(financialAnalysis.not_calculated || []).slice(0, 15).map((n) => `NOT_CALCULATED (${n.metric_name}, ${n.period}): ${n.reason}`),
+        ],
+        conflicts: (financialAnalysis.anomalies || []).map((a) => `${a.name} (${a.period}) = ${a.value}${a.unit === '%' ? '%' : ` ${a.unit}`} marked NEEDS_REVIEW`),
+        status: (financialAnalysis.anomalies || []).length ? 'NEEDS_REVIEW' : 'COMPLETED',
+        output_summary: `${(financialAnalysis.ratios || []).length} ratio(s) (${(financialAnalysis.anomalies || []).length} anomaly review), ${(financialAnalysis.not_calculated || []).length} NOT_CALCULATED, ${(financialAnalysis.growth_metrics || []).length} growth metric(s)`,
+      };
+    },
+
+    stage6: async ({ doc: d, executionId: eid, savedOutputs, override, options: runOpts }) => {
+      if (override) {
+        await override(savedOutputs.financial_analysis);
+      }
+      const validatedExtraction = savedOutputs.validation.validated_extraction;
+      const financialAnalysis = savedOutputs.financial_analysis;
+      const redFlags = runRedFlags(d, validatedExtraction, financialAnalysis);
+      const riskAnalysis = runRiskAnalysisAgent(d, validatedExtraction, financialAnalysis, redFlags);
+      const extraStageErrors = [];
+
+      let ragMeta = { indexed_chunks: 0, embedded_chunks: 0, vector_status: 'embeddings_unavailable', embedding_status: 'embeddings_unavailable', embedding_model: null, embedding_dimensions: null, embedding_error: null, persistence: 'in_memory_fallback' };
+      let retrievedChunks = 0;
+      let ragStatus = 'partial';
+      let ragError = null;
+      try {
+        const chunks = buildSemanticChunks(d, eid);
+        ragMeta = await vectorStore.indexChunks(runOpts?.userId ?? userId, eid, chunks, { tables: d.tables || [] });
+        const probe = await vectorStore.search('revenue profit cash flow debt', {
+          userId: runOpts?.userId ?? userId,
+          filters: { document_id: eid },
+          topK: 6,
+        });
+        retrievedChunks = probe.results.length;
+        ragStatus = ragMeta.vector_status === 'embedded' ? 'success' : 'partial';
+        ragError = ragMeta.embedding_error;
+      } catch (err) {
+        ragStatus = 'failed';
+        ragError = err.message;
+        extraStageErrors.push({ stage: 'rag', error: err.message });
+      }
+
+      const evidenceVerification = runEvidenceVerificationAgent({
+        extraction: savedOutputs.extraction,
+        validation: savedOutputs.validation,
+        financialAnalysis,
+        riskAnalysis,
+        docFilename: d.filename,
+      });
+
+      const evaluation = runEvaluation(savedOutputs.extraction, savedOutputs.validation, redFlags);
+      const synthesis = runSynthesisAgent({
+        doc: d,
+        validatedExtraction,
+        financialAnalysis,
+        riskAnalysis,
+        verification: evidenceVerification,
+        ragMeta,
+      });
+
+      let analysis = buildDeterministicSummary(d, validatedExtraction, redFlags, evaluation, ragMeta);
+      let synthesisWarning = null;
+      if (hasConfiguredProvider() && validatedExtraction.metrics.length && !runOpts?.skipLlmExtraction) {
+        try {
+          const verifiedEvidenceRefs = filterVerifiedMetrics(validatedExtraction.metrics || []).slice(0, 40).map((m) => ({
+            metric: m.name,
+            value: m.value,
+            currency: m.currency,
+            unit: m.unit,
+            period: m.period,
+            scope: m.reporting_scope,
+            verification_status: m.verification_status || 'VERIFIED',
+            evidence: m.evidence || buildEvidenceObject(m, d.filename, eid),
+            citation: formatEvidenceRef(m.evidence || buildEvidenceObject(m, d.filename, eid)),
+          }));
+          const response = await complete(eid, 'analysis', {
+            messages: [
+              {
+                role: 'system',
+                content: 'Summarize ONLY the supplied verified financial metrics, ratios, and 8-part risk findings. Preserve exact figures, periods, standalone/consolidated scope, and exact source citations (document, page, table, row, column). NEVER make unsupported claims or invent numbers.',
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  filename: d.filename,
+                  document_id: eid,
+                  synthesis,
+                  verified_metrics_with_evidence: verifiedEvidenceRefs,
+                  ratios: (financialAnalysis.ratios || []).filter((r) => r.calculation_status === 'CALCULATED').slice(0, 25),
+                  anomalies: (financialAnalysis.anomalies || []).slice(0, 10),
+                  risks: (riskAnalysis.findings_8part || []).slice(0, 12).map((r) => ({ title: r.title, severity: r.severity, what: r.framework.what, evidence: r.framework.evidence })),
+                }),
+              },
+            ],
+            temperature: 0.1,
+            maxCompletionTokens: 900,
+            userId: runOpts?.userId ?? userId,
+          });
+          if (response.text) analysis = response.text;
+        } catch (err) {
+          synthesisWarning = `LLM synthesis unavailable; deterministic evidence summary retained (${err.message}).`;
+          extraStageErrors.push({ stage: 'synthesis_llm', error: err.message });
+        }
+      }
+
+      const warnings = [
+        ...(synthesisWarning ? [synthesisWarning] : []),
+        ...(redFlags.suppressed_boilerplate || []).length
+          ? [`Suppressed ${redFlags.suppressed_boilerplate.length} boilerplate/negated audit reference(s) from high-severity alerts.`]
+          : [],
+      ];
+      const conflicts = (evidenceVerification.disagreements || []).map((x) => x.summary);
+      const status = conflicts.length || redFlags.status === 'needs_review' ? 'NEEDS_REVIEW' : 'COMPLETED';
+
+      return {
+        output: {
+          status,
+          source_references: synthesis?.source_references || [],
+          indexed_chunks: Number(ragMeta?.indexed_chunks || ragMeta?.chunks_indexed || 0),
+          table_count: Array.isArray(d.tables) ? d.tables.length : 0,
+        },
+        records_processed: (riskAnalysis.findings_8part || []).length + (evidenceVerification.disagreements || []).length,
+        warnings,
+        conflicts,
+        status,
+        output_summary: `${(riskAnalysis.findings_8part || []).length} risk finding(s), ${(evidenceVerification.disagreements || []).length} disagreement(s), eval ${evaluation.overall_score}/100`,
+        extraStageErrors,
+        reportingBundle: {
+          redFlags,
+          riskAnalysis,
+          evidenceVerification,
+          evaluation,
+          evaluationStatus: 'success',
+          synthesis,
+          ragMeta,
+          retrievedChunks,
+          ragStatus,
+          ragError,
+          analysis,
+          analysisStatus: 'success',
+          synthesisWarning,
+        },
+      };
+    },
+  };
+
+  const { workflow, savedOutputs, stageErrors, agentTrace, reportingBundle, workflowStatus } =
+    await runLangGraphSixAgentWorkflow({ doc, executionId, options, runners });
+
+  const stages = workflow.stages;
+  const bundle = reportingBundle || {
+    redFlags: { status: 'blocked', findings: [], review_required: [], suppressed_boilerplate: [] },
+    riskAnalysis: { status: 'blocked', findings_8part: [], category_counts: {}, severity_counts: {} },
+    evidenceVerification: { status: 'blocked', total_facts_checked: 0, verified_facts: 0, citation_coverage_percent: 0, disagreements: [] },
+    evaluation: { overall_score: 0, verdict: 'Blocked', issues: ['Upstream stage failed.'], recommendations: [] },
+    evaluationStatus: 'blocked',
+    synthesis: { headline: 'Analysis blocked due to upstream pipeline failure.', key_highlights: [], risk_summary: 'Blocked', recommended_actions: [], disagreement_count: 0, citation_coverage_percent: 0, limitations: [] },
+    ragMeta: { indexed_chunks: 0, embedded_chunks: 0, vector_status: 'embeddings_unavailable', embedding_status: 'embeddings_unavailable', embedding_model: null, embedding_dimensions: null, embedding_error: null, persistence: 'in_memory_fallback' },
+    retrievedChunks: 0,
+    ragStatus: 'blocked',
+    ragError: null,
+    analysis: 'Pipeline execution was blocked by an upstream stage failure.',
+    analysisStatus: 'blocked',
+    synthesisWarning: null,
+  };
+
+  const extraction = savedOutputs.extraction || { status: 'failed', metrics: [], calculations: [], missing_metrics: [], failed_sections: [], review_metrics: [] };
+  const validation = savedOutputs.validation || { status: 'failed', checked_metrics: 0, validated_metrics: [], rejected_metrics: [], review_required_metrics: [], errors: [], validated_extraction: extraction };
+  const validatedExtraction = validation.validated_extraction || extraction;
+  const financialAnalysis = savedOutputs.financial_analysis || { status: 'blocked', ratios: [], anomalies: [], not_calculated: [], growth_metrics: [], missing_indicators: [], explained_findings: [] };
+  const normalization = savedOutputs.normalization || { status: 'blocked', original_records_count: 0, normalized_records_count: 0, original_metrics: [], normalized_metrics: [], alias_merges: [], warnings: [], conflicts: [], audit_trail: [] };
+  const completenessDiagnostics = buildCompletenessDiagnostics(doc, extraction, validation, normalization);
+
+  const orchestrationStatus = workflowStatus === 'FAILED' || workflowStatus === 'BLOCKED'
+    ? 'failed'
+    : workflowStatus === 'NEEDS_REVIEW' || bundle.ragStatus !== 'success'
+      ? 'partial'
+      : 'success';
+
+  return {
+    workflow,
+    document_agent: savedOutputs.document_agent || { status: 'failed' },
+    completeness_diagnostics: completenessDiagnostics,
+    extraction_status: stages[1].status === 'COMPLETED' ? 'success' : stages[1].status === 'NEEDS_REVIEW' ? 'partial' : stages[1].status.toLowerCase(),
     extraction,
     validated_extraction: validatedExtraction,
-    extraction_error: null,
-    validation_status: validationStatus,
+    extraction_error: stages[1].error_details,
+    validation_status: stages[2].status === 'COMPLETED' ? 'success' : stages[2].status === 'NEEDS_REVIEW' ? 'partial' : stages[2].status.toLowerCase(),
     validation,
-    financial_analysis_status: financialAnalysis.status,
+    normalization_status: stages[3].status.toLowerCase(),
+    normalization,
+    financial_analysis_status: stages[4].status.toLowerCase(),
     financial_analysis: financialAnalysis,
-    red_flag_status: redFlagStatus,
+    red_flag_status: bundle.redFlags.status,
     red_flags: {
-      ...redFlags,
-      findings_8part: riskAnalysis.findings_8part,
-      category_counts: riskAnalysis.category_counts,
-      severity_counts: riskAnalysis.severity_counts,
+      ...bundle.redFlags,
+      findings_8part: bundle.riskAnalysis.findings_8part,
+      category_counts: bundle.riskAnalysis.category_counts,
+      severity_counts: bundle.riskAnalysis.severity_counts,
     },
-    risk_analysis: riskAnalysis,
+    risk_analysis: bundle.riskAnalysis,
     red_flag_error: null,
-    evidence_verification: evidenceVerification,
-    synthesis,
+    evidence_verification: bundle.evidenceVerification,
+    synthesis: bundle.synthesis,
     agent_trace: agentTrace,
-    rag_status: ragStatus,
-    rag_error: ragError,
-    rag_metadata: ragMeta,
-    indexed_chunks: ragMeta.indexed_chunks,
-    embedded_chunks: ragMeta.embedded_chunks,
-    retrieved_chunks: retrievedChunks,
-    analysis_status: analysisStatus,
-    analysis,
-    consolidated_analysis: analysis,
-    analysis_error: synthesisWarning,
-    evaluation_status: evaluationStatus,
-    evaluation,
+    rag_status: bundle.ragStatus,
+    rag_error: bundle.ragError,
+    rag_metadata: bundle.ragMeta,
+    indexed_chunks: bundle.ragMeta.indexed_chunks,
+    embedded_chunks: bundle.ragMeta.embedded_chunks,
+    retrieved_chunks: bundle.retrievedChunks,
+    analysis_status: bundle.analysisStatus,
+    analysis: bundle.analysis,
+    consolidated_analysis: bundle.analysis,
+    analysis_error: bundle.synthesisWarning,
+    evaluation_status: bundle.evaluationStatus,
+    evaluation: bundle.evaluation,
     evaluation_error: null,
     orchestration_status: orchestrationStatus,
     stage_errors: stageErrors,

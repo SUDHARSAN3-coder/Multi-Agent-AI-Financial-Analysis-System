@@ -5,40 +5,112 @@
 // - Executive Explanation Synthesis (zero invented numbers or citations)
 // - Clear epistemic separation: verified_facts, calculated_results, analyst_interpretation, hypotheses, recommendations
 
+import { resolveReportingPeriod, canonicalizeMetricName } from './comparison.js';
+import { buildEvidenceObject, resolveVerificationStatus, formatEvidenceRef } from './ragContext.js';
+
 function round2(n) {
   return Math.round(n * 100) / 100;
 }
 
 const SCALE_FACTORS = {
   crore: 1e7,
+  crores: 1e7,
+  cr: 1e7,
   lakh: 1e5,
+  lakhs: 1e5,
+  lac: 1e5,
   billion: 1e9,
+  billions: 1e9,
+  bn: 1e9,
   million: 1e6,
+  millions: 1e6,
+  mn: 1e6,
   thousand: 1e3,
+  thousands: 1e3,
+  rupee: 1,
   rupees: 1,
+  inr: 1,
+  usd: 1,
+  dollar: 1,
+  dollars: 1,
+  eur: 1,
+  euro: 1,
+  euros: 1,
+  gbp: 1,
+  pound: 1,
+  pounds: 1,
   unit: 1,
 };
 
+function normUnitKey(unit) {
+  return String(unit || '').trim().toLowerCase();
+}
+
+function normCurrencyKey(currency) {
+  return String(currency || '').trim().toUpperCase();
+}
+
+function metricInputId(m, idx = 0) {
+  if (!m) return `missing_${idx}`;
+  return [
+    m.name || 'metric',
+    m.period || 'no_period',
+    m.reporting_scope || 'unknown',
+    m.page !== null && m.page !== undefined ? `p${m.page}` : (m.sheet || 'src'),
+    String(m.original_value ?? m.value ?? idx),
+  ].join(':').replace(/\s+/g, '_');
+}
+
+function looksLikeFootnoteContamination(m) {
+  if (!m) return false;
+  const srcText = String(m.source_text || m.evidence || '').trim();
+  const rawPeriod = String(m.reporting_period || m.period || '').trim();
+  if (/^(?:note|fn\.?|footnote|page|pg\.?|p\.|schedule|table)\s*\d*/i.test(rawPeriod)) return true;
+  if (m.footnote_reference === true || m.is_footnote === true) return true;
+  // Detect narrative footnote disclosures & page cross-references mistakenly mapped as primary statement metrics
+  if (/^(?:note|footnote|fn\.?)\s*\d+\s*[:.)\-]/i.test(srcText)) return true;
+  if (/\b(?:refer\s+to\s+(?:note|page|pg\.?)|see\s+note\s+\d+|as\s+disclosed\s+in\s+note\s+\d+)\b/i.test(srcText)) return true;
+  // Detect lines where the exact extracted numeric token appears right after "note" / "page" / "fn" / "schedule"
+  const rawVal = String(m.original_value ?? m.value ?? '').replace(/[()$,]/g, '').trim();
+  if (rawVal && /^\d{1,3}$/.test(rawVal) && srcText) {
+    const escaped = rawVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const refRe = new RegExp(`\\b(?:note|notes|fn\\.?|footnote|page|pg\\.?|schedule|annexure|para|clause)\\s*${escaped}\\b`, 'i');
+    if (refRe.test(srcText) && !/\b(?:crore|lakh|million|billion|thousand|rupees?|inr|usd|eur|gbp)\b/i.test(srcText)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function comparableNumeric(m) {
   if (!m) return null;
+  const v = Number(m.value);
   if (m.unit_normalized && Number.isFinite(Number(m.normalized_value))) {
     return Number(m.normalized_value);
   }
-  const v = Number(m.value);
   if (!Number.isFinite(v)) return null;
-  const u = String(m.unit || '').trim().toLowerCase();
+  const u = normUnitKey(m.unit);
   if (u && SCALE_FACTORS[u]) return v * SCALE_FACTORS[u];
-  return v;
+  return null;
 }
 
 export function unitsAreCompatible(a, b) {
   if (!a || !b) return false;
-  if (a.currency && b.currency && a.currency !== b.currency) return false;
-  const ua = String(a.unit || '').trim().toLowerCase();
-  const ub = String(b.unit || '').trim().toLowerCase();
-  if (!ua && !ub) return true;
-  if (ua === ub) return true;
-  return Boolean(SCALE_FACTORS[ua] && SCALE_FACTORS[ub]);
+  const ua = normUnitKey(a.unit);
+  const ub = normUnitKey(b.unit);
+  // Never treat missing/empty units as compatible
+  if (!ua || !ub) return false;
+  const ca = normCurrencyKey(a.currency);
+  const cb = normCurrencyKey(b.currency);
+  const aIsMoney = Boolean(SCALE_FACTORS[ua]);
+  const bIsMoney = Boolean(SCALE_FACTORS[ub]);
+  if (aIsMoney && bIsMoney) {
+    // Monetary ratios require explicit matching currencies when comparing values
+    if (!ca || !cb || ca !== cb) return false;
+    return true;
+  }
+  if (aIsMoney !== bIsMoney) return false;
+  return ua === ub;
 }
 
 function periodSortKey(value) {
@@ -71,21 +143,31 @@ function metricRefLabel(m) {
 
 function citeObj(m) {
   if (!m) return null;
+  const ev = buildEvidenceObject(m, m.source || '', m.document_id || '');
+  const verificationStatus = resolveVerificationStatus(m);
   return {
     name: m.name,
     value: m.value,
-    original_value: m.original_value ?? String(m.value),
+    original_value: ev.original_value ?? String(m.value),
     currency: m.currency || '',
     unit: m.unit || '',
     period: m.period || '',
     reporting_scope: m.reporting_scope || 'unknown',
-    source: m.source || '',
-    page: m.page ?? null,
-    sheet: m.sheet ?? null,
-    section_heading: m.section_heading || null,
-    source_text: m.source_text || m.evidence || '',
+    document_id: ev.document_id,
+    source: ev.document,
+    page: ev.page,
+    sheet: ev.sheet,
+    table: ev.table,
+    table_id: ev.table_id,
+    row: ev.row,
+    column: ev.column,
+    section_heading: m.section_heading || ev.table || null,
+    source_text: ev.snippet,
+    evidence: ev,
+    evidence_ref: formatEvidenceRef(ev),
     confidence: m.extraction_confidence ?? 0.85,
     validation_status: m.validation_status || 'validated',
+    verification_status: verificationStatus,
   };
 }
 
@@ -153,25 +235,411 @@ function makeExplanation({
 }
 
 // ============================================================
-// Financial Analysis Agent
+// Agent 4: Normalization Agent (Non-Destructive Canonicalization)
+// Preserves all original validated records intact for auditability.
 // ============================================================
-export function runFinancialAnalysisAgent(validatedExtraction) {
-  const metrics = validatedExtraction?.metrics || [];
+export function runNormalizationAgent(validatedExtraction) {
+  const originalMetrics = Array.isArray(validatedExtraction?.metrics) ? validatedExtraction.metrics : [];
+  const normalizedRecords = [];
+  const warnings = [];
+  const conflicts = [];
+  const aliasMerges = [];
+  const auditTrail = [];
+  const seenBuckets = new Map();
+
+  for (let i = 0; i < originalMetrics.length; i++) {
+    const orig = originalMetrics[i];
+    const inputId = metricInputId(orig, i);
+    const canonicalMetric = canonicalizeMetricName(orig.original_metric_name || orig.name);
+    const rawPeriod = orig.reporting_period || orig.period || '';
+    const periodInfo = resolveReportingPeriod(rawPeriod, orig.source_text || orig.evidence || '');
+    const scopeRaw = String(orig.reporting_scope || 'unknown').trim().toLowerCase();
+    const reportingScope = ['consolidated', 'standalone'].includes(scopeRaw) ? scopeRaw : 'unknown';
+    const currency = normCurrencyKey(orig.currency);
+    const unitKey = normUnitKey(orig.unit);
+    const scaleFactor = unitKey && SCALE_FACTORS[unitKey] ? SCALE_FACTORS[unitKey] : null;
+    const rawVal = Number(orig.value);
+    const footnoteFlag = looksLikeFootnoteContamination(orig);
+
+    const recordWarnings = [];
+    if (!periodInfo.valid) recordWarnings.push(`Invalid or non-standard period "${rawPeriod}": ${periodInfo.reason}`);
+    if (reportingScope === 'unknown') recordWarnings.push('Reporting scope is unknown (not assumed consolidated).');
+    if (!unitKey) recordWarnings.push('Missing unit; cannot verify scale compatibility.');
+    if (scaleFactor && !currency) recordWarnings.push(`Monetary unit "${unitKey}" missing explicit currency.`);
+    if (footnoteFlag) recordWarnings.push('Potential footnote/page-number contamination detected; marked NEEDS_REVIEW.');
+
+    let normStatus = orig.validation_status || 'pending';
+    if (footnoteFlag) normStatus = 'needs_review';
+    else if (normStatus === 'pending' && orig.extraction_confidence >= 0.65) normStatus = 'validated';
+
+    const normalizedVal = Number.isFinite(rawVal) && scaleFactor !== null ? rawVal * scaleFactor : null;
+    const origEv = buildEvidenceObject(orig, orig.source || '', orig.document_id || '');
+    const normVerificationStatus = footnoteFlag ? 'NEEDS_REVIEW' : resolveVerificationStatus({ validation_status: normStatus });
+    const normalized = {
+      ...orig,
+      input_id: inputId,
+      original_metric_name: orig.original_metric_name || orig.name,
+      name: canonicalMetric,
+      canonical_metric: canonicalMetric,
+      raw_period: String(rawPeriod || '').trim(),
+      period: periodInfo.valid ? periodInfo.display_label : String(rawPeriod || '').trim(),
+      canonical_period_id: periodInfo.valid ? periodInfo.canonical_id : null,
+      period_frequency: periodInfo.valid ? periodInfo.frequency : 'invalid',
+      period_start_date: periodInfo.start_date || null,
+      period_end_date: periodInfo.end_date || null,
+      period_valid: Boolean(periodInfo.valid),
+      reporting_scope: reportingScope,
+      currency,
+      unit: String(orig.unit || '').trim(),
+      normalization_factor: scaleFactor,
+      normalized_value: normalizedVal,
+      unit_normalized: scaleFactor !== null && Number.isFinite(normalizedVal),
+      footnote_contaminated: footnoteFlag,
+      validation_status: normStatus,
+      verification_status: normVerificationStatus,
+      document_id: origEv.document_id,
+      table: origEv.table,
+      table_id: origEv.table_id,
+      row: origEv.row,
+      column: origEv.column,
+      evidence: origEv,
+      normalization_warnings: recordWarnings,
+    };
+
+    for (const w of recordWarnings) {
+      warnings.push({ input_id: inputId, metric: canonicalMetric, period: normalized.period, reporting_scope: reportingScope, warning: w });
+    }
+
+    const bucketKey = `${canonicalMetric}|${normalized.canonical_period_id || rawPeriod}|${reportingScope}`;
+    if (seenBuckets.has(bucketKey)) {
+      const existing = seenBuckets.get(bucketKey);
+      const exVal = comparableNumeric(existing);
+      const curVal = comparableNumeric(normalized);
+      if (exVal !== null && curVal !== null && Math.abs(exVal - curVal) > 1e-6) {
+        conflicts.push({
+          bucket_key: bucketKey,
+          canonical_metric: canonicalMetric,
+          period: normalized.period,
+          reporting_scope: reportingScope,
+          existing_input_id: existing.input_id,
+          conflicting_input_id: inputId,
+          existing_value: `${existing.original_value ?? existing.value} ${existing.currency} ${existing.unit}`.trim(),
+          conflicting_value: `${normalized.original_value ?? normalized.value} ${normalized.currency} ${normalized.unit}`.trim(),
+          reason: `Conflicting normalized values detected for ${canonicalMetric} (${normalized.period}, ${reportingScope}).`,
+        });
+      } else {
+        aliasMerges.push({
+          canonical_metric: canonicalMetric,
+          period: normalized.period,
+          reporting_scope: reportingScope,
+          kept_input_id: existing.input_id,
+          merged_input_id: inputId,
+          original_names: [...new Set([existing.original_metric_name, normalized.original_metric_name])],
+        });
+      }
+    } else {
+      seenBuckets.set(bucketKey, normalized);
+    }
+
+    auditTrail.push({
+      input_id: inputId,
+      original_name: orig.name,
+      canonical_name: canonicalMetric,
+      raw_period: String(rawPeriod || ''),
+      canonical_period: normalized.period,
+      raw_value: orig.original_value ?? orig.value,
+      normalized_value: normalizedVal,
+      scale_factor: scaleFactor,
+      reporting_scope: reportingScope,
+      status: normStatus,
+      verification_status: normVerificationStatus,
+      evidence: origEv,
+    });
+    normalizedRecords.push(normalized);
+  }
+
+  return {
+    status: conflicts.length || warnings.some((w) => w.warning.includes('footnote')) ? 'needs_review' : 'success',
+    original_records_count: originalMetrics.length,
+    normalized_records_count: normalizedRecords.length,
+    original_metrics: originalMetrics,
+    normalized_metrics: normalizedRecords,
+    alias_merges: aliasMerges,
+    warnings,
+    conflicts,
+    audit_trail: auditTrail,
+  };
+}
+
+// ============================================================
+// Agent 5: Financial Calculation Agent (Strict Safety & Anomaly Detection)
+// ============================================================
+const PLAUSIBILITY_RULES = {
+  gross_margin: { min: -100, max: 100, label: 'Gross margin outside [-100%, 100%]' },
+  operating_margin: { min: -100, max: 100, label: 'Operating margin outside [-100%, 100%]' },
+  ebitda_margin: { min: -100, max: 100, label: 'EBITDA margin outside [-100%, 100%]' },
+  net_profit_margin: { min: -100, max: 100, label: 'Net profit margin outside [-100%, 100%]' },
+  operating_expense_ratio: { min: 0, max: 500, label: 'Operating expense ratio outside [0%, 500%]' },
+  current_ratio: { min: 0, max: 50, label: 'Current ratio outside [0x, 50x]' },
+  return_on_equity: { min: -300, max: 300, label: 'ROE outside [-300%, 300%]' },
+  return_on_assets: { min: -300, max: 300, label: 'ROA outside [-300%, 300%]' },
+  return_on_capital_employed: { min: -300, max: 300, label: 'ROCE outside [-300%, 300%]' },
+  asset_turnover: { min: 0, max: 20, label: 'Asset turnover outside [0x, 20x]' },
+  interest_coverage_ratio: { min: -100, max: 500, label: 'Interest coverage outside [-100x, 500x]' },
+  debt_to_equity_ratio: { min: 0, max: 20, label: 'Debt-to-equity outside [0x, 20x]' },
+  cash_conversion_ratio: { min: -20, max: 20, label: 'Cash conversion outside [-20x, 20x]' },
+};
+
+function detectRatioAnomaly(name, value, inputs = []) {
+  const rule = PLAUSIBILITY_RULES[name];
+  const reasons = [];
+  if (rule && (value < rule.min || value > rule.max)) {
+    reasons.push(`${rule.label} (computed ${value}). Verify numerator, denominator, unit scale, reporting scope, period, and source page evidence.`);
+  }
+  // Check for extreme numerator/denominator magnitude divergence indicative of scale error or mis-mapped denominator
+  if (inputs.length >= 2 && inputs[0] && inputs[1]) {
+    const nv = comparableNumeric(inputs[0]);
+    const dv = comparableNumeric(inputs[1]);
+    if (Number.isFinite(nv) && Number.isFinite(dv) && dv !== 0) {
+      const mag = Math.abs(nv / dv);
+      if (['gross_margin', 'operating_margin', 'ebitda_margin', 'net_profit_margin', 'operating_expense_ratio'].includes(name) && mag > 10) {
+        reasons.push(`Numerator (${inputs[0].name}=${inputs[0].original_value ?? inputs[0].value} ${inputs[0].unit || ''}) is ${round2(mag)}x denominator (${inputs[1].name}=${inputs[1].original_value ?? inputs[1].value} ${inputs[1].unit || ''}) — strong indicator of scale mismatch or footnote/mis-mapped denominator.`);
+      }
+    }
+  }
+  return reasons;
+}
+
+// Shared strict predicate: returns true ONLY when a financial metric is safe for normal user-facing displays
+const VERIFIED_STATUSES = new Set(['validated', 'verified', 'normalized', 'calculated_from_validated']);
+const REJECTED_STATUSES = new Set(['rejected', 'unverified', 'needs_review', 'review_required', 'failed', 'error']);
+const MAJOR_SCALE_METRICS = new Set([
+  'operating_revenue',
+  'revenue',
+  'total_assets',
+  'total_liabilities',
+  'shareholders_equity',
+]);
+
+export function isImplausibleMajorSwing(metricName, prevNorm, currNorm) {
+  const name = String(metricName || '').toLowerCase();
+  if (!MAJOR_SCALE_METRICS.has(name)) return { implausible: false };
+  if (!Number.isFinite(prevNorm) || !Number.isFinite(currNorm) || prevNorm <= 0 || currNorm < 0) {
+    return { implausible: false };
+  }
+  const pctChange = ((currNorm - prevNorm) / Math.abs(prevNorm)) * 100;
+  // Require meaningful base (>= 1 crore / 1e7) so tiny startup lines aren't falsely flagged
+  if (prevNorm >= 1e7 && pctChange < -85) {
+    return {
+      implausible: true,
+      pct_change: round2(pctChange),
+      reason: `Implausible single-year drop of ${round2(pctChange)}% on ${name.replace(/_/g, ' ')} — likely conflicting extraction, unit/scale mismatch, footnote capture, or restated/wrong row.`,
+    };
+  }
+  if (prevNorm >= 1e7 && currNorm / prevNorm > 10) {
+    return {
+      implausible: true,
+      pct_change: round2(pctChange),
+      reason: `Implausible single-year jump of ${round2(currNorm / prevNorm)}x (${round2(pctChange)}%) on ${name.replace(/_/g, ' ')} — likely conflicting extraction, unit/scale mismatch, or wrong column.`,
+    };
+  }
+  return { implausible: false };
+}
+
+export function isVerifiedFinancialMetric(m, { requireExplicitScope = true, requireSource = true } = {}) {
+  if (!m || typeof m !== 'object') return false;
+  const val = Number(m.value);
+  if (!Number.isFinite(val)) return false;
+  const status = String(m.validation_status || '').toLowerCase().trim();
+  if (!VERIFIED_STATUSES.has(status) || REJECTED_STATUSES.has(status)) return false;
+  if (m.footnote_contaminated || looksLikeFootnoteContamination(m)) return false;
+  if (m.unit_ambiguous || m.has_duplicate_conflict) return false;
+  const pInfo = resolveReportingPeriod(m.raw_period || m.period || '', m.source_text || m.evidence || '');
+  if (!pInfo.valid) return false;
+  const scope = String(m.reporting_scope || 'unknown').toLowerCase().trim();
+  if (requireExplicitScope && !['consolidated', 'standalone'].includes(scope)) return false;
+  const unitKey = normUnitKey(m.unit);
+  if (!unitKey) return false;
+  if (SCALE_FACTORS[unitKey] && !normCurrencyKey(m.currency)) return false;
+  if (requireSource && !String(m.source || '').trim()) return false;
+  return true;
+}
+
+export function filterVerifiedMetrics(metrics, opts = {}) {
+  return (Array.isArray(metrics) ? metrics : []).filter((m) => isVerifiedFinancialMetric(m, opts));
+}
+
+function validateCalculationInputs(metricName, inputs, { allowUnknownScope = false, requirePositiveDenominator = false, denominator = null } = {}) {
+  const errors = [];
+  const rejectedIds = [];
+  const missingInputs = [];
+
+  for (const inp of inputs) {
+    if (!inp || !inp.metric) {
+      missingInputs.push(inp?.expected || 'required_input');
+      continue;
+    }
+    const m = inp.metric;
+    const id = m.input_id || metricInputId(m);
+    const valStatus = String(m.validation_status || '').toLowerCase();
+    if (REJECTED_STATUSES.has(valStatus)) {
+      errors.push(`${m.name} (${id}) has non-verified status "${m.validation_status}".`);
+      rejectedIds.push(id);
+    }
+    if (m.has_duplicate_conflict) {
+      errors.push(`${m.name} (${id}) has conflicting duplicate values in the same period and scope.`);
+      rejectedIds.push(id);
+    }
+    if (m.footnote_contaminated || looksLikeFootnoteContamination(m)) {
+      errors.push(`${m.name} (${id}) appears contaminated by a footnote or page reference.`);
+      rejectedIds.push(id);
+    }
+    if (m.unit_ambiguous) {
+      errors.push(`${m.name} (${id}) has ambiguous or unverified unit scale.`);
+      rejectedIds.push(id);
+    }
+    if (!normUnitKey(m.unit)) {
+      errors.push(`${m.name} (${id}) is missing an explicit unit.`);
+      rejectedIds.push(id);
+    }
+    const unitKey = normUnitKey(m.unit);
+    if (SCALE_FACTORS[unitKey] && !normCurrencyKey(m.currency)) {
+      errors.push(`${m.name} (${id}) is missing an explicit currency for monetary unit "${m.unit}".`);
+      rejectedIds.push(id);
+    }
+    const scope = String(m.reporting_scope || 'unknown').toLowerCase();
+    if (scope === 'unknown' && !allowUnknownScope) {
+      errors.push(`${m.name} (${id}) has unknown reporting scope (excluded by default).`);
+      rejectedIds.push(id);
+    }
+    if (!Number.isFinite(Number(m.value))) {
+      errors.push(`${m.name} (${id}) is not a valid finite numeric value.`);
+      rejectedIds.push(id);
+    }
+  }
+
+  const present = inputs.map((i) => i?.metric).filter(Boolean);
+  if (present.length >= 2) {
+    const first = present[0];
+    const pFirst = resolveReportingPeriod(first.raw_period || first.period || '', first.source_text || first.evidence || '');
+    for (let i = 1; i < present.length; i++) {
+      const other = present[i];
+      const oId = other.input_id || metricInputId(other);
+      const pOther = resolveReportingPeriod(other.raw_period || other.period || '', other.source_text || other.evidence || '');
+      if (first.reporting_scope !== other.reporting_scope) {
+        errors.push(`Scope mismatch between ${first.name} (${first.reporting_scope}) and ${other.name} (${other.reporting_scope}).`);
+        rejectedIds.push(oId);
+      }
+      if (!pFirst.valid || !pOther.valid || pFirst.canonical_id !== pOther.canonical_id) {
+        errors.push(`Period mismatch between ${first.name} (${first.period}) and ${other.name} (${other.period}).`);
+        rejectedIds.push(oId);
+      }
+      if (!unitsAreCompatible(first, other)) {
+        errors.push(`Incompatible currency or unit between ${first.name} (${first.currency || 'N/A'} ${first.unit || 'missing'}) and ${other.name} (${other.currency || 'N/A'} ${other.unit || 'missing'}).`);
+        rejectedIds.push(oId);
+      }
+    }
+  }
+
+  if (denominator) {
+    const dv = comparableNumeric(denominator);
+    if (dv === null || !Number.isFinite(dv)) {
+      errors.push(`Denominator ${denominator.name} cannot be converted to a finite normalized value.`);
+      rejectedIds.push(denominator.input_id || metricInputId(denominator));
+    } else if (dv === 0) {
+      errors.push(`Zero denominator: ${denominator.name} is 0.`);
+      rejectedIds.push(denominator.input_id || metricInputId(denominator));
+    } else if (requirePositiveDenominator && dv < 0) {
+      errors.push(`Inappropriate negative denominator: ${denominator.name} is ${denominator.original_value ?? denominator.value}.`);
+      rejectedIds.push(denominator.input_id || metricInputId(denominator));
+    }
+  }
+
+  return {
+    ok: errors.length === 0 && missingInputs.length === 0,
+    errors: [...new Set(errors)],
+    rejectedIds: [...new Set(rejectedIds)],
+    missingInputs,
+  };
+}
+
+export function runFinancialAnalysisAgent(input, options = {}) {
+  const allowUnknownScope = Boolean(options.allowUnknownScope);
+  // Accept either runNormalizationAgent output OR validatedExtraction (backward compatible)
+  const rawMetrics = Array.isArray(input?.normalized_metrics)
+    ? input.normalized_metrics
+    : Array.isArray(input?.metrics)
+      ? input.metrics
+      : [];
+
+  // Preserve original records intact; build working view indexed by (scope, canonical period)
   const byScope = new Map();
-  for (const m of metrics) {
-    const scope = m.reporting_scope || 'unknown';
-    if (!byScope.has(scope)) byScope.set(scope, new Map());
-    const periodMap = byScope.get(scope);
-    const period = m.period || 'Unspecified period';
-    if (!periodMap.has(period)) periodMap.set(period, {});
-    const bucket = periodMap.get(period);
+  const invalidPeriodSkipped = [];
+  const allMetrics = [];
+  for (let i = 0; i < rawMetrics.length; i++) {
+    const orig = rawMetrics[i];
+    const m = {
+      ...orig,
+      input_id: orig.input_id || metricInputId(orig, i),
+      canonical_metric: orig.canonical_metric || canonicalizeMetricName(orig.original_metric_name || orig.name),
+      reporting_scope: String(orig.reporting_scope || 'unknown').toLowerCase(),
+    };
+    allMetrics.push(m);
+    const pInfo = resolveReportingPeriod(m.raw_period || m.period || '', m.source_text || m.evidence || '');
+    if (!pInfo.valid) {
+      invalidPeriodSkipped.push(m);
+      continue;
+    }
+    const periodLabel = pInfo.display_label;
+    if (!byScope.has(m.reporting_scope)) byScope.set(m.reporting_scope, new Map());
+    const periodMap = byScope.get(m.reporting_scope);
+    if (!periodMap.has(periodLabel)) periodMap.set(periodLabel, { _periodInfo: pInfo });
+    const bucket = periodMap.get(periodLabel);
+    if (!bucket[m.canonical_metric]) bucket[m.canonical_metric] = m;
+    // Also retain original name lookup when distinct
     if (!bucket[m.name]) bucket[m.name] = m;
   }
 
   const ratios = [];
+  const notCalculated = [];
+  const anomalies = [];
   const growthMetrics = [];
   const missingIndicators = [];
   const explainedFindings = [];
+
+  for (const m of invalidPeriodSkipped) {
+    notCalculated.push({
+      calculation_status: 'NOT_CALCULATED',
+      metric_name: m.canonical_metric,
+      period: m.period || 'invalid',
+      reporting_scope: m.reporting_scope,
+      reason: 'Invalid or non-standard reporting period; record excluded from financial calculations.',
+      rejected_input_ids: [m.input_id],
+      validation_errors: [`Unrecognized or malformed period "${m.period || ''}".`],
+      required_missing_inputs: [],
+    });
+  }
+
+  const recordNotCalculated = ({ metricName, period, scope, reason, rejectedIds = [], errors = [], missing = [] }) => {
+    const entry = {
+      calculation_status: 'NOT_CALCULATED',
+      metric_name: metricName,
+      period,
+      reporting_scope: scope,
+      reason,
+      rejected_input_ids: rejectedIds,
+      validation_errors: errors,
+      required_missing_inputs: missing,
+    };
+    notCalculated.push(entry);
+    missingIndicators.push({
+      indicator: metricName,
+      period,
+      reporting_scope: scope,
+      calculation_status: 'NOT_CALCULATED',
+      reason,
+    });
+  };
 
   for (const [scope, periodMap] of byScope.entries()) {
     const periods = [...periodMap.keys()].sort((a, b) => periodSortKey(a) - periodSortKey(b));
@@ -191,7 +659,21 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
       const interest = b.interest_expenses;
       const ocf = b.operating_cash_flow;
       const fcf = b.free_cash_flow;
-      const opex = b.operating_expenses;
+      const opex = b.operating_expenses || b.total_expenses;
+
+      if (scope === 'unknown' && !allowUnknownScope) {
+        const ids = Object.entries(b).filter(([k]) => k !== '_periodInfo').map(([, v]) => v.input_id).filter(Boolean);
+        recordNotCalculated({
+          metricName: 'all_ratios_for_period',
+          period,
+          scope,
+          reason: 'Unknown reporting scope is excluded from ratio calculations by default. Verify whether figures are consolidated or standalone first.',
+          rejectedIds: [...new Set(ids)],
+          errors: ['Reporting scope is "unknown".'],
+          missing: ['explicit_reporting_scope (consolidated or standalone)'],
+        });
+        continue;
+      }
 
       const avgConf = (arr) => {
         const vals = arr.filter(Boolean).map((x) => Number(x.extraction_confidence) || 0.8);
@@ -199,8 +681,14 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
       };
 
       const pushRatio = ({ name, value, unit, formula, inputs, interpretation, industryNote, severity = 'informational', action, monitoring }) => {
-        const conf = avgConf(inputs);
-        ratios.push({
+        const anomalyReasons = detectRatioAnomaly(name, value, inputs);
+        const isAnomaly = anomalyReasons.length > 0;
+        const calcStatus = isAnomaly ? 'NEEDS_REVIEW' : 'CALCULATED';
+        const valStatus = isAnomaly ? 'NEEDS_REVIEW' : 'calculated_from_validated';
+        const conf = isAnomaly ? Math.min(avgConf(inputs), 0.45) : avgConf(inputs);
+
+        const citedInputs = inputs.filter(Boolean).map(citeObj);
+        const ratioObj = {
           name,
           label: name.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
           value,
@@ -208,47 +696,67 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
           period,
           reporting_scope: scope,
           formula,
-          inputs: inputs.filter(Boolean).map(citeObj),
-          interpretation,
+          inputs: citedInputs,
+          evidence_refs: citedInputs.map((i) => i.evidence).filter(Boolean),
+          interpretation: isAnomaly
+            ? `ANOMALY DETECTED — ${anomalyReasons[0]}`
+            : interpretation,
           industry_note: industryNote,
           confidence: Math.round(conf * 100),
-          validation_status: 'calculated_from_validated',
-        });
+          calculation_status: calcStatus,
+          validation_status: valStatus,
+          verification_status: isAnomaly ? 'NEEDS_REVIEW' : 'VERIFIED',
+          anomaly_detected: isAnomaly,
+          anomaly_reasons: anomalyReasons,
+        };
+        ratios.push(ratioObj);
+        if (isAnomaly) {
+          anomalies.push(ratioObj);
+        }
+
         explainedFindings.push(
           makeExplanation({
             id: `ratio_${name}_${period}_${scope}`.replace(/[^a-z0-9_]/gi, '_'),
-            title: `${name.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())} (${period})`,
-            category: 'financial_ratio',
-            severity,
-            what: `${name.replace(/_/g, ' ')} is ${value}${unit === '%' ? '%' : ` ${unit}`} for ${period} (${scope}).`,
+            title: `${name.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())} (${period})${isAnomaly ? ' — NEEDS REVIEW' : ''}`,
+            category: isAnomaly ? 'ratio_anomaly' : 'financial_ratio',
+            severity: isAnomaly ? 'medium' : severity,
+            what: isAnomaly
+              ? `${name.replace(/_/g, ' ')} computed as ${value}${unit === '%' ? '%' : ` ${unit}`}, which triggered an anomaly warning and is marked NEEDS_REVIEW.`
+              : `${name.replace(/_/g, ' ')} is ${value}${unit === '%' ? '%' : ` ${unit}`} for ${period} (${scope}).`,
             evidenceMetrics: inputs,
-            why: `Computed deterministically as ${formula}.`,
-            whyItMatters: interpretation,
-            recommendedAction: action,
+            why: isAnomaly ? anomalyReasons.join(' ') : `Computed deterministically as ${formula}.`,
+            whyItMatters: isAnomaly ? 'Extreme ratios commonly result from scale mismatches, footnote contamination, or wrong denominators. Do not rely on this figure before source verification.' : interpretation,
+            recommendedAction: isAnomaly ? 'Verify numerator, denominator, unit scale, and reporting scope on the cited source pages before accepting this ratio.' : action,
             monitoring,
             limitations: `${industryNote} Confirm accounting policy consistency across periods.`,
             confidence: conf,
-            validationStatus: 'calculated_from_validated',
+            validationStatus: valStatus,
             formula,
             calculatedValue: `${value}${unit === '%' ? '%' : ` ${unit}`}`,
             period,
             scope,
-            hypotheses: ['Compare against industry peers and multi-year trend before assigning a rating.'],
+            hypotheses: isAnomaly ? ['Possible unit/scale mismatch', 'Possible footnote or non-financial token mapped as denominator'] : ['Compare against industry peers and multi-year trend before assigning a rating.'],
           })
         );
       };
 
-      const pushIncompatible = (indicator, a, b) => {
-        const reason = a.currency && b.currency && a.currency !== b.currency
-          ? `Incompatible currencies (${a.currency} vs ${b.currency}); ratio skipped to prevent invalid math.`
-          : `Incompatible or non-scalable units (${a.unit || 'missing'} vs ${b.unit || 'missing'}); ratio skipped.`;
-        missingIndicators.push({ indicator, period, reporting_scope: scope, reason });
-      };
-
-      const ratioValue = (indicator, num, den, multiplier = 1, absDen = false) => {
-        if (!num || !den) return null;
-        if (!unitsAreCompatible(num, den)) {
-          pushIncompatible(indicator, num, den);
+      const computeSafeRatio = ({ name, num, numLabel, den, denLabel, multiplier = 1, absDen = false, requirePositiveDen = false }) => {
+        if (!num && !den) return null;
+        const check = validateCalculationInputs(
+          name,
+          [{ metric: num, expected: numLabel }, { metric: den, expected: denLabel }],
+          { allowUnknownScope, requirePositiveDenominator: requirePositiveDen, denominator: den }
+        );
+        if (!check.ok) {
+          recordNotCalculated({
+            metricName: name,
+            period,
+            scope,
+            reason: check.errors[0] || `Missing required input(s): ${check.missingInputs.join(', ')}.`,
+            rejectedIds: check.rejectedIds,
+            errors: check.errors,
+            missing: check.missingInputs,
+          });
           return null;
         }
         const nv = comparableNumeric(num);
@@ -258,18 +766,20 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
       };
 
       // Margins
-      if (gross && rev) {
-        const val = ratioValue('gross_margin', gross, rev, 100);
-        if (val !== null) pushRatio({
-          name: 'gross_margin', value: val, unit: '%', formula: 'gross_profit / revenue * 100', inputs: [gross, rev],
-          interpretation: `Retains ${val}% of revenue after direct costs.`,
-          industryNote: 'Gross margins vary widely between asset-heavy manufacturing, retail, and software.',
-          action: 'Track input-cost trends and pricing power against peers.',
-          monitoring: 'Monitor quarterly gross margin bps change.',
-        });
+      if (gross || rev) {
+        if (gross && rev) {
+          const val = computeSafeRatio({ name: 'gross_margin', num: gross, numLabel: 'gross_profit', den: rev, denLabel: 'revenue', multiplier: 100, requirePositiveDen: true });
+          if (val !== null) pushRatio({
+            name: 'gross_margin', value: val, unit: '%', formula: 'gross_profit / revenue * 100', inputs: [gross, rev],
+            interpretation: `Retains ${val}% of revenue after direct costs.`,
+            industryNote: 'Gross margins vary widely between asset-heavy manufacturing, retail, and software.',
+            action: 'Track input-cost trends and pricing power against peers.',
+            monitoring: 'Monitor quarterly gross margin bps change.',
+          });
+        }
       }
       if (ebit && rev) {
-        const val = ratioValue('operating_margin', ebit, rev, 100);
+        const val = computeSafeRatio({ name: 'operating_margin', num: ebit, numLabel: 'ebit', den: rev, denLabel: 'revenue', multiplier: 100, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'operating_margin', value: val, unit: '%', formula: 'ebit / revenue * 100', inputs: [ebit, rev],
           interpretation: val >= 0 ? `Core operations earn ${val}% before interest and taxes.` : `Operating loss of ${Math.abs(val)}% of revenue.`,
@@ -280,7 +790,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
         });
       }
       if (ebitda && rev) {
-        const val = ratioValue('ebitda_margin', ebitda, rev, 100);
+        const val = computeSafeRatio({ name: 'ebitda_margin', num: ebitda, numLabel: 'ebitda', den: rev, denLabel: 'revenue', multiplier: 100, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'ebitda_margin', value: val, unit: '%', formula: 'ebitda / revenue * 100', inputs: [ebitda, rev],
           interpretation: `Operating cash earnings proxy stands at ${val}% of revenue.`,
@@ -291,7 +801,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
         });
       }
       if (pat && rev) {
-        const val = ratioValue('net_profit_margin', pat, rev, 100);
+        const val = computeSafeRatio({ name: 'net_profit_margin', num: pat, numLabel: 'profit_after_tax', den: rev, denLabel: 'revenue', multiplier: 100, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'net_profit_margin', value: val, unit: '%', formula: 'profit_after_tax / revenue * 100', inputs: [pat, rev],
           interpretation: val >= 0 ? `Bottom-line profit converts ${val}% of revenue.` : `Net loss margin of ${Math.abs(val)}%.`,
@@ -300,11 +810,35 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
           action: val < 0 ? 'Isolate one-time charges versus recurring operating losses.' : 'Verify cash-flow backing of reported net profit.',
           monitoring: 'Track net margin and effective tax rate every reporting period.',
         });
+      } else if (pat || rev) {
+        const presentMetric = pat || rev;
+        const missingName = pat ? 'revenue' : 'profit_after_tax';
+        const matchNames = pat ? new Set(['operating_revenue', 'revenue']) : new Set(['profit_after_tax', 'net_profit']);
+        const sameScopeOtherPeriod = allMetrics.find(
+          (m) => matchNames.has(m.canonical_metric) && m.reporting_scope === scope && m.period !== period
+        );
+        const otherScopeSamePeriod = allMetrics.find(
+          (m) => matchNames.has(m.canonical_metric) && m.reporting_scope !== scope && m.period === period
+        );
+        const errMsg = otherScopeSamePeriod
+          ? `Scope mismatch: ${presentMetric.name} is "${scope}" while ${otherScopeSamePeriod.name} is "${otherScopeSamePeriod.reporting_scope}" in ${period}.`
+          : sameScopeOtherPeriod
+            ? `Period mismatch: ${presentMetric.name} is in ${period} while ${sameScopeOtherPeriod.name} is in ${sameScopeOtherPeriod.period}.`
+            : `Missing required input "${missingName}" for ${period} (${scope}).`;
+        recordNotCalculated({
+          metricName: 'net_profit_margin',
+          period,
+          scope,
+          reason: errMsg,
+          rejectedIds: [presentMetric.input_id, otherScopeSamePeriod?.input_id, sameScopeOtherPeriod?.input_id].filter(Boolean),
+          errors: [errMsg],
+          missing: sameScopeOtherPeriod || otherScopeSamePeriod ? [] : [missingName],
+        });
       }
 
       // Return ratios
       if (pat && eq) {
-        const val = ratioValue('return_on_equity', pat, eq, 100);
+        const val = computeSafeRatio({ name: 'return_on_equity', num: pat, numLabel: 'profit_after_tax', den: eq, denLabel: 'shareholders_equity', multiplier: 100, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'return_on_equity', value: val, unit: '%', formula: 'profit_after_tax / shareholders_equity * 100', inputs: [pat, eq],
           interpretation: `Generates ${val}% return on ending shareholders' equity.`,
@@ -315,7 +849,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
         });
       }
       if (pat && ta) {
-        const val = ratioValue('return_on_assets', pat, ta, 100);
+        const val = computeSafeRatio({ name: 'return_on_assets', num: pat, numLabel: 'profit_after_tax', den: ta, denLabel: 'total_assets', multiplier: 100, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'return_on_assets', value: val, unit: '%', formula: 'profit_after_tax / total_assets * 100', inputs: [pat, ta],
           interpretation: `Earns ${val}% return on total asset base.`,
@@ -325,18 +859,43 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
         });
       }
       if (ebit && ta && cl) {
-        if (!unitsAreCompatible(ta, cl)) {
-          pushIncompatible('return_on_capital_employed', ta, cl);
-        } else if (!unitsAreCompatible(ebit, ta)) {
-          pushIncompatible('return_on_capital_employed', ebit, ta);
+        const check = validateCalculationInputs(
+          'return_on_capital_employed',
+          [
+            { metric: ebit, expected: 'ebit' },
+            { metric: ta, expected: 'total_assets' },
+            { metric: cl, expected: 'current_liabilities' },
+          ],
+          { allowUnknownScope }
+        );
+        if (!check.ok) {
+          recordNotCalculated({
+            metricName: 'return_on_capital_employed',
+            period,
+            scope,
+            reason: check.errors[0] || 'Incompatible inputs for ROCE.',
+            rejectedIds: check.rejectedIds,
+            errors: check.errors,
+            missing: check.missingInputs,
+          });
         } else {
           const taN = comparableNumeric(ta);
           const clN = comparableNumeric(cl);
           const ebitN = comparableNumeric(ebit);
           const capEmpN = taN - clN;
-          if (Number.isFinite(capEmpN) && capEmpN > 0 && Number.isFinite(ebitN)) {
+          if (!Number.isFinite(capEmpN) || capEmpN <= 0 || !Number.isFinite(ebitN)) {
+            recordNotCalculated({
+              metricName: 'return_on_capital_employed',
+              period,
+              scope,
+              reason: 'Capital employed (total_assets - current_liabilities) is zero or negative.',
+              rejectedIds: [ta.input_id, cl.input_id].filter(Boolean),
+              errors: ['Non-positive capital employed denominator.'],
+              missing: [],
+            });
+          } else {
             const val = round2((ebitN / capEmpN) * 100);
-            const taScale = SCALE_FACTORS[String(ta.unit || '').trim().toLowerCase()] || 1;
+            const taScale = SCALE_FACTORS[normUnitKey(ta.unit)] || 1;
             const capEmpDisplay = round2(capEmpN / taScale);
             pushRatio({
               name: 'return_on_capital_employed', value: val, unit: '%', formula: 'ebit / (total_assets - current_liabilities) * 100', inputs: [ebit, ta, cl],
@@ -351,7 +910,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
 
       // Liquidity & Working Capital
       if (ca && cl) {
-        const val = ratioValue('current_ratio', ca, cl, 1);
+        const val = computeSafeRatio({ name: 'current_ratio', num: ca, numLabel: 'current_assets', den: cl, denLabel: 'current_liabilities', multiplier: 1, requirePositiveDen: true });
         if (val !== null) {
           pushRatio({
             name: 'current_ratio', value: val, unit: 'x', formula: 'current_assets / current_liabilities', inputs: [ca, cl],
@@ -364,7 +923,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
             monitoring: 'Track current ratio and cash conversion cycle quarterly.',
           });
 
-          const caScale = SCALE_FACTORS[String(ca.unit || '').trim().toLowerCase()] || 1;
+          const caScale = SCALE_FACTORS[normUnitKey(ca.unit)] || 1;
           const wc = round2((comparableNumeric(ca) - comparableNumeric(cl)) / caScale);
           pushRatio({
             name: 'working_capital', value: wc, unit: ca.unit || 'units', formula: 'current_assets - current_liabilities', inputs: [ca, cl],
@@ -381,7 +940,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
 
       // Solvency
       if (debt && eq) {
-        const val = ratioValue('debt_to_equity_ratio', debt, eq, 1);
+        const val = computeSafeRatio({ name: 'debt_to_equity_ratio', num: debt, numLabel: 'total_debt', den: eq, denLabel: 'shareholders_equity', multiplier: 1, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'debt_to_equity_ratio', value: val, unit: 'x', formula: 'total_debt / shareholders_equity', inputs: [debt, eq],
           interpretation: `Debt represents ${val}x shareholders' equity.`,
@@ -392,7 +951,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
         });
       }
       if (ebit && interest) {
-        const val = ratioValue('interest_coverage_ratio', ebit, interest, 1, true);
+        const val = computeSafeRatio({ name: 'interest_coverage_ratio', num: ebit, numLabel: 'ebit', den: interest, denLabel: 'interest_expenses', multiplier: 1, absDen: true });
         if (val !== null) pushRatio({
           name: 'interest_coverage_ratio', value: val, unit: 'x', formula: 'ebit / abs(interest_expenses)', inputs: [ebit, interest],
           interpretation: val < 1.5
@@ -407,7 +966,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
 
       // Asset Utilization & Expense Ratio
       if (rev && ta) {
-        const val = ratioValue('asset_turnover', rev, ta, 1);
+        const val = computeSafeRatio({ name: 'asset_turnover', num: rev, numLabel: 'revenue', den: ta, denLabel: 'total_assets', multiplier: 1, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'asset_turnover', value: val, unit: 'x', formula: 'revenue / total_assets', inputs: [rev, ta],
           interpretation: `Each unit of total assets generates ${val}x in revenue.`,
@@ -417,7 +976,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
         });
       }
       if (opex && rev) {
-        const val = ratioValue('operating_expense_ratio', opex, rev, 100);
+        const val = computeSafeRatio({ name: 'operating_expense_ratio', num: opex, numLabel: 'operating_expenses', den: rev, denLabel: 'revenue', multiplier: 100, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'operating_expense_ratio', value: val, unit: '%', formula: 'operating_expenses / revenue * 100', inputs: [opex, rev],
           interpretation: `Operating expenses consume ${val}% of revenue.`,
@@ -426,8 +985,8 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
           monitoring: 'Track opex % of revenue quarterly.',
         });
       }
-      if (ocf && pat && comparableNumeric(pat) > 0) {
-        const val = ratioValue('cash_conversion_ratio', ocf, pat, 1);
+      if (ocf && pat) {
+        const val = computeSafeRatio({ name: 'cash_conversion_ratio', num: ocf, numLabel: 'operating_cash_flow', den: pat, denLabel: 'profit_after_tax', multiplier: 1, requirePositiveDen: true });
         if (val !== null) pushRatio({
           name: 'cash_conversion_ratio', value: val, unit: 'x', formula: 'operating_cash_flow / profit_after_tax', inputs: [ocf, pat],
           interpretation: val < 0.7
@@ -442,48 +1001,75 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
 
       // Explicitly report metrics requiring sub-line items not present in source
       if (!b.quick_ratio && ca && cl) {
-        missingIndicators.push({
-          indicator: 'quick_ratio',
+        recordNotCalculated({
+          metricName: 'quick_ratio',
           period,
-          reporting_scope: scope,
+          scope,
           reason: 'Requires inventory and prepaid-expense line items to subtract from current assets; not invented.',
+          missing: ['inventory', 'prepaid_expenses'],
         });
       }
       if (!fcf && ocf) {
-        missingIndicators.push({
-          indicator: 'free_cash_flow',
+        recordNotCalculated({
+          metricName: 'free_cash_flow',
           period,
-          reporting_scope: scope,
+          scope,
           reason: 'Requires reported free cash flow or capital expenditures (CapEx) line item; not fabricated from OCF alone.',
+          missing: ['capital_expenditures'],
         });
       }
     }
 
-    // Period-over-period growth metrics
-    if (periods.length >= 2) {
+    // Period-over-period growth metrics (skip unknown scope unless explicitly allowed)
+    if (periods.length >= 2 && (scope !== 'unknown' || allowUnknownScope)) {
       const prevP = periods[periods.length - 2];
       const currP = periods[periods.length - 1];
       const prevB = periodMap.get(prevP);
       const currB = periodMap.get(currP);
-      for (const metricName of ['revenue', 'operating_revenue', 'ebitda', 'ebit', 'profit_after_tax', 'total_debt', 'operating_cash_flow']) {
+      for (const metricName of ['operating_revenue', 'revenue', 'ebitda', 'ebit', 'profit_after_tax', 'total_debt', 'operating_cash_flow']) {
         const pM = prevB[metricName];
         const cM = currB[metricName];
         if (!pM || !cM) continue;
         if (!unitsAreCompatible(pM, cM)) {
-          missingIndicators.push({
-            indicator: `${metricName}_growth`,
+          recordNotCalculated({
+            metricName: `${metricName}_growth`,
             period: `${prevP} → ${currP}`,
-            reporting_scope: scope,
+            scope,
             reason: pM.currency && cM.currency && pM.currency !== cM.currency
               ? `Incompatible currencies (${pM.currency} vs ${cM.currency}) across periods.`
-              : `Incompatible units (${pM.unit || 'missing'} vs ${cM.unit || 'missing'}) across periods.`,
+              : `Incompatible or missing units (${pM.unit || 'missing'} vs ${cM.unit || 'missing'}) across periods.`,
+            rejectedIds: [pM.input_id, cM.input_id].filter(Boolean),
+            errors: ['Currency or unit incompatibility across periods.'],
           });
           continue;
         }
         const pv = comparableNumeric(pM);
         const cv = comparableNumeric(cM);
         if (!Number.isFinite(pv) || !Number.isFinite(cv) || pv === 0) continue;
-        const currScale = SCALE_FACTORS[String(cM.unit || '').trim().toLowerCase()] || 1;
+        if (pM.has_duplicate_conflict || cM.has_duplicate_conflict) {
+          recordNotCalculated({
+            metricName: `${metricName}_growth`,
+            period: `${prevP} → ${currP}`,
+            scope,
+            reason: 'Conflicting duplicate figures exist for this metric in one or both periods; excluded from growth calculations.',
+            rejectedIds: [pM.input_id, cM.input_id].filter(Boolean),
+            errors: ['Conflicting duplicate figures detected.'],
+          });
+          continue;
+        }
+        const swingCheck = isImplausibleMajorSwing(metricName, pv, cv);
+        if (swingCheck.implausible) {
+          recordNotCalculated({
+            metricName: `${metricName}_growth`,
+            period: `${prevP} → ${currP}`,
+            scope,
+            reason: swingCheck.reason,
+            rejectedIds: [pM.input_id, cM.input_id].filter(Boolean),
+            errors: [swingCheck.reason],
+          });
+          continue;
+        }
+        const currScale = SCALE_FACTORS[normUnitKey(cM.unit)] || 1;
         const pvScaled = round2(pv / currScale);
         const cvScaled = round2(cv / currScale);
         const pct = round2(((cv - pv) / Math.abs(pv)) * 100);
@@ -498,7 +1084,7 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
           currency: cM.currency || '',
           unit: cM.unit || '',
           reporting_scope: scope,
-          formula: `(current - previous) / abs(previous) * 100`,
+          formula: '(current - previous) / abs(previous) * 100',
           sources: [citeObj(pM), citeObj(cM)],
         });
       }
@@ -506,8 +1092,10 @@ export function runFinancialAnalysisAgent(validatedExtraction) {
   }
 
   return {
-    status: ratios.length || growthMetrics.length ? 'success' : 'partial',
+    status: anomalies.length ? 'needs_review' : (ratios.length || growthMetrics.length ? 'success' : 'partial'),
     ratios,
+    anomalies,
+    not_calculated: notCalculated,
     growth_metrics: growthMetrics,
     missing_indicators: missingIndicators,
     explained_findings: explainedFindings,
@@ -525,31 +1113,35 @@ export function runRiskAnalysisAgent(doc, validatedExtraction, financialAnalysis
 
   // Map existing auditor & basic quantitative findings into 8-part explanations
   for (const f of existingRedFlags?.findings || []) {
-    const srcText = f.evidence || f.sources?.[0]?.evidence || '';
+    const srcText = f.source_quotation || f.evidence || f.sources?.[0]?.evidence || '';
     const supp = f.supporting_metrics || [];
-    structuredFindings.push(
-      makeExplanation({
-        id: `rf_${f.code}_${structuredFindings.length}`,
-        title: f.title || f.code,
-        category: f.flag_type || 'filing_disclosure',
-        severity: f.severity || 'medium',
-        what: f.explanation || f.title,
-        evidenceMetrics: supp,
-        evidenceSummary: srcText ? `Source text: "${srcText.slice(0, 260)}"` : undefined,
-        why: f.reason || 'Detected by deterministic auditor/quantitative screening rule.',
-        whyItMatters: f.severity === 'High'
-          ? 'High-severity audit or solvency signals can materially affect creditworthiness, valuation, and regulatory standing.'
-          : 'Requires analyst review to assess whether the issue is recurring or one-off.',
-        recommendedAction: 'Review the cited source page and Notes to Financial Statements before relying on headline figures.',
-        monitoring: 'Re-check on every subsequent quarterly and annual filing.',
-        limitations: 'Automated text/rule screen cannot substitute for full audit or legal review.',
-        confidence: supp.length ? 0.9 : 0.8,
-        validationStatus: 'validated',
-        period: supp[0]?.period || null,
-        scope: supp[0]?.reporting_scope || 'unknown',
-        hypotheses: ['Underlying issue may be temporary or structural; verify management commentary in MD&A.'],
-      })
-    );
+    const exp = makeExplanation({
+      id: `rf_${f.code}_${structuredFindings.length}`,
+      title: f.title || f.code,
+      category: f.flag_type || 'filing_disclosure',
+      severity: f.severity || 'medium',
+      what: f.explanation || f.title,
+      evidenceMetrics: supp,
+      evidenceSummary: srcText ? `Source text: "${srcText.slice(0, 320)}"` : undefined,
+      why: f.reason || 'Detected by deterministic auditor/quantitative screening rule.',
+      whyItMatters: f.severity === 'High'
+        ? 'High-severity audit or solvency signals can materially affect creditworthiness, valuation, and regulatory standing.'
+        : 'Requires analyst review to assess whether the issue is recurring, boilerplate, or one-off.',
+      recommendedAction: 'Review the cited source page and Notes to Financial Statements before relying on headline figures.',
+      monitoring: 'Re-check on every subsequent quarterly and annual filing.',
+      limitations: 'Automated text/rule screen cannot substitute for full audit or legal review.',
+      confidence: typeof f.confidence === 'number' ? (f.confidence > 1 ? f.confidence / 100 : f.confidence) : (supp.length ? 0.9 : 0.75),
+      validationStatus: f.review_status || (f.severity === 'High' ? 'validated' : 'NEEDS_REVIEW'),
+      period: supp[0]?.period || null,
+      scope: f.reporting_scope || supp[0]?.reporting_scope || 'unknown',
+      hypotheses: ['Underlying issue may be temporary, contextual, or structural; verify management commentary in MD&A.'],
+    });
+    if (f.context_classification) exp.context_classification = f.context_classification;
+    if (f.source_quotation) exp.source_quotation = f.source_quotation;
+    if (f.reporting_entity) exp.reporting_entity = f.reporting_entity;
+    if (f.page !== undefined) exp.page = f.page;
+    if (f.review_status) exp.review_status = f.review_status;
+    structuredFindings.push(exp);
   }
 
   // Growth & cross-metric risks
@@ -601,8 +1193,8 @@ export function runRiskAnalysisAgent(doc, validatedExtraction, financialAnalysis
     );
   }
 
-  // Margin compression check across periods
-  const opMargins = ratios.filter((r) => r.name === 'operating_margin').sort((a, b) => periodSortKey(a.period) - periodSortKey(b.period));
+  // Margin compression check across periods (skip anomalous/NEEDS_REVIEW ratios!)
+  const opMargins = ratios.filter((r) => r.name === 'operating_margin' && r.calculation_status !== 'NEEDS_REVIEW').sort((a, b) => periodSortKey(a.period) - periodSortKey(b.period));
   if (opMargins.length >= 2) {
     const prev = opMargins[opMargins.length - 2];
     const curr = opMargins[opMargins.length - 1];
@@ -632,9 +1224,9 @@ export function runRiskAnalysisAgent(doc, validatedExtraction, financialAnalysis
     }
   }
 
-  // Working capital deficit & cash conversion check
+  // Working capital deficit & cash conversion check (skip NEEDS_REVIEW anomalous ratios)
   for (const r of ratios) {
-    if (r.name === 'cash_conversion_ratio' && r.value < 0.7) {
+    if (r.name === 'cash_conversion_ratio' && r.calculation_status !== 'NEEDS_REVIEW' && r.value < 0.7) {
       structuredFindings.push(
         makeExplanation({
           id: `rf_cash_conv_${r.period}_${r.reporting_scope}`,
@@ -685,28 +1277,62 @@ export function runRiskAnalysisAgent(doc, validatedExtraction, financialAnalysis
     }
   }
 
-  // Revenue concentration textual check
-  const content = String(doc.content || '');
-  const concMatch = content.match(/[^.]{0,120}\b(?:single customer|top \d+ customers?|customer concentration|revenue concentration|more than \d+% of (?:total )?revenue)\b[^.]{0,140}/i);
-  if (concMatch) {
-    structuredFindings.push(
-      makeExplanation({
+  // Revenue concentration textual check (per-page/sheet with negation & diversification awareness)
+  const concSections = [];
+  for (const p of doc.pages || []) {
+    concSections.push({ page: p.page, sheet: null, scope: p.reporting_scope || doc.document_metadata?.reporting_scope || 'unknown', text: String(p.text || '') });
+  }
+  for (const sh of doc.sheets || []) {
+    concSections.push({ page: null, sheet: sh.sheet_name, scope: sh.reporting_scope || doc.document_metadata?.reporting_scope || 'unknown', text: (sh.rows || []).map((r) => r.join(' | ')).join('\n') });
+  }
+  if (!concSections.length && doc.content) {
+    concSections.push({ page: null, sheet: null, scope: doc.document_metadata?.reporting_scope || 'unknown', text: String(doc.content || '') });
+  }
+
+  const concPattern = /\b(?:single customer|top \d+ customers?|customer concentration|revenue concentration|more than \d+% of (?:total )?revenue)\b/gi;
+  const concNegationRe = /\b(?:no\s+(?:single|one)\s+customer|none\s+of\s+(?:the\s+|our\s+)?customers?|no\s+(?:significant|material)\s+(?:customer|revenue)\s+concentration|(?:is|are|remains?)\s+(?:well[- ]?)?diversified|not\s+concentrated|does\s+not\s+(?:exceed|represent|account\s+for|contribute)|do\s+not\s+(?:exceed|represent|account\s+for|contribute)|less\s+than\s+\d+%)\b/i;
+
+  let concFindingAdded = false;
+  for (const sec of concSections) {
+    if (concFindingAdded) break;
+    const flatText = sec.text.replace(/\s+/g, ' ');
+    concPattern.lastIndex = 0;
+    let m;
+    while ((m = concPattern.exec(flatText)) !== null) {
+      const start = Math.max(0, flatText.lastIndexOf('.', m.index) + 1);
+      const nextDot = flatText.indexOf('.', m.index + m[0].length);
+      const end = nextDot === -1 ? Math.min(flatText.length, m.index + m[0].length + 180) : nextDot + 1;
+      const sentence = flatText.slice(Math.max(0, start), Math.min(flatText.length, end)).trim();
+      if (concNegationRe.test(sentence)) continue;
+
+      const hasPct = /\b\d+(?:\.\d+)?%/.test(sentence);
+      const hasLoc = sec.page !== null || Boolean(sec.sheet);
+      const exp = makeExplanation({
         id: 'rf_revenue_concentration',
         title: 'Revenue Concentration Disclosure Detected',
         category: 'revenue_concentration',
-        severity: 'medium',
-        what: 'Filing references significant customer or revenue concentration.',
-        evidenceSummary: `Matched disclosure: "${concMatch[0].trim()}"`,
-        why: 'Textual scan detected concentration language in the document.',
+        severity: hasPct ? 'medium' : 'low',
+        what: 'Filing contains an affirmative reference to customer or revenue concentration.',
+        evidenceSummary: `Matched disclosure: "${sentence.slice(0, 320)}"`,
+        why: 'Textual scan detected affirmative concentration language (diversification/negated statements excluded).',
         whyItMatters: 'Heavy reliance on a few customers increases earnings volatility upon contract loss or renegotiation.',
         recommendedAction: 'Review segment/customer concentration footnotes for exact % exposure and contract durations.',
         monitoring: 'Track top-customer revenue share annually.',
-        limitations: 'Exact page confirmation should be checked in the Notes to Accounts.',
-        confidence: 0.72,
-        validationStatus: 'review_required',
+        limitations: hasLoc
+          ? 'Verify full footnote table for contract terms and multi-year trend.'
+          : 'Exact page confirmation should be checked in the Notes to Accounts.',
+        confidence: hasPct && hasLoc ? 0.88 : hasLoc ? 0.78 : 0.68,
+        validationStatus: hasPct && hasLoc ? 'VERIFIED' : 'NEEDS_REVIEW',
+        scope: sec.scope,
         hypotheses: ['Customer diversification efforts may be underway; verify MD&A.'],
-      })
-    );
+      });
+      if (sec.page !== null) exp.page = sec.page;
+      if (sec.sheet) exp.sheet = sec.sheet;
+      exp.source_quotation = sentence.slice(0, 320);
+      structuredFindings.push(exp);
+      concFindingAdded = true;
+      break;
+    }
   }
 
   // Conflicting disclosures from validation review items
@@ -733,14 +1359,72 @@ export function runRiskAnalysisAgent(doc, validatedExtraction, financialAnalysis
     );
   }
 
+  // Plausibility anomalies from ratio/calculation screening belong to Extraction / Data Issues
+  for (const a of (financialAnalysis?.anomalies || []).slice(0, 5)) {
+    structuredFindings.push(
+      makeExplanation({
+        id: `rf_anomaly_${a.name}_${structuredFindings.length}`,
+        title: `Data Quality Anomaly: ${String(a.name || 'metric').replace(/_/g, ' ')}`,
+        category: 'data_conflict',
+        severity: 'medium',
+        what: `Computed ${String(a.name || 'ratio').replace(/_/g, ' ')} (${a.value ?? 'N/A'}) fell outside plausible bounds and requires source verification.`,
+        evidenceSummary: Array.isArray(a.anomaly_reasons) && a.anomaly_reasons.length ? a.anomaly_reasons.join('; ') : 'Extreme magnitude anomaly detected.',
+        why: 'Automated plausibility guard flagged an extreme value consistent with unit mismatch, footnote contamination, or wrong line-item mapping.',
+        whyItMatters: 'Unverified anomalies must not be interpreted as real financial risk or used in headline KPIs.',
+        recommendedAction: 'Check the numerator and denominator source pages, units, and reporting scope before using this figure.',
+        monitoring: 'Excluded from normal financial displays until resolved.',
+        limitations: 'Requires manual source confirmation against audited statements.',
+        confidence: 0.7,
+        validationStatus: 'unverified',
+        period: a.period || null,
+        scope: a.reporting_scope || 'unknown',
+      })
+    );
+  }
+
+  // Distinguish confirmed financial risks vs ambiguous disclosures vs extraction/data issues
+  const classifyFinding = (f) => {
+    const cat = String(f.category || '').toLowerCase();
+    const valSt = String(f.validation_status || '').toLowerCase();
+    const ctx = String(f.context_classification || '').toUpperCase();
+    const revSt = String(f.review_status || '').toUpperCase();
+    if (cat === 'conflicting_disclosure' || cat === 'data_conflict' || valSt === 'unverified') {
+      return { classification: 'EXTRACTION_DATA_ISSUE', label: 'Extraction / Data Issue' };
+    }
+    if (
+      cat === 'revenue_concentration' ||
+      valSt === 'review_required' ||
+      valSt === 'needs_review' ||
+      revSt === 'NEEDS_REVIEW' ||
+      ctx === 'AMBIGUOUS_DISCLOSURE' ||
+      ctx === 'AMBIGUOUS_REFERENCE' ||
+      ctx === 'RISK_DISCUSSION'
+    ) {
+      return { classification: 'AMBIGUOUS_DISCLOSURE', label: 'Ambiguous Disclosure' };
+    }
+    return { classification: 'CONFIRMED_RISK', label: 'Confirmed Financial Risk' };
+  };
+  const enrichedFindings = structuredFindings.map((f) => {
+    const cls = classifyFinding(f);
+    return {
+      ...f,
+      finding_classification: cls.classification,
+      finding_classification_label: cls.label,
+    };
+  });
+
   return {
     status: 'success',
-    findings_8part: structuredFindings,
-    category_counts: structuredFindings.reduce((acc, f) => {
+    findings_8part: enrichedFindings,
+    classification_counts: enrichedFindings.reduce((acc, f) => {
+      acc[f.finding_classification] = (acc[f.finding_classification] || 0) + 1;
+      return acc;
+    }, {}),
+    category_counts: enrichedFindings.reduce((acc, f) => {
       acc[f.category] = (acc[f.category] || 0) + 1;
       return acc;
     }, {}),
-    severity_counts: structuredFindings.reduce((acc, f) => {
+    severity_counts: enrichedFindings.reduce((acc, f) => {
       acc[f.severity] = (acc[f.severity] || 0) + 1;
       return acc;
     }, {}),
@@ -750,19 +1434,172 @@ export function runRiskAnalysisAgent(doc, validatedExtraction, financialAnalysis
 // ============================================================
 // Evidence Verification & Cross-Agent Disagreement Detection
 // ============================================================
-export function runEvidenceVerificationAgent({ extraction, validation, financialAnalysis, riskAnalysis }) {
+function stableItemId(prefix, item, idx) {
+  const parts = [
+    prefix,
+    item?.name || item?.metric || 'item',
+    item?.period || '',
+    item?.reporting_scope || '',
+    item?.page ?? item?.sheet ?? '',
+    idx,
+  ];
+  return parts.join('_').replace(/[^a-z0-9_]/gi, '_').toLowerCase();
+}
+
+function classifyReviewIssue(item) {
+  const reason = String(item?.reason || item?.error || item?.issue || '').toLowerCase();
+  if (reason.includes('conflict') || reason.includes('mismatch') || reason.includes('multiple distinct') || reason.includes('differ')) {
+    return 'conflicting_value';
+  }
+  return 'unverified_token';
+}
+
+function formatAffectedFromReviewItem(item, idx, fallbackSource = '') {
+  const issueType = classifyReviewIssue(item);
+  const originalVal = item?.original_value ?? item?.value ?? item?.raw_value ?? null;
+  return {
+    item_id: stableItemId(issueType === 'conflicting_value' ? 'conf' : 'unv', item, idx),
+    metric: item?.name || item?.metric || 'unlabeled_item',
+    original_value: originalVal,
+    currency: item?.currency || '',
+    unit: item?.unit || '',
+    period: item?.period || 'Unspecified',
+    reporting_scope: item?.reporting_scope || 'unknown',
+    source: item?.source || fallbackSource || 'Uploaded document',
+    page: item?.page ?? null,
+    sheet: item?.sheet ?? null,
+    evidence: item?.source_text || item?.evidence || item?.raw_token || item?.reason || '',
+    issue_type: issueType,
+    issue_label: issueType === 'conflicting_value' ? 'Conflicting value' : 'Unverified token',
+    reason: item?.reason || (issueType === 'conflicting_value'
+      ? 'Multiple distinct values detected for the same metric, period, and scope.'
+      : 'Raw value token could not be automatically verified against source formatting.'),
+    competing_values: Array.isArray(item?.competing_values) ? item.competing_values : null,
+    status: 'open',
+  };
+}
+
+function findCompetingValues(reviewItem, validatedMetrics) {
+  if (!reviewItem?.name) return null;
+  const matches = (validatedMetrics || []).filter(
+    (m) =>
+      m.name === reviewItem.name &&
+      String(m.period || '') === String(reviewItem.period || '') &&
+      String(m.reporting_scope || 'unknown') === String(reviewItem.reporting_scope || 'unknown')
+  );
+  const distinct = new Map();
+  for (const m of matches) {
+    const k = String(m.original_value ?? m.value);
+    if (!distinct.has(k)) {
+      distinct.set(k, {
+        value: m.original_value ?? m.value,
+        currency: m.currency || '',
+        unit: m.unit || '',
+        page: m.page ?? null,
+        sheet: m.sheet ?? null,
+      });
+    }
+  }
+  const revVal = String(reviewItem.original_value ?? reviewItem.value ?? '');
+  if (revVal && !distinct.has(revVal)) {
+    distinct.set(revVal, {
+      value: reviewItem.original_value ?? reviewItem.value,
+      currency: reviewItem.currency || '',
+      unit: reviewItem.unit || '',
+      page: reviewItem.page ?? null,
+      sheet: reviewItem.sheet ?? null,
+    });
+  }
+  return distinct.size > 1 ? [...distinct.values()] : null;
+}
+
+export function applyAnalystReviewsToDisagreements(disagreements, analystReviews = []) {
+  const reviews = Array.isArray(analystReviews) ? analystReviews : [];
+  // Latest review per (disagreement_id, item_id || '__GROUP__')
+  const latestMap = new Map();
+  for (const r of reviews) {
+    const key = `${r.disagreement_id}|${r.item_id || '__GROUP__'}`;
+    latestMap.set(key, r);
+  }
+  return (disagreements || []).map((d) => {
+    const groupReview = latestMap.get(`${d.id}|__GROUP__`) || null;
+    const affectedItems = (d.affected_items || []).map((item) => {
+      const itemRev = latestMap.get(`${d.id}|${item.item_id}`) || null;
+      const effRev = itemRev || groupReview;
+      return {
+        ...item,
+        status: effRev?.status === 'reviewed' ? 'reviewed' : 'open',
+        review_note: effRev?.note || '',
+        reviewed_by: effRev?.reviewed_by || null,
+        reviewed_at: effRev?.reviewed_at || null,
+        review_history: reviews.filter(
+          (r) => r.disagreement_id === d.id && (r.item_id === item.item_id || (!r.item_id && itemRev === null))
+        ),
+      };
+    });
+    const reviewedCount = affectedItems.filter((i) => i.status === 'reviewed').length;
+    let groupStatus = 'open';
+    if (groupReview?.status === 'reviewed' && (!affectedItems.length || reviewedCount === affectedItems.length)) {
+      groupStatus = 'reviewed';
+    } else if (affectedItems.length && reviewedCount === affectedItems.length) {
+      groupStatus = 'reviewed';
+    } else if (reviewedCount > 0) {
+      groupStatus = 'partially_reviewed';
+    }
+    return {
+      ...d,
+      status: groupStatus,
+      reviewed_count: reviewedCount,
+      open_count: affectedItems.length - reviewedCount,
+      group_review: groupReview,
+      affected_items: affectedItems,
+      audit_history: reviews.filter((r) => r.disagreement_id === d.id),
+    };
+  });
+}
+
+export function runEvidenceVerificationAgent({ extraction, validation, financialAnalysis, riskAnalysis, docFilename = '' }) {
   const disagreements = [];
   const metrics = validation?.validated_metrics || [];
-  const reviewItems = validation?.review_required_metrics || [];
+  const reviewItems = validation?.review_required_metrics || extraction?.review_metrics || [];
 
-  // 1. Validation conflicts vs Financial Analysis usage
+  // 1. Validation conflicts vs unverified raw tokens (explicitly separated)
   if (reviewItems.length > 0) {
+    const affected = reviewItems.slice(0, 120).map((item, idx) => {
+      const formatted = formatAffectedFromReviewItem(item, idx, docFilename);
+      const competing = findCompetingValues(item, metrics);
+      if (competing) {
+        formatted.issue_type = 'conflicting_value';
+        formatted.issue_label = 'Conflicting value';
+        formatted.competing_values = competing;
+      }
+      return formatted;
+    });
+    const conflictCount = affected.filter((a) => a.issue_type === 'conflicting_value').length;
+    const unverifiedCount = affected.filter((a) => a.issue_type === 'unverified_token').length;
+    const causeParts = [];
+    if (conflictCount) causeParts.push(`${conflictCount} actual conflicting value(s) where the same metric/period/scope carried multiple figures`);
+    if (unverifiedCount) causeParts.push(`${unverifiedCount} unverified raw token(s) where source formatting prevented automatic confirmation`);
+
     disagreements.push({
       id: 'disagree_validation_conflict',
+      title: 'Conflicting or Unverified Extracted Values',
       agents: ['extraction_agent', 'validation_agent'],
-      severity: 'high',
-      summary: `${reviewItems.length} extracted item(s) require manual verification due to conflicting values or unverified raw tokens.`,
-      action_required: 'Analyst review required before relying on affected ratios.',
+      severity: conflictCount > 0 ? 'high' : 'medium',
+      status: 'open',
+      cause: causeParts.join(' and ') + (reviewItems.length > affected.length ? ` (showing first ${affected.length} of ${reviewItems.length}).` : '.'),
+      summary: `${reviewItems.length} extracted item(s) flagged: ${conflictCount} conflicting value(s) and ${unverifiedCount} unverified token(s).`,
+      action_required: conflictCount > 0
+        ? 'Compare each conflicting value against the audited source page/sheet and mark reviewed after confirmation.'
+        : 'Confirm unverified raw tokens against their cited evidence snippet; original extracted values remain preserved.',
+      scope_note: 'Check whether flagged items belong to consolidated (parent + subsidiaries) vs standalone (parent only) tables before resolving.',
+      breakdown: {
+        total: reviewItems.length,
+        conflicting_values: conflictCount,
+        unverified_tokens: unverifiedCount,
+        truncated: reviewItems.length > affected.length,
+      },
+      affected_items: affected,
     });
   }
 
@@ -770,24 +1607,77 @@ export function runEvidenceVerificationAgent({ extraction, validation, financial
   const weakCash = (riskAnalysis?.findings_8part || []).find((f) => f.category === 'cash_flow_weakness');
   const posProfit = (financialAnalysis?.growth_metrics || []).find((g) => g.metric === 'profit_after_tax' && g.percentage_change > 5);
   if (weakCash && posProfit) {
+    const affected = (posProfit.sources || []).slice(0, 4).map((s, idx) => ({
+      item_id: stableItemId('div_pat_ocf', s, idx),
+      metric: s.name || 'profit_after_tax',
+      original_value: s.original_value ?? s.value,
+      currency: s.currency || '',
+      unit: s.unit || '',
+      period: s.period || posProfit.current_period,
+      reporting_scope: s.reporting_scope || posProfit.reporting_scope,
+      source: s.source || docFilename || 'Uploaded document',
+      page: s.page ?? null,
+      sheet: s.sheet ?? null,
+      evidence: s.source_text || weakCash.framework?.evidence || '',
+      issue_type: 'metric_divergence',
+      issue_label: 'Metric divergence',
+      reason: `Headline PAT grew +${posProfit.percentage_change}%, while cash conversion weakened (${weakCash.framework?.what || ''}).`,
+      competing_values: null,
+      status: 'open',
+    }));
     disagreements.push({
       id: 'disagree_profit_vs_cash',
+      title: 'Net Profit vs Operating Cash Flow Divergence',
       agents: ['financial_analysis_agent', 'risk_analysis_agent'],
       severity: 'medium',
-      summary: `Headline PAT grew +${posProfit.percentage_change}%, but cash conversion weakened (${weakCash.framework.what}).`,
-      action_required: 'Reconcile profit growth against receivables, inventory, and non-cash items.',
+      status: 'open',
+      cause: 'Reported net profit increased while operating cash flow covered a lower share of earnings.',
+      summary: `Headline PAT grew +${posProfit.percentage_change}%, but cash conversion weakened (${weakCash.framework?.what || ''}).`,
+      action_required: 'Reconcile profit growth against receivables, inventory, and non-cash items in the cash flow statement.',
+      scope_note: 'Ensure PAT and operating cash flow come from the same reporting scope and period.',
+      breakdown: { total: affected.length, conflicting_values: 0, unverified_tokens: 0, metric_divergence: affected.length },
+      affected_items: affected,
     });
   }
 
   // 3. Mixed scopes present in same document
   const scopes = [...new Set(metrics.map((m) => m.reporting_scope).filter((s) => s && s !== 'unknown'))];
   if (scopes.length > 1) {
+    const scopeSamples = scopes.map((sc, idx) => {
+      const sample = metrics.find((m) => m.reporting_scope === sc);
+      return {
+        item_id: stableItemId('scope', { name: sample?.name || 'scope', period: sample?.period, reporting_scope: sc, page: sample?.page }, idx),
+        metric: sample ? `${sample.name} (${sc} basis)` : `${sc} statements`,
+        original_value: sample ? (sample.original_value ?? sample.value) : `${metrics.filter((m) => m.reporting_scope === sc).length} metrics`,
+        currency: sample?.currency || '',
+        unit: sample?.unit || '',
+        period: sample?.period || 'Multiple periods',
+        reporting_scope: sc,
+        source: sample?.source || docFilename || 'Uploaded document',
+        page: sample?.page ?? null,
+        sheet: sample?.sheet ?? null,
+        evidence: `${metrics.filter((m) => m.reporting_scope === sc).length} extracted metric(s) labeled as ${sc}.`,
+        issue_type: 'scope_coexistence',
+        issue_label: sc === 'consolidated' ? 'Consolidated scope' : 'Standalone scope',
+        reason: sc === 'consolidated'
+          ? 'Consolidated statements aggregate the parent company and all subsidiaries.'
+          : 'Standalone statements cover only the parent entity without subsidiaries.',
+        competing_values: null,
+        status: 'open',
+      };
+    });
     disagreements.push({
       id: 'disagree_mixed_scopes',
+      title: 'Consolidated and Standalone Basis Separation',
       agents: ['document_intelligence', 'comparison_agent'],
       severity: 'informational',
+      status: 'open',
+      cause: `Both ${scopes.join(' and ')} financial statements were detected inside the same uploaded filing.`,
       summary: `Both ${scopes.join(' and ')} figures are present. Ratios and comparisons are strictly partitioned by scope to prevent cross-basis distortion.`,
-      action_required: 'Ensure you select a single scope (consolidated or standalone) when comparing against peers.',
+      action_required: 'Always select a single scope (consolidated or standalone) when reviewing YoY or peer comparisons.',
+      scope_note: 'Consolidated statements include the parent entity plus all subsidiaries; standalone statements report the parent entity only. Mixing both in one comparison produces invalid growth rates or peer rankings.',
+      breakdown: { total: scopeSamples.length, conflicting_values: 0, unverified_tokens: 0, scope_coexistence: scopeSamples.length },
+      affected_items: scopeSamples,
     });
   }
 
@@ -798,7 +1688,7 @@ export function runEvidenceVerificationAgent({ extraction, validation, financial
     : 0;
 
   return {
-    status: disagreements.some((d) => d.severity === 'high') ? 'review_required' : 'verified',
+    status: disagreements.some((d) => d.severity === 'high' && d.status !== 'reviewed') ? 'review_required' : 'verified',
     total_facts_checked: totalFacts,
     verified_facts: verifiedFacts,
     citation_coverage_percent: citationCoverage,
@@ -806,19 +1696,50 @@ export function runEvidenceVerificationAgent({ extraction, validation, financial
   };
 }
 
+// Re-hydrates detailed affected_items and overlays analyst reviews for both new and previously stored executions
+export function enrichEvidenceVerification(execution) {
+  if (!execution) return null;
+  const existing = execution.evidence_verification || null;
+  const hasRichItems = existing?.disagreements?.every((d) => Array.isArray(d.affected_items));
+  let base = existing;
+  if (!existing || !hasRichItems) {
+    base = runEvidenceVerificationAgent({
+      extraction: execution.extraction || {},
+      validation: {
+        validated_metrics: execution.validated_extraction?.metrics || execution.validation?.validated_metrics || [],
+        review_required_metrics: execution.validation?.review_required_metrics || execution.extraction?.review_metrics || [],
+      },
+      financialAnalysis: execution.financial_analysis || {},
+      riskAnalysis: execution.risk_analysis || execution.red_flags || {},
+      docFilename: execution.filename || '',
+    });
+  }
+  const overlaid = applyAnalystReviewsToDisagreements(base.disagreements || [], execution.analyst_reviews || []);
+  const openHigh = overlaid.some((d) => d.severity === 'high' && d.status !== 'reviewed');
+  return {
+    ...base,
+    status: openHigh ? 'review_required' : (overlaid.some((d) => d.status === 'reviewed') ? 'reviewed' : base.status),
+    disagreements: overlaid,
+  };
+}
+
 // ============================================================
 // Final Explanation Synthesis Agent (Strict Zero-Fabrication)
 // ============================================================
 export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis, riskAnalysis, verification, ragMeta }) {
-  const metrics = validatedExtraction?.metrics || [];
-  const ratios = financialAnalysis?.ratios || [];
+  const allMetrics = validatedExtraction?.metrics || [];
+  const verifiedMetrics = filterVerifiedMetrics(allMetrics);
+  const ratios = (financialAnalysis?.ratios || []).filter((r) => r.calculation_status !== 'NEEDS_REVIEW' && !r.anomaly_detected);
   const growth = financialAnalysis?.growth_metrics || [];
   const risks = riskAnalysis?.findings_8part || [];
-  const highRisks = risks.filter((r) => r.severity === 'high' || r.severity === 'critical');
+  const confirmedRisks = risks.filter((r) => r.finding_classification !== 'EXTRACTION_DATA_ISSUE');
+  const highRisks = confirmedRisks.filter((r) => r.severity === 'high' || r.severity === 'critical');
 
-  const headline = metrics.length
-    ? `Analyzed ${doc.filename} (${doc.document_type || doc.file_type}) with ${metrics.length} source-backed metric entries, ${ratios.length} calculated ratios, and ${risks.length} risk findings (${highRisks.length} high-severity).`
-    : `Processed ${doc.filename}, but limited structured metrics were extracted. Check document warnings for potential scanned pages or non-standard layouts.`;
+  const headline = verifiedMetrics.length
+    ? `Financial summary for ${doc.filename}: ${verifiedMetrics.length} verified financial metric(s), ${ratios.length} validated ratio(s), and ${confirmedRisks.length} risk finding(s) (${highRisks.length} high-severity).`
+    : allMetrics.length
+      ? `Verified financial data is currently unavailable for ${doc.filename}; ${allMetrics.length} extracted item(s) require verification before headline display.`
+      : `Processed ${doc.filename}, but verified structured financial metrics are currently unavailable. Check document readability and formatting.`;
 
   const keyHighlights = [];
   const revG = growth.find((g) => g.metric === 'operating_revenue' || g.metric === 'revenue');
@@ -830,34 +1751,55 @@ export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis,
   const de = ratios.find((r) => r.name === 'debt_to_equity_ratio');
   if (de) keyHighlights.push(`Debt-to-Equity stands at ${de.value}x (${de.period}, ${de.reporting_scope}).`);
 
+  const excludedCount = Math.max(0, allMetrics.length - verifiedMetrics.length);
   const topActions = [...new Set([
-    ...risks.filter((r) => r.severity === 'high').map((r) => r.framework.recommended_action),
+    ...confirmedRisks.filter((r) => r.severity === 'high').map((r) => r.framework.recommended_action),
     ...(verification?.disagreements || []).map((d) => d.action_required),
-    ...(metrics.length ? ['Confirm all key figures and footnotes directly on the cited source pages before external decision-making.'] : ['Upload machine-readable XLSX/CSV or OCR-processed PDF statements for complete extraction.']),
+    ...(verifiedMetrics.length ? ['Confirm all key figures and footnotes directly on the cited source pages before external decision-making.'] : ['Upload machine-readable XLSX/CSV or OCR-processed PDF statements for complete extraction.']),
   ])].slice(0, 5);
 
   const limitations = [
     ...(doc.warnings || []),
+    ...(excludedCount ? [`${excludedCount} unverified, ambiguous, or incomplete metric record(s) excluded from headline displays.`] : []),
     ...(ragMeta?.vector_status !== 'embedded'
-      ? ['Dense vector embeddings unavailable in current environment (operating in BM25 lexical mode).']
+      ? ['Dense vector embeddings unavailable in current environment (operating in keyword search mode).']
       : []),
-    ...(financialAnalysis?.missing_indicators || []).length
-      ? [`${financialAnalysis.missing_indicators.length} indicator(s) omitted because required sub-line disclosures were absent (never invented).`]
+    ...(financialAnalysis?.anomalies || []).length
+      ? [`${financialAnalysis.anomalies.length} ratio calculation(s) were withheld for verification due to plausibility/scale checks.`]
+      : [],
+    ...(financialAnalysis?.not_calculated || []).length
+      ? [`${financialAnalysis.not_calculated.length} indicator(s) could not be calculated safely due to missing, unknown-scope, conflicting, or incompatible inputs.`]
       : [],
     'Deterministic analysis is an evidence-first research aid, not investment advice or an audit opinion.',
   ];
+
+  const sourceReferences = verifiedMetrics.slice(0, 40).map((m) => {
+    const ev = buildEvidenceObject(m, doc.filename || '', m.document_id || '');
+    return {
+      metric: m.name,
+      value: m.value,
+      period: m.period || '',
+      scope: m.reporting_scope || 'unknown',
+      verification_status: resolveVerificationStatus(m),
+      evidence: ev,
+      citation: formatEvidenceRef(ev),
+    };
+  });
 
   return {
     headline,
     key_highlights: keyHighlights,
     risk_summary: highRisks.length
-      ? `${highRisks.length} high-severity finding(s) require immediate analyst verification.`
-      : risks.length
-        ? `${risks.length} finding(s) flagged for review; no high-severity alerts triggered.`
-        : 'No automated risk alerts triggered.',
+      ? `${highRisks.length} high-severity financial risk finding(s) require immediate review.`
+      : confirmedRisks.length
+        ? `${confirmedRisks.length} finding(s) flagged for review; no high-severity financial risk alerts triggered.`
+        : 'No high-severity financial risk alerts triggered.',
     recommended_actions: topActions,
+    source_references: sourceReferences,
     disagreement_count: (verification?.disagreements || []).length,
     citation_coverage_percent: verification?.citation_coverage_percent ?? 0,
+    verified_metrics_count: verifiedMetrics.length,
+    excluded_metrics_count: excludedCount,
     limitations,
   };
 }
