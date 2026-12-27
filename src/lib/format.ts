@@ -2,21 +2,51 @@ import type { FinancialMetric, FinancialRatio, RiskFinding8Part } from '../types
 
 export const UNAVAILABLE_LABEL = 'Verified data unavailable.';
 
-const VALID_VERIFIED_STATUSES = new Set(['valid', 'validated', 'verified', 'passed', 'reconciled', 'ok']);
+const VALID_VERIFIED_STATUSES = new Set([
+  'valid',
+  'validated',
+  'verified',
+  'normalized',
+  'calculated_from_validated',
+  'passed',
+  'reconciled',
+  'ok',
+]);
 const VALID_SCOPES = new Set(['consolidated', 'standalone']);
+
+const CURRENCY_PREFIX_RE = /^(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp|jpy|cny)\s*/i;
+const UNIT_SUFFIX_RE = /\s*(?:crores?|cr\.?|lakhs?|lacs?|millions?|mn|billions?|bn|thousands?|rupees?|per\s+share|ratio|%|x|×)$/i;
 
 export function parseNumericValue(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === '') return null;
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  const cleaned = String(raw).replace(/,/g, '').replace(/[₹$€£]/g, '').trim();
+  let cleaned = String(raw).replace(/,/g, '').trim();
   if (!cleaned) return null;
-  const parenNeg = cleaned.match(/^\(([-+]?\d+(?:\.\d+)?)\)$/);
+
+  let isParenNeg = false;
+  // Handle wrapped accounting negative with optional surrounding currency/unit tokens
+  cleaned = cleaned.replace(CURRENCY_PREFIX_RE, '').trim();
+  cleaned = cleaned.replace(UNIT_SUFFIX_RE, '').trim();
+  const parenNeg = cleaned.match(/^\(\s*(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp)?\s*([-+]?\d+(?:\.\d+)?)\s*\)$/i);
   if (parenNeg) {
-    const n = -Number(parenNeg[1]);
-    return Number.isFinite(n) ? n : null;
+    cleaned = parenNeg[1];
+    isParenNeg = true;
+  } else {
+    cleaned = cleaned.replace(/^[₹$€£]\s*/, '').trim();
   }
+  if (!/^[-+]?\d+(?:\.\d+)?$/.test(cleaned)) return null;
   const n = Number(cleaned);
-  return Number.isFinite(n) ? n : null;
+  if (!Number.isFinite(n)) return null;
+  return isParenNeg ? -Math.abs(n) : n;
+}
+
+export function countDecimalPlaces(raw: unknown): number {
+  if (raw === null || raw === undefined || raw === '') return 0;
+  let cleaned = String(raw).replace(/,/g, '').trim();
+  cleaned = cleaned.replace(CURRENCY_PREFIX_RE, '').trim();
+  cleaned = cleaned.replace(UNIT_SUFFIX_RE, '').trim();
+  const m = cleaned.match(/\.(\d+)/);
+  return m ? Math.min(m[1].length, 6) : 0;
 }
 
 export function isVerifiedMetric(metric: FinancialMetric | null | undefined): boolean {
@@ -103,10 +133,15 @@ export function periodSortKey(period: string | undefined | null): number {
 
 export function formatMetricValue(metric: FinancialMetric | null | undefined): string {
   if (!metric || !isVerifiedMetric(metric)) return UNAVAILABLE_LABEL;
-  const num = parseNumericValue(metric.original_value ?? metric.value);
+  const raw = metric.original_value ?? metric.value;
+  const num = parseNumericValue(raw);
   if (num === null) return UNAVAILABLE_LABEL;
+  const origDecimals = countDecimalPlaces(raw);
+  const maxFrac = Math.max(2, Math.min(origDecimals, 6));
+  const minFrac = Math.min(origDecimals, 6);
   const numStr = num.toLocaleString(undefined, {
-    maximumFractionDigits: Math.abs(num) < 100 ? 2 : 2,
+    minimumFractionDigits: minFrac,
+    maximumFractionDigits: maxFrac,
   });
   const parts = [metric.currency, numStr, metric.unit].filter(Boolean);
   return parts.join(' ').trim();

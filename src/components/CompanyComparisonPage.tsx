@@ -17,6 +17,7 @@ import type {
   ExecutionResult,
 } from '../types/marketpulse.ts';
 import {
+  countDecimalPlaces,
   formatPercentChange,
   formatScopeLabel,
   humanizeMetricName,
@@ -24,6 +25,7 @@ import {
   UNAVAILABLE_LABEL,
 } from '../lib/format.ts';
 import { BriefCard } from './BriefCard.tsx';
+import { useTheme } from '../lib/theme.tsx';
 
 interface CompanyComparisonPageProps {
   execution: ExecutionResult | null;
@@ -33,13 +35,14 @@ function getRowValues(row: ComparisonRow) {
   const prev = parseNumericValue(row.previous_value ?? row.left?.original_value ?? row.left?.value);
   const curr = parseNumericValue(row.current_value ?? row.right?.original_value ?? row.right?.value);
   const abs = row.absolute_change ?? (prev !== null && curr !== null ? curr - prev : null);
-  const pct = row.percent_change ?? (prev !== null && prev !== 0 && curr !== null ? ((curr - prev) / Math.abs(prev)) * 100 : null);
+  const pct = row.percentage_change ?? row.percent_change ?? (prev !== null && prev !== 0 && curr !== null ? ((curr - prev) / Math.abs(prev)) * 100 : null);
   const unit = row.unit || row.left?.unit || row.right?.unit || '';
   const currency = row.currency || row.left?.currency || row.right?.currency || '';
   return { prev, curr, abs, pct, unit, currency };
 }
 
 export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps) {
+  const { resolvedTheme, chartColors } = useTheme();
   const [mode, setMode] = useState<'yoy' | 'peer'>('yoy');
   const [docs, setDocs] = useState<EligibleComparisonDocument[]>([]);
 
@@ -189,7 +192,7 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
               setError('');
             }}
             className={`rounded-md px-3.5 py-1.5 text-[13px] font-semibold cursor-pointer ${
-              mode === 'yoy' ? 'bg-accent-soft text-accent' : 'text-ink-secondary hover:bg-subtle'
+              mode === 'yoy' ? 'bg-accent-soft text-accent-text' : 'text-ink-secondary hover:bg-subtle'
             }`}
           >
             Year-over-Year
@@ -202,7 +205,7 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
               setError('');
             }}
             className={`rounded-md px-3.5 py-1.5 text-[13px] font-semibold cursor-pointer ${
-              mode === 'peer' ? 'bg-accent-soft text-accent' : 'text-ink-secondary hover:bg-subtle'
+              mode === 'peer' ? 'bg-accent-soft text-accent-text' : 'text-ink-secondary hover:bg-subtle'
             }`}
           >
             Company vs. Company
@@ -333,7 +336,7 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
       )}
 
       {error && (
-        <p role="alert" className="rounded-md bg-danger-soft border border-red-200 px-4 py-2.5 text-[13px] text-danger">
+        <p role="alert" className="rounded-md bg-danger-soft border border-danger-border px-4 py-2.5 text-[13px] text-danger">
           {error}
         </p>
       )}
@@ -356,20 +359,31 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                    <XAxis dataKey="metric" tick={{ fill: '#64748B', fontSize: 11 }} axisLine={{ stroke: '#E2E8F0' }} tickLine={false} />
-                    <YAxis tick={{ fill: '#64748B', fontSize: 12 }} axisLine={false} tickLine={false} width={64} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartColors.grid} vertical={false} />
+                    <XAxis dataKey="metric" tick={{ fill: chartColors.tick, fontSize: 11 }} axisLine={{ stroke: chartColors.axis }} tickLine={false} />
+                    <YAxis tick={{ fill: chartColors.tick, fontSize: 12 }} axisLine={false} tickLine={false} width={64} />
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#FFFFFF',
-                        borderColor: '#E2E8F0',
+                        backgroundColor: chartColors.tooltipBg,
+                        borderColor: chartColors.tooltipBorder,
+                        color: chartColors.tooltipText,
                         borderRadius: '6px',
                         fontSize: '12px',
                       }}
+                      labelStyle={{ color: chartColors.tooltipText, fontWeight: 600 }}
+                      itemStyle={{ color: chartColors.tooltipText }}
                     />
-                    <Legend wrapperStyle={{ fontSize: '12px' }} />
-                    <Bar dataKey={leftColLabel} fill="#94A3B8" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey={rightColLabel} fill="#1D4ED8" radius={[4, 4, 0, 0]} />
+                    <Legend wrapperStyle={{ fontSize: '12px', color: chartColors.tick }} />
+                    <Bar
+                      dataKey={leftColLabel}
+                      fill={resolvedTheme === 'dark' ? chartColors.primary : chartColors.neutral}
+                      radius={[4, 4, 0, 0]}
+                    />
+                    <Bar
+                      dataKey={rightColLabel}
+                      fill={resolvedTheme === 'dark' ? chartColors.secondary : chartColors.primary}
+                      radius={[4, 4, 0, 0]}
+                    />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
@@ -400,19 +414,28 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
                   {rows.map((row, idx) => {
                     const { prev, curr, abs, pct, currency, unit } = getRowValues(row);
                     const suffix = [currency, unit].filter(Boolean).join(' ');
+                    const prevDec = countDecimalPlaces(row.previous_value ?? row.left?.original_value ?? row.left?.value);
+                    const currDec = countDecimalPlaces(row.current_value ?? row.right?.original_value ?? row.right?.value);
+                    const absDec = Math.max(2, Math.min(6, Math.max(prevDec, currDec)));
                     return (
                       <tr key={`${row.metric}-${idx}`} className="hover:bg-subtle/40">
                         <td className="py-2.5 pr-4 font-medium text-ink">
                           {row.label || humanizeMetricName(row.metric)}
                         </td>
                         <td className="py-2.5 pr-4 text-right num text-ink-secondary whitespace-nowrap">
-                          {prev !== null ? `${prev.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${suffix}`.trim() : '—'}
+                          {prev !== null
+                            ? `${prev.toLocaleString(undefined, { minimumFractionDigits: prevDec, maximumFractionDigits: Math.max(2, prevDec) })} ${suffix}`.trim()
+                            : '—'}
                         </td>
                         <td className="py-2.5 pr-4 text-right num font-medium text-ink whitespace-nowrap">
-                          {curr !== null ? `${curr.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${suffix}`.trim() : '—'}
+                          {curr !== null
+                            ? `${curr.toLocaleString(undefined, { minimumFractionDigits: currDec, maximumFractionDigits: Math.max(2, currDec) })} ${suffix}`.trim()
+                            : '—'}
                         </td>
                         <td className="py-2.5 pr-4 text-right num text-ink-secondary whitespace-nowrap">
-                          {abs !== null ? `${abs > 0 ? '+' : ''}${abs.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : '—'}
+                          {abs !== null
+                            ? `${abs > 0 ? '+' : ''}${abs.toLocaleString(undefined, { maximumFractionDigits: absDec })}`
+                            : '—'}
                         </td>
                         <td
                           className={`py-2.5 text-right num font-semibold whitespace-nowrap ${

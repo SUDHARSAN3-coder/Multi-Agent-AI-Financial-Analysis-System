@@ -61,12 +61,44 @@ function metricInputId(m, idx = 0) {
   ].join(':').replace(/\s+/g, '_');
 }
 
+const FOOTNOTE_SENSITIVE_METRICS = new Set([
+  'revenue',
+  'operating_revenue',
+  'total_income',
+  'total_assets',
+  'current_assets',
+  'current_liabilities',
+  'shareholders_equity',
+  'free_cash_flow',
+  'eps',
+  'debt_to_equity_ratio',
+]);
+
+const NON_NEGATIVE_STATEMENT_METRICS = new Set([
+  'revenue',
+  'operating_revenue',
+  'total_income',
+  'total_assets',
+  'current_assets',
+  'current_liabilities',
+]);
+
 function looksLikeFootnoteContamination(m) {
   if (!m) return false;
   const srcText = String(m.source_text || m.evidence || '').trim();
   const rawPeriod = String(m.reporting_period || m.period || '').trim();
+  const metricName = String(m.canonical_metric || m.name || '').toLowerCase();
+  const rawOrig = String(m.original_value ?? '').trim();
   if (/^(?:note|fn\.?|footnote|page|pg\.?|p\.|schedule|table)\s*\d*/i.test(rawPeriod)) return true;
   if (m.footnote_reference === true || m.is_footnote === true) return true;
+  // Parenthetical 1-2 digit bare marker like "(1)", "(3)", "(5)" without currency/decimal/comma/unit
+  if (/^\(\s*[1-9]\d?\s*\)$/.test(rawOrig) && FOOTNOTE_SENSITIVE_METRICS.has(metricName)) {
+    return true;
+  }
+  // Zero-padded 2-digit index/table refs like "07", "08" without decimal/currency/unit
+  if (/^0\d$/.test(rawOrig) && ['revenue', 'operating_revenue', 'total_income', 'total_assets', 'shareholders_equity'].includes(metricName)) {
+    return true;
+  }
   // Detect narrative footnote disclosures & page cross-references mistakenly mapped as primary statement metrics
   if (/^(?:note|footnote|fn\.?)\s*\d+\s*[:.)\-]/i.test(srcText)) return true;
   if (/\b(?:refer\s+to\s+(?:note|page|pg\.?)|see\s+note\s+\d+|as\s+disclosed\s+in\s+note\s+\d+)\b/i.test(srcText)) return true;
@@ -453,6 +485,8 @@ export function isVerifiedFinancialMetric(m, { requireExplicitScope = true, requ
   const status = String(m.validation_status || '').toLowerCase().trim();
   if (!VERIFIED_STATUSES.has(status) || REJECTED_STATUSES.has(status)) return false;
   if (m.footnote_contaminated || looksLikeFootnoteContamination(m)) return false;
+  const metricName = String(m.canonical_metric || m.name || '').toLowerCase();
+  if (NON_NEGATIVE_STATEMENT_METRICS.has(metricName) && val < 0) return false;
   if (m.unit_ambiguous || m.has_duplicate_conflict) return false;
   const pInfo = resolveReportingPeriod(m.raw_period || m.period || '', m.source_text || m.evidence || '');
   if (!pInfo.valid) return false;
@@ -966,14 +1000,26 @@ export function runFinancialAnalysisAgent(input, options = {}) {
 
       // Asset Utilization & Expense Ratio
       if (rev && ta) {
-        const val = computeSafeRatio({ name: 'asset_turnover', num: rev, numLabel: 'revenue', den: ta, denLabel: 'total_assets', multiplier: 1, requirePositiveDen: true });
-        if (val !== null) pushRatio({
-          name: 'asset_turnover', value: val, unit: 'x', formula: 'revenue / total_assets', inputs: [rev, ta],
-          interpretation: `Each unit of total assets generates ${val}x in revenue.`,
-          industryNote: 'Asset turnover is structurally lower in capital-intensive industries.',
-          action: 'Check underperforming fixed assets or rising CWIP.',
-          monitoring: 'Compare asset turnover trend over multiple years.',
-        });
+        const revNum = comparableNumeric(rev);
+        if (Number.isFinite(revNum) && revNum < 0) {
+          recordNotCalculated({
+            metricName: 'asset_turnover',
+            period,
+            scope,
+            reason: `Negative revenue (${rev.original_value ?? rev.value}) cannot be used to calculate asset turnover; verify source row.`,
+            rejectedIds: [rev.input_id].filter(Boolean),
+            errors: ['Negative revenue numerator is invalid for asset turnover.'],
+          });
+        } else {
+          const val = computeSafeRatio({ name: 'asset_turnover', num: rev, numLabel: 'revenue', den: ta, denLabel: 'total_assets', multiplier: 1, requirePositiveDen: true });
+          if (val !== null) pushRatio({
+            name: 'asset_turnover', value: val, unit: 'x', formula: 'revenue / total_assets', inputs: [rev, ta],
+            interpretation: `Each unit of total assets generates ${val}x in revenue.`,
+            industryNote: 'Asset turnover is structurally lower in capital-intensive industries.',
+            action: 'Check underperforming fixed assets or rising CWIP.',
+            monitoring: 'Compare asset turnover trend over multiple years.',
+          });
+        }
       }
       if (opex && rev) {
         const val = computeSafeRatio({ name: 'operating_expense_ratio', num: opex, numLabel: 'operating_expenses', den: rev, denLabel: 'revenue', multiplier: 100, requirePositiveDen: true });
@@ -1746,9 +1792,15 @@ export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis,
   if (revG) keyHighlights.push(`Revenue changed ${revG.percentage_change >= 0 ? '+' : ''}${revG.percentage_change}% (${revG.previous_period} → ${revG.current_period}, ${revG.reporting_scope}).`);
   const patG = growth.find((g) => g.metric === 'profit_after_tax');
   if (patG) keyHighlights.push(`Profit after tax changed ${patG.percentage_change >= 0 ? '+' : ''}${patG.percentage_change}% (${patG.previous_period} → ${patG.current_period}, ${patG.reporting_scope}).`);
-  const roe = ratios.find((r) => r.name === 'return_on_equity');
+  const preferredScope = ratios.some((r) => r.reporting_scope === 'consolidated') ? 'consolidated' : null;
+  const pickLatestRatio = (ratioName) => {
+    const candidates = ratios.filter((r) => r.name === ratioName && (!preferredScope || r.reporting_scope === preferredScope));
+    const list = candidates.length ? candidates : ratios.filter((r) => r.name === ratioName);
+    return list.slice().sort((a, b) => periodSortKey(b.period) - periodSortKey(a.period))[0] || null;
+  };
+  const roe = pickLatestRatio('return_on_equity');
   if (roe) keyHighlights.push(`ROE stands at ${roe.value}% (${roe.period}, ${roe.reporting_scope}).`);
-  const de = ratios.find((r) => r.name === 'debt_to_equity_ratio');
+  const de = pickLatestRatio('debt_to_equity_ratio');
   if (de) keyHighlights.push(`Debt-to-Equity stands at ${de.value}x (${de.period}, ${de.reporting_scope}).`);
 
   const excludedCount = Math.max(0, allMetrics.length - verifiedMetrics.length);
@@ -1773,7 +1825,7 @@ export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis,
     'Deterministic analysis is an evidence-first research aid, not investment advice or an audit opinion.',
   ];
 
-  const sourceReferences = verifiedMetrics.slice(0, 40).map((m) => {
+  const sourceReferences = verifiedMetrics.slice(0, 200).map((m) => {
     const ev = buildEvidenceObject(m, doc.filename || '', m.document_id || '');
     return {
       metric: m.name,

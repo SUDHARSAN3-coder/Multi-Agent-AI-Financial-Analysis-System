@@ -22,6 +22,8 @@ function getCooldownMs() {
   return (Number.isFinite(sec) && sec >= 1 ? sec : 30) * 1000;
 }
 
+const CLOUD_PROVIDERS = ['gemini', 'groq', 'openrouter'];
+
 function getProviderKey(provider) {
   if (provider === 'groq') return process.env.GROQ_API_KEY || '';
   if (provider === 'gemini') return process.env.GEMINI_API_KEY || '';
@@ -36,16 +38,37 @@ function getProviderModel(provider) {
   return '';
 }
 
+export function getProviderOrder() {
+  const rawOrder = String(process.env.AI_PROVIDER_ORDER || '').trim();
+  const preferred = String(process.env.PREFERRED_AI_PROVIDER || '').trim().toLowerCase();
+  if (rawOrder) {
+    const parsed = rawOrder
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter((item) => CLOUD_PROVIDERS.includes(item));
+    const unique = [...new Set(parsed)];
+    if (unique.length) {
+      return [...unique, ...CLOUD_PROVIDERS.filter((p) => !unique.includes(p))];
+    }
+  }
+  if (preferred && CLOUD_PROVIDERS.includes(preferred)) {
+    return [preferred, ...CLOUD_PROVIDERS.filter((p) => p !== preferred)];
+  }
+  return [...CLOUD_PROVIDERS];
+}
+
 export function providerConfiguration() {
-  return [
-    { provider: 'groq', configured: Boolean(getProviderKey('groq')), model: getProviderModel('groq') },
-    { provider: 'gemini', configured: isGeminiConfigured(), model: getProviderModel('gemini'), embedding_model: EMBEDDING_MODEL },
-    { provider: 'openrouter', configured: Boolean(getProviderKey('openrouter')), model: getProviderModel('openrouter') },
-  ];
+  const order = getProviderOrder();
+  const map = {
+    groq: { provider: 'groq', configured: Boolean(getProviderKey('groq')), model: getProviderModel('groq') },
+    gemini: { provider: 'gemini', configured: isGeminiConfigured(), model: getProviderModel('gemini'), embedding_model: EMBEDDING_MODEL },
+    openrouter: { provider: 'openrouter', configured: Boolean(getProviderKey('openrouter')), model: getProviderModel('openrouter') },
+  };
+  return order.map((p) => map[p]);
 }
 
 export function hasConfiguredProvider() {
-  return ['groq', 'gemini', 'openrouter'].some((p) => Boolean(getProviderKey(p)));
+  return CLOUD_PROVIDERS.some((p) => Boolean(getProviderKey(p)));
 }
 
 function estimateTokens(messages) {
@@ -203,7 +226,7 @@ export async function complete(
   const requestId = crypto.randomUUID();
   const now = Date.now();
   const estimatedInput = estimateTokens(messages);
-  const route = ['gemini', 'groq', 'openrouter'].filter((p) => {
+  const route = getProviderOrder().filter((p) => {
     if (!getProviderKey(p)) return false;
     return now >= (cooldownUntil.get(p) || 0);
   });

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   classifyRatioGroup,
+  countDecimalPlaces,
   dedupeDisplayMetrics,
   filterVerifiedMetrics,
   formatCompanyHeading,
@@ -10,6 +11,7 @@ import {
   isRatioVerified,
   isVerifiedMetric,
   normalizeRiskClassification,
+  parseNumericValue,
   periodSortKey,
   selectLatestPeriodMetrics,
   UNAVAILABLE_LABEL,
@@ -106,3 +108,60 @@ test('formatCompanyHeading trims trailing statement boilerplate', () => {
   );
   assert.equal(formatCompanyHeading('Infosys Limited'), 'Infosys Limited');
 });
+
+test('parseNumericValue parses currency prefixes, unit suffixes, Indian commas, and accounting parentheses', () => {
+  assert.equal(parseNumericValue('1,250.756 crore'), 1250.756);
+  assert.equal(parseNumericValue('Rs. 450'), 450);
+  assert.equal(parseNumericValue('INR 1,62,990.75'), 162990.75);
+  assert.equal(parseNumericValue('(Rs. 1,943.25)'), -1943.25);
+  assert.equal(parseNumericValue('INR (1,943) crore'), -1943);
+  assert.equal(parseNumericValue('16.41%'), 16.41);
+  assert.equal(parseNumericValue('2.5x'), 2.5);
+  assert.equal(parseNumericValue('Page 12 of 300'), null);
+  assert.equal(parseNumericValue('FY2025'), null);
+});
+
+test('formatMetricValue preserves 3+ decimal precision and accepts normalized verification status', () => {
+  assert.equal(countDecimalPlaces('1,250.756 crore'), 3);
+  assert.equal(countDecimalPlaces('64.125'), 3);
+  assert.equal(countDecimalPlaces('162,990'), 0);
+  const epsFormatted = formatMetricValue({
+    name: 'eps',
+    value: 64.125,
+    original_value: '64.125',
+    currency: 'INR',
+    unit: 'per share',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 1,
+    validation_status: 'normalized',
+  });
+  assert.equal(epsFormatted.includes('64.125'), true);
+  assert.equal(
+    isVerifiedMetric({
+      name: 'revenue',
+      value: 162990.756,
+      original_value: 'INR 1,62,990.756 crore',
+      currency: 'INR',
+      unit: 'crore',
+      period: 'FY2025',
+      reporting_scope: 'consolidated',
+      page: 1,
+      validation_status: 'normalized',
+    }),
+    true,
+  );
+  const revFormatted = formatMetricValue({
+    name: 'revenue',
+    value: 125.756,
+    original_value: '125.756 crore',
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 1,
+    validation_status: 'validated',
+  });
+  assert.equal(revFormatted.includes('125.756'), true);
+});
+

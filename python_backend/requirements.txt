@@ -1,0 +1,43 @@
+# MarketPulse Local Python Backend Dependencies (Windows / Linux)
+# Install core backend:  pip install -r requirements.txt
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+python-dotenv>=1.0.1,<2.0.0
+python-multipart>=0.0.12,<1.0.0
+pydantic>=2.9.0,<3.0.0
+httpx>=0.27.2,<1.0.0
+
+# LangGraph Orchestration
+langgraph>=0.2.50,<1.0.0
+langchain-core>=0.3.20,<1.0.0
+
+# PostgreSQL + pgvector
+psycopg[binary,pool]>=3.2.3,<4.0.0
+pgvector>=0.3.6,<1.0.0
+
+# Document Parsing (PDF, XLSX, CSV, DOCX)
+PyMuPDF>=1.24.13,<2.0.0
+pdfplumber>=0.11.4,<1.0.0
+openpyxl>=3.1.5,<4.0.0
+python-docx>=1.1.2,<2.0.0
+
+# Retrieval (Keyword BM25)
+rank-bm25>=0.2.2,<1.0.0
+
+# PDF Report Generation
+reportlab>=4.2.5,<5.0.0
+
+# Testing
+pytest>=8.3.0,<9.0.0
+
+# --- Optional Heavy Modules (install only if your laptop has RAM/GPU) ---
+# OCR for scanned PDFs (also requires Tesseract binary installed on Windows):
+# pytesseract>=0.3.13
+# Pillow>=11.0.0
+# Local Dense Embeddings (BGE-M3 / E5 / MiniLM):
+# sentence-transformers>=3.3.0
+# Alternative Table/Layout Parsers:
+# docling>=2.10.0
+# camelot-py[cv]>=0.11.0
+# Alternative Vector DB (only if NOT using pgvector):
+# chromadb>=0.5.20

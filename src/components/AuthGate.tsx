@@ -24,11 +24,11 @@ export function AuthGate({ mode }: AuthGateProps) {
   return (
     <div className="min-h-screen bg-canvas flex items-center justify-center p-6">
       <div className="w-full max-w-md rounded-lg bg-surface border border-line p-8 text-center">
-        <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-md bg-ink text-white text-lg font-bold">
+        <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-md bg-brand-mark-bg text-brand-mark-ink text-lg font-bold">
           M
         </div>
         <h1 className="text-2xl font-bold tracking-tight text-ink">
-          Market<span className="text-accent">Pulse</span>
+          Market<span className="text-brand-pulse">Pulse</span>
         </h1>
         <p className="mt-2 text-sm text-ink-secondary leading-relaxed">
           Sign in to access your research sessions, uploaded financial statements, comparisons, and generated reports.
@@ -44,7 +44,7 @@ export function AuthGate({ mode }: AuthGateProps) {
             {busy ? 'Opening sign-in…' : 'Continue with Google'}
           </button>
         ) : (
-          <p className="mt-6 rounded-md bg-warning-soft border border-amber-200 px-4 py-3 text-xs text-warning">
+          <p className="mt-6 rounded-md bg-warning-soft border border-warning-border px-4 py-3 text-xs text-warning">
             Authentication is not configured for this environment. Configure Firebase Auth to sign in.
           </p>
         )}

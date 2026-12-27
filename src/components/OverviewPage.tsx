@@ -28,6 +28,7 @@ import {
 } from '../lib/format.ts';
 import { BriefCard } from './BriefCard.tsx';
 import { AnalystReviewPanel } from './AnalystReviewPanel.tsx';
+import { useTheme } from '../lib/theme.tsx';
 
 interface OverviewPageProps {
   execution: ExecutionResult | null;
@@ -57,11 +58,12 @@ export function OverviewPage({
   onSelectExecution,
   onExecutionUpdated,
 }: OverviewPageProps) {
+  const { chartColors } = useTheme();
   if (!execution) {
     return (
       <div className="space-y-6">
         <section className="rounded-lg border border-line bg-surface p-8 sm:p-10 text-center space-y-4">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-md bg-accent-soft text-accent">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-md bg-accent-soft text-accent-text">
             <Upload className="h-5 w-5" />
           </div>
           <div className="max-w-lg mx-auto space-y-1.5">
@@ -99,7 +101,7 @@ export function OverviewPage({
                   <button
                     type="button"
                     onClick={() => onNavigate('workspace')}
-                    className="text-[12.5px] font-medium text-accent hover:underline cursor-pointer shrink-0"
+                    className="text-[12.5px] font-medium text-accent-text hover:underline cursor-pointer shrink-0"
                   >
                     Open
                   </button>
@@ -171,7 +173,7 @@ export function OverviewPage({
         <button
           type="button"
           onClick={() => onNavigate('reports')}
-          className="text-[12.5px] font-semibold text-accent hover:underline cursor-pointer"
+          className="text-[12.5px] font-semibold text-accent-text hover:underline cursor-pointer"
         >
           Open Full Report
         </button>
@@ -181,9 +183,16 @@ export function OverviewPage({
       <section aria-label="Headline financial metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {KPI_SPECS.map((spec) => {
           const metric = findKpi(spec);
+          const matchedKey = String(metric?.name || '').toLowerCase();
+          const cardLabel =
+            spec.key === 'ebitda' && matchedKey === 'ebit'
+              ? 'EBIT'
+              : spec.key === 'ebitda' && matchedKey === 'operating_profit'
+                ? 'Operating Profit'
+                : spec.label;
           return (
             <div key={spec.key} className="rounded-lg border border-line bg-surface p-4 flex flex-col justify-between gap-2">
-              <div className="text-[12px] font-medium text-ink-muted">{spec.label}</div>
+              <div className="text-[12px] font-medium text-ink-muted">{cardLabel}</div>
               <div
                 className={`text-[18px] font-semibold tracking-tight leading-snug ${
                   metric ? 'num text-ink' : 'text-[13.5px] font-medium text-ink-muted'
@@ -224,19 +233,22 @@ export function OverviewPage({
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                    <XAxis dataKey="period" tick={{ fill: '#64748B', fontSize: 12 }} axisLine={{ stroke: '#E2E8F0' }} tickLine={false} />
-                    <YAxis tick={{ fill: '#64748B', fontSize: 12 }} axisLine={false} tickLine={false} width={64} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartColors.grid} vertical={false} />
+                    <XAxis dataKey="period" tick={{ fill: chartColors.tick, fontSize: 12 }} axisLine={{ stroke: chartColors.axis }} tickLine={false} />
+                    <YAxis tick={{ fill: chartColors.tick, fontSize: 12 }} axisLine={false} tickLine={false} width={64} />
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#FFFFFF',
-                        borderColor: '#E2E8F0',
+                        backgroundColor: chartColors.tooltipBg,
+                        borderColor: chartColors.tooltipBorder,
+                        color: chartColors.tooltipText,
                         borderRadius: '6px',
                         fontSize: '12px',
                       }}
+                      labelStyle={{ color: chartColors.tooltipText, fontWeight: 600 }}
+                      itemStyle={{ color: chartColors.tooltipText }}
                     />
-                    <Bar dataKey="Revenue" fill="#1D4ED8" radius={[4, 4, 0, 0]} />
-                    <Bar dataKey="Net Profit" fill="#047857" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="Revenue" fill={chartColors.primary} radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="Net Profit" fill={chartColors.secondary} radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
@@ -255,7 +267,7 @@ export function OverviewPage({
               <button
                 type="button"
                 onClick={() => onNavigate('workspace')}
-                className="text-[12px] font-medium text-accent hover:underline cursor-pointer"
+                className="text-[12px] font-medium text-accent-text hover:underline cursor-pointer"
               >
                 Manage
               </button>
@@ -271,8 +283,8 @@ export function OverviewPage({
                       className="min-w-0 text-left cursor-pointer group"
                     >
                       <div
-                        className={`truncate text-[13px] font-medium group-hover:text-accent ${
-                          isActive ? 'text-accent' : 'text-ink'
+                        className={`truncate text-[13px] font-medium group-hover:text-accent-text ${
+                          isActive ? 'text-accent-text' : 'text-ink'
                         }`}
                       >
                         {item.filename}
@@ -284,7 +296,7 @@ export function OverviewPage({
                       </div>
                     </button>
                     {isActive && (
-                      <span className="text-[11px] font-semibold text-accent shrink-0">Active</span>
+                      <span className="text-[11px] font-semibold text-highlight-ink shrink-0">Active</span>
                     )}
                   </li>
                 );

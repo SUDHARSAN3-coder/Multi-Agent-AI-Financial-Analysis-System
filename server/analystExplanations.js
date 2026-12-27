@@ -3,6 +3,7 @@
 // Missing or conflicting evidence is explicitly stated; no facts, causes, or forecasts are invented.
 
 import { filterVerifiedMetrics } from './intelligenceEngine.js';
+import { resolveReportingPeriod } from './comparison.js';
 
 function fmtNum(val, currency = '', unit = '') {
   const n = Number(val);
@@ -77,9 +78,15 @@ function pickPrimaryMetrics(execution) {
   const scopes = [...new Set(metrics.map((m) => m.reporting_scope).filter((s) => s && s !== 'unknown'))];
   const primaryScope = scopes.includes('consolidated') ? 'consolidated' : (scopes[0] || 'unknown');
   const scoped = primaryScope === 'unknown' ? metrics : metrics.filter((m) => (m.reporting_scope || 'unknown') === primaryScope);
-  const periods = [...new Set(scoped.map((m) => m.period).filter(Boolean))].sort((a, b) => periodSortVal(a) - periodSortVal(b));
+  const canonLabel = (m) => {
+    const info = resolveReportingPeriod(m.raw_period || m.period || '', m.source_text || m.evidence || '');
+    return info.valid ? info.display_label : String(m.period || '').trim();
+  };
+  const periods = [...new Set(scoped.map(canonLabel).filter(Boolean))].sort((a, b) => periodSortVal(a) - periodSortVal(b));
   const latestPeriod = periods[periods.length - 1] || null;
-  const latestList = latestPeriod ? scoped.filter((m) => m.period === latestPeriod) : scoped;
+  const latestList = (latestPeriod ? scoped.filter((m) => canonLabel(m) === latestPeriod) : scoped)
+    .slice()
+    .sort((a, b) => (b.extraction_confidence || 0) - (a.extraction_confidence || 0));
   const byName = {};
   for (const m of latestList) {
     if (!byName[m.name]) byName[m.name] = m;
@@ -295,9 +302,15 @@ export function buildAllAnalystExplanations(execution, { yoy = null } = {}) {
   const debt = byName.total_debt;
 
   const headlineFacts = [rev, pat, ebitda, eps, assets, liab, debt, cash, ocf].filter(Boolean);
-  const latestRatio = (...names) =>
-    ratios.find((r) => names.includes(r.name) && (!latestPeriod || r.period === latestPeriod) && (primaryScope === 'unknown' || r.reporting_scope === primaryScope))
-    || ratios.find((r) => names.includes(r.name));
+  const latestRatio = (...names) => {
+    const matching = ratios.filter((r) => names.includes(r.name) && (primaryScope === 'unknown' || r.reporting_scope === primaryScope));
+    const exact = matching.find((r) => latestPeriod && r.period === latestPeriod);
+    if (exact) return exact;
+    const sorted = (matching.length ? matching : ratios.filter((r) => names.includes(r.name)))
+      .slice()
+      .sort((a, b) => periodSortVal(b.period) - periodSortVal(a.period));
+    return sorted[0] || undefined;
+  };
   const npm = latestRatio('net_profit_margin');
   const opm = latestRatio('operating_margin');
   const gm = latestRatio('gross_margin');

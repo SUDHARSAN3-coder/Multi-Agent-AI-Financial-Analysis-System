@@ -81,7 +81,7 @@ export function BriefCard({ explanation, fallbackHeadline }: BriefCardProps) {
 
       {evidenceItems.length > 0 && (
         <details className="pt-2 border-t border-line">
-          <summary className="text-[12.5px] font-medium text-accent cursor-pointer hover:underline">
+          <summary className="text-[12.5px] font-medium text-accent-text cursor-pointer hover:underline">
             View source evidence ({evidenceItems.length})
           </summary>
           <ul className="mt-2 space-y-1 text-[12px] text-ink-muted num list-disc pl-4">

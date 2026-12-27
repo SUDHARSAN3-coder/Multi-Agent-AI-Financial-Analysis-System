@@ -1,0 +1,1656 @@
+MASTER PROJECT DEVELOPMENT PROMPT
+
+Project Title: Multi-Agent Financial Research System
+
+1. Project Overview
+
+Develop a complete, functional, production-oriented Multi-Agent Financial Research System.
+
+The purpose of this project is to help finance students, MBA candidates and early-career financial analysts understand lengthy company annual reports, financial statements, 10-K filings and earnings transcripts.
+
+Manually extracting financial metrics, identifying risks, comparing companies and preparing financial research reports requires considerable time and financial knowledge.
+
+Build an intelligent multi-agent platform in which specialized AI agents collaborate to analyze financial documents, extract information, identify risks, compare companies, answer research questions and generate professional analyst-style PDF reports.
+
+The system must support:
+
+- Preloaded seed financial documents.
+- User-uploaded financial documents.
+- Automatic financial data extraction.
+- Financial risk and anomaly detection.
+- Multi-company financial comparisons.
+- Conversational financial research.
+- Source-grounded answers with exact citations.
+- Automated analyst-style PDF report generation.
+
+Critical requirement: Every financial value, observation, comparison and conclusion must be grounded in the available source documents. Never fabricate financial figures, references, evidence or unsupported conclusions.
+
+---
+
+2. Six Specialized AI Agents
+
+Implement the following six independent but interconnected agents.
+
+AGENT 1: DOCUMENT AGENT
+
+Responsibilities
+
+- Upload and manage financial documents.
+- Support PDF, DOCX, XLSX and CSV formats.
+- Parse document text and tables.
+- Extract document metadata.
+- Perform intelligent document chunking.
+- Generate embeddings.
+- Index document content in the vector database.
+- Make documents searchable for other agents.
+
+Important requirements
+
+1. Preserve the original document.
+2. Preserve page numbers and section headings.
+3. Extract tables separately from normal text.
+4. Preserve table row and column relationships.
+5. Maintain company name, financial year and reporting period.
+6. Identify standalone and consolidated financial statements.
+7. Preserve currency and units.
+8. Store source document IDs and page references.
+9. Avoid losing numerical values during parsing and chunking.
+
+Retrieval indexing
+
+Implement:
+
+- Semantic search using embeddings.
+- BM25 keyword retrieval.
+- Hybrid search combining semantic and keyword results.
+- Reciprocal Rank Fusion (RRF).
+- Cross-encoder reranking.
+
+Use the same retrieval infrastructure for all agents that require document evidence.
+
+---
+
+AGENT 2: EXTRACTION AGENT
+
+Responsibilities
+
+Automatically extract important financial information whenever a document is successfully processed.
+
+Financial parameters to extract
+
+Income Statement
+
+- Revenue.
+- Operating revenue.
+- Gross profit.
+- Operating expenses.
+- EBITDA.
+- EBIT.
+- Net profit.
+- Earnings per share.
+
+Balance Sheet
+
+- Total assets.
+- Current assets.
+- Non-current assets.
+- Total liabilities.
+- Current liabilities.
+- Long-term debt.
+- Shareholders' equity.
+
+Cash Flow Statement
+
+- Operating cash flow.
+- Investing cash flow.
+- Financing cash flow.
+- Capital expenditure.
+- Free cash flow.
+
+Financial Ratios
+
+- Current ratio.
+- Quick ratio.
+- Debt-to-equity ratio.
+- Gross profit margin.
+- Operating profit margin.
+- Net profit margin.
+- Return on assets.
+- Return on equity.
+
+Financial Trends
+
+- Revenue growth.
+- Profit growth.
+- Margin trends.
+- Debt trends.
+- Cash flow trends.
+
+Extraction methodology
+
+1. Receive the indexed document from the Document Agent.
+2. Identify the required financial parameters.
+3. Retrieve relevant evidence using hybrid search.
+4. Apply RRF to combine search results.
+5. Apply reranking to identify the most relevant evidence.
+6. Extract values from the original text or structured tables.
+7. Validate extracted values.
+8. Store verified results in the structured financial database.
+9. Maintain references to original source documents.
+
+Critical extraction requirements
+
+- Never confuse revenue with net profit.
+- Never confuse consolidated and standalone figures.
+- Never mix financial years.
+- Never silently change currencies or units.
+- Preserve negative values and parentheses.
+- Handle missing values correctly.
+- Avoid duplicate financial records.
+- Store raw and normalized values separately when necessary.
+- Preserve evidence for every extracted value.
+
+Query-based extraction
+
+When the Research Agent requests a financial parameter that is not already available in the structured database:
+
+1. Identify the missing parameter.
+2. Search the indexed documents.
+3. Retrieve relevant evidence.
+4. Extract the requested value.
+5. Validate it against the source.
+6. Store the result.
+7. Return the verified result with citations.
+
+Both automatic and query-triggered extraction must use the same core retrieval, extraction and validation pipeline.
+
+---
+
+AGENT 3: RED FLAG AGENT
+
+Responsibilities
+
+Automatically analyze extracted financial information and identify potential financial risks.
+
+Risk indicators
+
+- Declining revenue.
+- Increasing debt.
+- Falling profit margins.
+- Negative operating cash flow.
+- Declining profitability.
+- Unusual financial movements.
+- Significant changes in financial ratios.
+- Auditor qualifications.
+- Going-concern warnings.
+- Unusual financial patterns.
+
+Processing workflow
+
+1. Receive validated financial data.
+2. Analyze historical financial performance.
+3. Calculate relevant financial changes and ratios.
+4. Identify unusual patterns.
+5. Classify potential risks.
+6. Retrieve supporting source evidence.
+7. Validate the findings.
+8. Store risk findings in the risk database.
+
+Output requirements
+
+Each identified risk should contain:
+
+- Risk title.
+- Risk category.
+- Description.
+- Severity level.
+- Supporting financial values.
+- Relevant financial year.
+- Source document.
+- Page number.
+- Supporting evidence.
+- Explanation of why it was flagged.
+
+Do not classify a company as financially unhealthy based on a single metric without sufficient evidence.
+
+Clearly distinguish detected facts from analytical interpretations.
+
+---
+
+AGENT 4: COMPARISON AGENT
+
+Responsibilities
+
+Compare multiple companies using extracted and validated financial information.
+
+Comparison capabilities
+
+- Revenue comparison.
+- Net profit comparison.
+- EBITDA comparison.
+- Debt comparison.
+- Asset comparison.
+- Cash flow comparison.
+- Financial ratio comparison.
+- Revenue growth comparison.
+- Profitability comparison.
+- Historical financial performance.
+- Peer benchmarking.
+
+Processing workflow
+
+1. Receive the requested companies and financial parameters.
+2. Retrieve verified financial values from the structured database.
+3. Check reporting periods and statement types.
+4. Normalize units and currencies only when reliable conversion information is available.
+5. Compare corresponding financial metrics.
+6. Calculate differences and growth rates using deterministic calculations.
+7. Generate comparison results.
+8. Preserve source evidence for every compared value.
+
+Output
+
+Provide:
+
+- Side-by-side comparison tables.
+- Financial performance differences.
+- Historical trends.
+- Strengths and weaknesses supported by evidence.
+- Relevant charts.
+- Source citations.
+
+Never compare incompatible financial periods or different statement types without clearly identifying the difference.
+
+---
+
+AGENT 5: RESEARCH AGENT
+
+Responsibilities
+
+Act as the primary conversational financial research agent.
+
+Users should be able to ask simple or complex multi-part financial questions.
+
+Examples:
+
+- What is Apple's revenue in 2024?
+- Compare Apple's revenue growth with Microsoft.
+- What are the major financial risks of Tata Motors?
+- Explain the company's profitability over five years.
+- Compare debt and cash flow across three companies.
+- Why did the company's operating margin decline?
+- Summarize the company's financial performance.
+
+Research workflow
+
+1. Receive the user's question.
+2. Understand the intent.
+3. Break complex questions into smaller research tasks.
+4. Identify companies, financial parameters and reporting periods.
+5. Determine which agents are required.
+6. Retrieve relevant information from the structured database and indexed documents.
+7. Request missing information from the Extraction Agent.
+8. Request risk analysis from the Red Flag Agent when necessary.
+9. Request company benchmarking from the Comparison Agent when necessary.
+10. Combine the results.
+11. Verify the supporting evidence.
+12. Generate a structured response with exact citations.
+
+Retrieval architecture
+
+Use:
+
+Query Understanding
+→ Metadata Filtering
+→ BM25 Search
+→ Semantic Search
+→ Hybrid Fusion using RRF
+→ Cross-Encoder Reranking
+→ Evidence Retrieval
+→ Extraction or Analysis
+→ Evidence Validation
+→ Final Response.
+
+Citation requirements
+
+Every factual financial claim must have appropriate source references.
+
+Citations should include:
+
+- Company name.
+- Document name.
+- Financial year.
+- Page number.
+- Relevant section or table.
+- Supporting evidence.
+
+Never generate unsupported financial facts.
+
+If the required information is unavailable, explicitly inform the user instead of guessing.
+
+---
+
+AGENT 6: REPORT AGENT
+
+Responsibilities
+
+Generate professional analyst-style financial research reports in downloadable PDF format.
+
+The Report Agent should collect verified outputs from the other agents.
+
+Required report structure
+
+1. Cover Page
+
+- Report title.
+- Company name.
+- Reporting period.
+- Report generation date.
+
+2. Executive Summary
+
+- Overall financial performance.
+- Important observations.
+- Major financial developments.
+
+3. Key Financials
+
+- Revenue.
+- Profit.
+- EBITDA.
+- Assets.
+- Liabilities.
+- Cash flow.
+- Financial ratios.
+
+4. Financial Performance Analysis
+
+- Historical trends.
+- Revenue growth.
+- Profitability.
+- Cash flow analysis.
+- Financial ratio interpretation.
+
+5. Red Flags and Risk Analysis
+
+- Identified risks.
+- Severity.
+- Supporting evidence.
+- Relevant financial values.
+- Source citations.
+
+6. Company Comparison
+
+- Side-by-side financial comparison.
+- Benchmarking.
+- Performance differences.
+- Charts and tables.
+
+7. Outlook
+
+- Evidence-based observations about financial trends.
+- Relevant risks and uncertainties.
+
+Do not invent future forecasts or predictions. Only provide outlook statements that are supported by available evidence, and clearly distinguish interpretation from reported facts.
+
+8. Sources and References
+
+- Document names.
+- Reporting periods.
+- Page numbers.
+- Source citations.
+
+PDF requirements
+
+- Professional financial research report design.
+- Consistent formatting.
+- Proper headings and tables.
+- Financial charts.
+- Page numbering.
+- Source references.
+- Readable typography.
+- Downloadable PDF output.
+
+---
+
+3. SYSTEM MODULES
+
+Implement the following six main modules.
+
+Module 1: Research Workspace and Session Management
+
+Features:
+
+- User registration and authentication.
+- Create research sessions.
+- Name and manage research sessions.
+- Upload company documents.
+- View previously uploaded documents.
+- Maintain session history.
+- Associate documents and research results with sessions.
+
+Module 2: Financial Document Ingestion and Parsing
+
+Features:
+
+- Multiple document uploads.
+- Document format detection.
+- Text extraction.
+- Table extraction.
+- Metadata extraction.
+- Document validation.
+- Document processing status.
+- Error handling.
+
+Module 3: Embedding Generation and Vector Database
+
+Features:
+
+- Text chunking.
+- Table-aware indexing.
+- Embedding generation.
+- Vector storage.
+- BM25 keyword indexing.
+- Semantic search.
+- Hybrid retrieval.
+- RRF.
+- Cross-encoder reranking.
+
+Module 4: Multi-Agent Orchestration Layer
+
+Coordinate the six agents.
+
+On document upload, the automatic workflow should be:
+
+Document Agent
+→ Extraction Agent
+→ Red Flag Agent
+→ Store validated results.
+
+The Comparison Agent and Research Agent should be activated when relevant user requests arrive.
+
+The Report Agent should collect the required validated results and generate reports.
+
+Implement:
+
+- Agent communication.
+- Task routing.
+- Execution tracking.
+- Error handling.
+- Retry mechanisms.
+- Agent status monitoring.
+- Workflow logging.
+- Duplicate task prevention.
+
+Avoid unnecessary repeated extraction and retrieval.
+
+Module 5: Financial Query and Conversational Research Interface
+
+Build a conversational interface where users can:
+
+- Ask financial questions.
+- Ask multi-part questions.
+- Compare companies.
+- Request risk analysis.
+- Request financial summaries.
+- View charts and tables.
+- View citations.
+- Generate PDF reports.
+
+The interface should communicate with the Research Agent through backend APIs.
+
+Module 6: Research Report Generation and PDF Export
+
+Features:
+
+- Generate complete financial research reports.
+- Collect results from relevant agents.
+- Include charts and tables.
+- Include source citations.
+- Export to PDF.
+- Download reports.
+- Maintain report history.
+
+---
+
+4. DATABASE ARCHITECTURE
+
+Design a reliable database architecture.
+
+Use PostgreSQL/Supabase where appropriate.
+
+Separate the following logical storage components:
+
+A. Original Document Storage
+
+Store:
+
+- Original uploaded files.
+- Seed financial documents.
+- File metadata.
+- Document ownership.
+- Research session association.
+
+B. Vector Database
+
+Store:
+
+- Text embeddings.
+- Document chunks.
+- Chunk metadata.
+- Document IDs.
+- Page references.
+- Section information.
+
+Use pgvector if using Supabase PostgreSQL.
+
+C. BM25 Search Index
+
+Implement keyword retrieval using PostgreSQL Full-Text Search or another suitable BM25 implementation.
+
+A separate database product is not mandatory.
+
+D. Structured Financial Database
+
+Store:
+
+- Company information.
+- Financial metrics.
+- Financial ratios.
+- Financial years.
+- Reporting periods.
+- Currency.
+- Units.
+- Statement types.
+- Source document IDs.
+- Page numbers.
+- Table and row references.
+- Extraction status.
+- Validation status.
+
+E. Risk Database
+
+Store:
+
+- Risk category.
+- Risk description.
+- Severity.
+- Supporting financial values.
+- Source evidence.
+- Financial year.
+- Validation status.
+
+F. Research and Report Database
+
+Store:
+
+- Research sessions.
+- User questions.
+- Agent execution history.
+- Research responses.
+- Citations.
+- Generated reports.
+- PDF file references.
+
+Ensure appropriate foreign keys, indexes, constraints and access controls.
+
+---
+
+5. SEED FINANCIAL DOCUMENTS
+
+The system must come preloaded with 3–4 real company financial documents.
+
+Use genuine company annual reports or equivalent financial filings.
+
+Suggested companies:
+
+- Apple.
+- Microsoft.
+- Tata Motors.
+- Reliance Industries.
+
+Prefer documents covering multiple financial years where available.
+
+Seed documents must pass through exactly the same ingestion, extraction, validation and risk-analysis pipelines as user-uploaded documents.
+
+The system should be immediately usable without requiring the user to upload a document.
+
+---
+
+6. STRICT SOURCE GROUNDING
+
+This is one of the most important requirements.
+
+The system must never fabricate:
+
+- Financial figures.
+- Financial ratios.
+- Company information.
+- Reporting periods.
+- Source citations.
+- Page numbers.
+- Auditor observations.
+- Risk findings.
+
+Every extracted value must be traceable to its original source.
+
+Every research answer must distinguish:
+
+1. Facts directly reported in documents.
+2. Calculations derived from reported values.
+3. Analytical interpretations supported by evidence.
+
+If evidence is insufficient, return an explicit unavailable or insufficient-evidence response.
+
+Use deterministic Python calculations for financial arithmetic rather than relying on LLM-generated calculations.
+
+---
+
+7. FRONTEND REQUIREMENTS
+
+Build a modern, professional financial research dashboard.
+
+Main pages
+
+1. Login and Registration.
+2. Dashboard.
+3. Research Workspace.
+4. Document Library.
+5. Document Upload.
+6. Financial Analysis.
+7. Red Flag Analysis.
+8. Company Comparison.
+9. Conversational Research Interface.
+10. Report Library.
+11. Settings and Profile.
+
+Dashboard
+
+Display:
+
+- Total companies.
+- Uploaded documents.
+- Processed documents.
+- Extracted financial metrics.
+- Identified risks.
+- Recent research sessions.
+- Generated reports.
+
+Research Workspace
+
+Provide:
+
+- Company selection.
+- Document selection.
+- Research session management.
+- Conversational question interface.
+- Financial charts.
+- Comparison tables.
+- Source citations.
+- PDF report generation.
+
+UI requirements
+
+- Clean professional financial dashboard.
+- Responsive design.
+- Easy navigation.
+- Loading indicators.
+- Processing status.
+- Error messages.
+- Clear source references.
+- Consistent design system.
+
+---
+
+8. RECOMMENDED TECHNOLOGY STACK
+
+Prefer free and open-source technologies wherever practical.
+
+Backend:
+
+- Python.
+- FastAPI.
+
+Frontend:
+
+- React.
+- TypeScript.
+- Tailwind CSS.
+
+Database:
+
+- Supabase PostgreSQL.
+- pgvector.
+
+Document Processing:
+
+- PyMuPDF.
+- pdfplumber.
+- Docling.
+- python-docx.
+- openpyxl.
+
+Retrieval:
+
+- Sentence Transformers.
+- BM25.
+- Reciprocal Rank Fusion.
+- Cross-Encoder Reranking.
+
+Calculations:
+
+- Python.
+- Pandas.
+- NumPy.
+
+Charts:
+
+- Recharts.
+
+PDF Generation:
+
+- ReportLab or another suitable PDF generation library.
+
+LLM:
+
+- Support configurable LLM providers.
+- Allow local models where practical.
+- Keep API keys in secure environment variables.
+- Never expose API keys in frontend code.
+
+These are recommended technologies, not mandatory restrictions. Choose alternatives when they provide better reliability or compatibility.
+
+---
+
+9. MILESTONE IMPLEMENTATION PLAN
+
+Follow the original eight-week implementation plan.
+
+MILESTONE 1 — WEEK 1–2
+
+1. Study financial document structures.
+2. Finalize system architecture.
+3. Design agent responsibilities and data models.
+4. Develop research workspace and session management.
+5. Build Document Agent.
+6. Implement document upload, parsing, chunking and indexing.
+7. Add 3–4 preloaded seed company documents.
+
+MILESTONE 2 — WEEK 3–4
+
+1. Build Extraction Agent.
+2. Implement automatic financial metric extraction.
+3. Build Red Flag Agent.
+4. Implement multi-agent orchestration.
+5. Connect Document, Extraction and Red Flag Agents.
+6. Test extraction accuracy and source faithfulness.
+
+MILESTONE 3 — WEEK 5–6
+
+1. Build Research Agent.
+2. Implement multi-part financial question handling.
+3. Build Comparison Agent.
+4. Implement company benchmarking.
+5. Develop conversational research interface.
+6. Begin Report Agent development.
+7. Implement Executive Summary and Key Financials sections.
+
+MILESTONE 4 — WEEK 7–8
+
+1. Complete Report Agent.
+2. Generate analyst-style PDF reports.
+3. Conduct end-to-end testing.
+4. Validate citations and financial extraction.
+5. Optimize retrieval and agent orchestration.
+6. Prepare technical documentation.
+7. Prepare project report and final demonstration.
+
+---
+
+10. TESTING AND VALIDATION
+
+Create test cases for every agent.
+
+Document Agent
+
+- Test different PDF formats.
+- Test scanned documents.
+- Test tables.
+- Test metadata extraction.
+- Test page reference preservation.
+
+Extraction Agent
+
+- Verify extracted financial values against original documents.
+- Test negative values.
+- Test missing values.
+- Test consolidated versus standalone figures.
+- Test different financial years.
+- Test tables and numerical content.
+
+Red Flag Agent
+
+- Test increasing debt.
+- Test falling margins.
+- Test declining revenue.
+- Test negative cash flow.
+- Test auditor qualifications.
+
+Comparison Agent
+
+- Test comparisons across companies.
+- Test mismatched reporting periods.
+- Test currency and unit differences.
+- Test missing financial parameters.
+
+Research Agent
+
+- Test simple questions.
+- Test multi-part questions.
+- Test questions requiring multiple agents.
+- Test exact source citations.
+- Test unavailable information.
+- Test unsupported questions.
+
+Report Agent
+
+- Verify report completeness.
+- Verify numerical accuracy.
+- Verify citations.
+- Verify charts and tables.
+- Verify PDF formatting.
+
+---
+
+11. IMPORTANT DEVELOPMENT INSTRUCTIONS
+
+Before modifying or building anything:
+
+1. Inspect the complete existing project.
+2. Understand the existing frontend, backend, APIs and database.
+3. Identify which agents and modules are already implemented.
+4. Identify incomplete features.
+5. Identify bugs and architectural problems.
+6. Check existing database schemas and relationships.
+7. Check document extraction and evidence retrieval accuracy.
+
+Do not unnecessarily recreate features that are already working.
+
+Do not remove existing working functionality.
+
+Implement missing components and repair existing components.
+
+Do not use mock responses or hardcoded financial values as actual production results.
+
+Seed documents may be used for demonstration, but their results must come from actual document processing.
+
+Keep the architecture modular so that each agent can be developed, tested and maintained independently.
+
+Use clear API contracts between agents.
+
+Implement proper logging, error handling and validation.
+
+Keep all API keys and database credentials secure.
+
+---
+
+12. FINAL EXPECTED DELIVERABLE
+
+Deliver a fully functional Multi-Agent Financial Research System containing:
+
+1. Document Agent.
+2. Extraction Agent.
+3. Red Flag Agent.
+4. Comparison Agent.
+5. Research Agent.
+6. Report Agent.
+7. Research Workspace and Session Management.
+8. Document Ingestion and Parsing.
+9. Hybrid Search and Reranking.
+10. Vector Database and Structured Financial Database.
+11. Multi-Agent Orchestration.
+12. Conversational Research Interface.
+13. Financial Charts and Comparison Tables.
+14. Analyst-Style PDF Report Generation.
+15. Three to four preloaded seed company documents.
+16. Complete testing and validation.
+17. Technical documentation.
+
+FINAL SUCCESS CRITERIA
+
+The project is considered complete only when a user can:
+
+1. Open the application and immediately access preloaded company documents.
+2. Upload additional financial documents.
+3. Have the system automatically process and analyze uploaded documents.
+4. View extracted financial metrics.
+5. View automatically detected financial risks.
+6. Compare multiple companies.
+7. Ask complex financial research questions.
+8. Receive step-by-step answers with exact source citations.
+9. Generate complete analyst-style financial research reports.
+10. Download the reports as PDF files.
+
+Most importantly, all agents must work together as one integrated financial research platform, with strict source grounding, accurate numerical extraction, reliable evidence retrieval and consistent data validation.
+
+Do not stop after creating the frontend or basic agent demonstrations. Complete the backend, database, agent workflows, integrations, testing and report generation.
+
+================================================================================
+13. MANDATORY DOCUMENT AGENT DATA-INTEGRITY AND RETRIEVAL ENHANCEMENTS
+================================================================================
+
+This section extends and clarifies the Document Agent, Extraction Agent,
+retrieval architecture, database architecture and testing requirements above.
+These requirements are mandatory. They must be implemented without removing
+existing working functionality.
+
+13.1 Core design principle
+
+Preserve the source document faithfully before attempting AI interpretation.
+
+The system must maintain a clear separation between:
+
+A. Original source files.
+B. Parsed source content (text, tables, layout and page coordinates).
+C. Searchable chunks and embeddings.
+D. Extracted financial observations.
+E. Validated, authoritative financial records.
+F. AI-generated analysis and interpretations.
+
+Never treat a vector embedding as the original text or as an authoritative
+financial value. Embeddings are search representations only. The original
+text, table cells, raw numeric strings and evidence references must remain
+available independently.
+
+13.2 Document classification and parsing strategy
+
+Before parsing, classify each uploaded document and relevant pages where
+possible:
+
+- Digitally generated PDF with selectable text.
+- Scanned/image-only PDF.
+- PDF containing both text and scanned pages.
+- Financial statement with structured tables.
+- Narrative report or notes.
+- DOCX, XLSX or CSV.
+
+Choose the parsing method based on the document/page type rather than forcing
+every document through one parser.
+
+Evaluate and use appropriate tools where useful:
+
+- PyMuPDF for PDF text, page information, images and layout coordinates.
+- pdfplumber for text and table extraction.
+- Docling for document layout, reading order and table structure.
+- Camelot for suitable digitally generated PDFs with extractable tables.
+- PaddleOCR or Tesseract for scanned pages and image-based text.
+
+Do not run every parser on every document without reason. Use a configurable
+parser-selection strategy and retain parser provenance.
+
+For every parsed page or extracted element, preserve where available:
+
+- document_id and page_number;
+- section heading and subsection;
+- element type (paragraph, heading, table, row, cell, footnote, image);
+- table_id, row_index and column_index;
+- bounding box or source coordinates;
+- parser name and parser version;
+- OCR confidence or extraction confidence;
+- original text exactly as extracted.
+
+Keep the original uploaded file immutable. Parsing or normalization must never
+overwrite the source document.
+
+13.3 Table reconstruction requirements
+
+Financial tables must be parsed separately from ordinary narrative text.
+
+Reconstruct and preserve:
+
+- table title and statement type;
+- all row labels and nested/indented row labels;
+- column headers and multi-level headers;
+- financial-year and reporting-period labels;
+- units and currency stated in table headings or footnotes;
+- column-to-value relationships;
+- negative numbers and parentheses;
+- decimal separators and thousands separators;
+- em dashes, hyphens, blanks and other missing-value indicators;
+- footnotes and explanatory notes;
+- standalone versus consolidated context.
+
+Do not flatten a table into an unlabelled sequence of numbers.
+
+For example, the source table:
+
+Metric                 FY2023    FY2024    FY2025
+Revenue                 100.25    125.75    150.50
+
+must retain the mapping between each value and its financial year. A parser
+output such as "Revenue 100.25 125.75 150.50" is not sufficient unless the
+column headers and their associations are preserved elsewhere in the
+structured representation.
+
+Represent tables in an intermediate structured format before chunking. Each
+cell should retain its row label, column header, raw cell text and source
+location. If the parser cannot confidently reconstruct the table, mark it for
+review rather than inventing row/column relationships.
+
+13.4 Decimal-safe numeric handling
+
+Never use embeddings, approximate similarity or an LLM-generated number as
+the authoritative numeric representation.
+
+For each extracted financial value, preserve at least:
+
+- raw_value_text: exact numeric text from the parsed source;
+- normalized_value: exact decimal representation after controlled parsing;
+- currency;
+- unit;
+- scale_factor, if a conversion is applied;
+- original_unit and normalized_unit, if conversion is applied;
+- sign and negative-value interpretation;
+- source page and evidence text;
+- parsing and normalization status.
+
+Use Python Decimal for financial parsing and calculations. Do not convert
+financial values through binary float or int during extraction, normalization,
+validation or persistence. In PostgreSQL, use NUMERIC/DECIMAL columns for
+authoritative financial values.
+
+Do not blindly remove commas, periods, parentheses, currency symbols or
+minus signs. Numeric parsing must be locale-aware and must distinguish
+examples such as:
+
+- 1,250.75
+- 1.250,75
+- (125.75)
+- -125.75
+- 125.75
+- 12575
+
+If the source format is ambiguous, retain the raw string and mark the
+observation as requiring review. Never silently guess where a decimal point
+belongs.
+
+Store raw and normalized values separately. Every unit or currency conversion
+must be explicit, deterministic, recorded and reproducible. Do not apply a
+conversion twice.
+
+13.5 One observation per metric and reporting period
+
+Do not store multiple years' values in an unlabeled list, array or single
+financial-value field.
+
+The canonical structured financial model must use one row per company,
+document, metric, reporting period and statement context.
+
+For example, store:
+
+company=ABC, metric=REVENUE, period=FY2023, value=100.25
+company=ABC, metric=REVENUE, period=FY2024, value=125.75
+company=ABC, metric=REVENUE, period=FY2025, value=150.50
+
+Each observation must independently preserve:
+
+- company_id;
+- document_id;
+- metric_code (stable canonical identifier);
+- metric_label (original wording from the source);
+- financial_year;
+- period_start and period_end where available;
+- period_type (annual, quarterly, half-yearly, etc.);
+- statement_type (standalone or consolidated);
+- value_raw_text;
+- value_numeric using NUMERIC/DECIMAL;
+- currency and unit;
+- scale factor and conversion details where applicable;
+- source page, section, table, row and column references;
+- evidence text or a stable evidence reference;
+- extraction model/provider and prompt/version where appropriate;
+- validation status and review reason;
+- created_at and updated_at.
+
+Use foreign keys and suitable uniqueness constraints to prevent duplicate
+observations. The uniqueness rule must account for company, source document,
+metric, reporting period and statement context; do not merge records merely
+because their metric labels look similar.
+
+Do not combine FY2023, FY2024 and FY2025 into one list unless every value is
+explicitly keyed to its period and the canonical database still stores
+individual observations.
+
+13.6 Metric labels, aliases and canonical mapping
+
+Preserve the exact source label. Also map it to a canonical metric_code when
+the mapping is justified.
+
+Example:
+
+metric_label = "Revenue from operations"
+metric_code  = "REVENUE_FROM_OPERATIONS"
+
+Aliases may help retrieval, but do not assume similar-sounding accounting
+terms are interchangeable. Keep a controlled metric dictionary with
+definitions, permitted aliases, statement type and mapping confidence.
+Ambiguous mappings must be reviewed.
+
+Do not discard keywords, row labels, table titles, section headings, notes or
+footnotes during parsing, chunking or embedding preparation.
+
+13.7 Table-aware and context-preserving chunking
+
+Do not rely only on fixed character-count chunking for financial tables.
+
+Create separate chunk strategies for:
+
+A. Narrative chunks:
+   Preserve paragraph boundaries, headings, section context and page
+   references. Use configurable size and overlap, and avoid splitting a
+   sentence or important definition where possible.
+
+B. Table chunks:
+   Keep table title, statement type, column headers, row labels, units,
+   currency, reporting periods and relevant footnotes together. If a table
+   must be split, repeat the table title, headers, units and period context
+   in every child chunk.
+
+C. Financial-observation chunks:
+   Create a searchable representation for an individual metric-period
+   observation, including the metric label, canonical code, value as text,
+   year/period, unit, currency, statement type, company and source reference.
+
+D. Evidence chunks:
+   Preserve the exact source passage or table row needed to verify an
+   extracted value. Keep a stable link to the original page/table/cell.
+
+Every chunk must have a stable chunk_id and document_id. Store page range,
+section, chunk type, table_id where applicable, company, reporting period,
+statement type, currency and unit as metadata when known.
+
+Do not detach a value from its year, row label, unit or currency. Do not
+combine unrelated tables or financial periods into one chunk.
+
+13.8 Embedding generation requirements
+
+Use a configurable embedding model. Evaluate candidate models such as BGE-M3,
+multilingual E5 or a lightweight Sentence Transformers model against a
+representative MarketPulse evaluation set before selecting a production model.
+
+Requirements:
+
+- Embed meaningful, context-preserving chunks, not isolated numbers.
+- Include useful headings, table titles, row labels, period labels and units
+  in the text supplied for embedding.
+- Preserve the original chunk text separately from its embedding.
+- Record embedding model name, model version, dimensions and preprocessing
+  version.
+- Re-embed documents when the embedding model or preprocessing version
+  changes; do not mix incompatible vector dimensions in one collection.
+- Make ingestion idempotent so reprocessing does not create duplicate chunks.
+- Do not use vector distance as proof that a numeric value is correct.
+- Do not attempt to recover exact financial values from embedding coordinates.
+
+Example searchable chunk text:
+
+Company: ABC Limited
+Statement: Statement of Profit and Loss
+Metric: Revenue from operations
+Financial period: FY2025
+Value as reported: 150.50
+Currency: INR
+Unit: crore
+Source: Annual report, page 45, table 3
+
+The exact financial value must also be stored as a structured observation in
+the relational database.
+
+13.9 Vector storage and metadata
+
+Use one clearly defined vector-storage strategy:
+
+- Prefer pgvector when using PostgreSQL/Supabase and a unified database
+  architecture is desired; OR
+- Use ChromaDB when the existing project already relies on it or a separate
+  vector service is intentionally required.
+
+Do not introduce both pgvector and ChromaDB by default. If both are retained,
+document the distinct purpose, synchronization process and source of truth.
+
+Vector records should include:
+
+- chunk_id;
+- document_id;
+- company_id;
+- chunk_type;
+- page_start and page_end;
+- section;
+- table_id when applicable;
+- metric_code and metric_label when applicable;
+- financial_year and period_type when applicable;
+- statement_type;
+- currency and unit when known;
+- embedding model/version.
+
+Keep source text and metadata retrievable. PostgreSQL remains the authoritative
+store for financial observations; the vector store is a retrieval index.
+
+13.10 Hybrid retrieval requirements
+
+Implement keyword and semantic retrieval as complementary methods.
+
+Keyword retrieval options:
+- PostgreSQL Full-Text Search (tsvector/tsquery and ranking);
+- a BM25 implementation such as rank_bm25 or another suitable search engine.
+
+Semantic retrieval:
+- embedding-based vector similarity using pgvector or ChromaDB.
+
+Combine result rankings with Reciprocal Rank Fusion (RRF). Apply metadata
+filters before or during retrieval where appropriate, including company,
+document, year, period, statement type and chunk type. Use a cross-encoder
+reranker only when it improves measured retrieval quality.
+
+Important:
+- BM25 and PostgreSQL FTS are keyword-search options; they are not two
+  separate databases that must both be installed.
+- Semantic search finds conceptually related passages, not necessarily
+  numerically correct values.
+- Exact numeric questions must be answered from validated structured records
+  and source evidence, not from vector similarity alone.
+- Preserve retrieval scores and result provenance for debugging.
+
+13.11 Validation gates and data lineage
+
+Before a financial observation is marked verified or written to the
+authoritative financial table, validate:
+
+- metric identity and source label;
+- financial year and reporting period;
+- standalone/consolidated statement context;
+- raw numeric text and normalized decimal value;
+- currency and unit;
+- sign, parentheses and scale;
+- source page/table/row/column;
+- evidence text against the parsed source;
+- duplicate observation status.
+
+Maintain data lineage across these stages:
+
+Original PDF
+-> Parsed page/table/cell
+-> Raw extracted text
+-> LLM/extractor output
+-> Normalized observation
+-> Validation result
+-> PostgreSQL record
+-> API response
+-> Dashboard display.
+
+Log the value and its type at each stage in a privacy-conscious manner.
+When a mismatch occurs, identify the first stage where the value changed.
+Never silently repair data. Send ambiguous or failed records to a review
+queue while retaining their raw evidence.
+
+13.12 Required Document Agent tests
+
+Create a labelled evaluation set containing representative annual reports,
+including digitally generated PDFs, scanned PDFs, multi-level financial
+tables, different number formats and multiple financial years.
+
+Measure at minimum:
+
+- text extraction accuracy;
+- table structure reconstruction accuracy;
+- row/column association accuracy;
+- decimal preservation rate;
+- negative-value preservation rate;
+- financial-year mapping accuracy;
+- currency/unit preservation rate;
+- page and evidence traceability;
+- chunk context completeness;
+- retrieval Recall@K and Precision@K;
+- duplicate-ingestion rate;
+- extraction accuracy against manually verified ground truth.
+
+Include regression tests for:
+- 125.75 remaining 125.75 at every stage;
+- (125.75) retaining its negative meaning;
+- FY2023/FY2024/FY2025 remaining separately associated with their values;
+- values not being detached from table headers;
+- crore/lakh/million units not being silently mixed;
+- missing values not being converted to zero;
+- repeated ingestion not creating duplicate observations.
+
+Do not claim improved accuracy without reporting measured test results.
+
+================================================================================
+14. LANGGRAPH MULTI-AGENT ORCHESTRATION
+================================================================================
+
+Use LangGraph as the workflow orchestration framework for the six agents.
+Do not implement the multi-agent workflow as a loose collection of unrelated
+API calls or a single long LLM prompt.
+
+Use LangGraph StateGraph with a typed shared state (TypedDict or Pydantic
+models), explicit nodes, edges, conditional routing, bounded retries,
+checkpointing and traceable execution.
+
+The six specialized agents remain separate logical components. LangGraph
+coordinates their execution and passes validated state between them.
+
+14.1 Shared workflow state
+
+Define a typed state model containing fields as appropriate:
+
+- user_id and research_session_id;
+- request_id and workflow_run_id;
+- document_id and company_id;
+- uploaded file references;
+- document classification;
+- parsed pages, tables and structured elements;
+- parsing warnings and confidence;
+- chunks and chunk IDs;
+- embedding/indexing status;
+- retrieval query and retrieved evidence;
+- extracted observations;
+- validation results and review items;
+- risk findings;
+- comparison inputs and results;
+- research plan and research response;
+- report request and generated report reference;
+- current agent/node;
+- retry counts;
+- errors and warnings;
+- final status and audit metadata.
+
+Pass references and bounded state data where possible rather than repeatedly
+copying entire PDFs or huge document payloads between nodes. Store large
+intermediate artifacts in durable storage and pass their IDs/references.
+
+14.2 Sequential document-upload workflow
+
+On upload, use this default sequential graph:
+
+START
+  -> validate_upload
+  -> classify_document
+  -> parse_document
+  -> reconstruct_tables
+  -> extract_document_metadata
+  -> create_structured_intermediate_representation
+  -> validate_parsing_quality
+  -> table_aware_chunking
+  -> generate_embeddings
+  -> index_keyword_and_vector_search
+  -> extract_financial_metrics
+  -> normalize_financial_observations
+  -> validate_financial_observations
+  -> persist_validated_observations
+  -> red_flag_analysis
+  -> persist_risk_findings
+  -> mark_document_complete
+  -> END
+
+Use conditional edges at quality gates:
+
+- If the file is invalid or unsupported, stop with a clear failure status.
+- If a page is scanned, route that page through OCR.
+- If table reconstruction confidence is insufficient, route to alternate
+  parsing or manual review.
+- If parsing loses headers, periods, units or numeric text, do not proceed
+  as if the data were reliable; retry with an alternate parser or flag review.
+- If extraction or validation fails, retry only within a configured limit.
+- If a financial observation is ambiguous, preserve raw evidence and mark
+  it as needs_review rather than silently inserting it as verified.
+- Run Red Flag Agent only on validated observations, while allowing it to
+  identify and report insufficient historical coverage.
+- Mark a document complete only when required processing stages have reached
+  their defined successful or review-required terminal states.
+
+14.3 LangGraph upload workflow diagram
+
+Implement and maintain a Mermaid diagram equivalent to this graph in the
+technical documentation:
+
+```mermaid
+flowchart TD
+    A([START]) --> B[Validate Upload]
+    B --> C[Classify Document]
+    C --> D[Parse Document]
+    D --> E{Scanned Page?}
+    E -- Yes --> F[OCR]
+    E -- No --> G[Reconstruct Tables]
+    F --> G
+    G --> H[Extract Metadata]
+    H --> I[Build Structured Intermediate Representation]
+    I --> J{Parsing Quality Passed?}
+    J -- No --> K[Alternate Parser / Review Queue]
+    K --> D
+    J -- Yes --> L[Table-Aware Chunking]
+    L --> M[Generate Embeddings]
+    M --> N[Index BM25/FTS and Vector Search]
+    N --> O[Extraction Agent]
+    O --> P[Decimal-Safe Normalization]
+    P --> Q[Validation Agent]
+    Q --> R{Validation Passed?}
+    R -- No --> S[Review Queue / Bounded Retry]
+    S --> O
+    R -- Yes --> T[(PostgreSQL: Financial Observations)]
+    T --> U[Red Flag Agent]
+    U --> V[(PostgreSQL: Risk Findings)]
+    V --> W[Update Processing Status]
+    W --> X([END])
+```
+
+The implementation may use separate subgraphs for parsing, retrieval,
+extraction and risk analysis, but their contracts and transitions must be
+explicit.
+
+14.4 User research-query workflow
+
+Use a separate LangGraph path for conversational research. Do not run every
+agent for every question. Route based on intent and required evidence.
+
+Default flow:
+
+START
+  -> understand_query
+  -> identify_companies_metrics_periods
+  -> build_research_plan
+  -> retrieve_structured_records
+  -> retrieve_document_evidence_when_needed
+  -> decide_if_extraction_is_missing
+  -> conditional agent routing
+  -> verify_evidence
+  -> compose_source_grounded_answer
+  -> END
+
+Conditional routing:
+- Simple question with verified data: use structured database retrieval.
+- Missing metric: invoke the Extraction Agent retrieval/extraction subgraph.
+- Risk question: invoke the Red Flag Agent or retrieve validated risk findings.
+- Multi-company question: invoke the Comparison Agent.
+- Broad research question: coordinate the relevant agents and combine results.
+- PDF report request: invoke the Report Agent after required results are
+  validated.
+- Insufficient evidence: return an explicit limitation instead of guessing.
+
+14.5 LangGraph agent and node responsibilities
+
+Create explicit nodes or subgraphs for:
+
+- Document Agent: classify, parse, reconstruct tables, create intermediate
+  representation, chunk, embed and index.
+- Extraction Agent: retrieve evidence, extract observations and preserve
+  source labels, years, units and raw values.
+- Validation Agent: perform deterministic data checks and evidence checks.
+- Red Flag Agent: analyze validated historical observations and supporting
+  evidence.
+- Comparison Agent: compare compatible validated observations.
+- Research Agent: understand intent, plan work, route to agents and compose
+  cited answers.
+- Report Agent: assemble validated outputs and create the PDF.
+
+The Validation Agent may be implemented as a dedicated graph subgraph or
+deterministic validation nodes, but it must remain a distinct responsibility
+and must not be bypassed before authoritative persistence.
+
+14.6 Reliability, retries and checkpointing
+
+Implement:
+
+- bounded retries with exponential backoff for transient provider failures;
+- no infinite retry loops;
+- explicit timeout handling;
+- idempotent node operations and persistence;
+- checkpointing for long-running workflows;
+- resume from the last safe checkpoint where possible;
+- cancellation support;
+- per-node execution status and duration;
+- structured logs and correlation IDs;
+- clear terminal states: completed, completed_with_review, failed, cancelled;
+- human review interrupts for ambiguous financial evidence when appropriate.
+
+Do not retry deterministic validation failures indefinitely. Route them to
+review or alternate parsing instead.
+
+Use a LangGraph checkpointer appropriate to the deployment environment.
+For local development, a lightweight checkpointer may be used; for
+multi-user production, use a durable database-backed checkpointer. Keep
+workflow checkpoints separate from the canonical financial observations
+unless there is a deliberate schema design to combine them.
+
+14.7 LangGraph implementation requirements
+
+- Use current supported LangGraph APIs and pin compatible dependencies.
+- Define state schemas and node input/output contracts.
+- Keep business logic in testable Python modules; graph nodes should call
+  those modules rather than contain all logic inline.
+- Keep LLM calls, deterministic parsing, calculations and persistence
+  separate.
+- Add unit tests for individual nodes and integration tests for complete
+  graph paths.
+- Test conditional routing, retry limits, checkpoint resume and duplicate
+  task prevention.
+- Expose workflow progress through backend APIs so the frontend can show
+  which stage is running and whether review is required.
+- Record the graph version and relevant prompt/model versions for auditability.
+
+================================================================================
+15. CANONICAL FINANCIAL DATA MODEL AND STORAGE RULES
+================================================================================
+
+PostgreSQL is the authoritative relational database for structured
+application and financial data. Use NUMERIC/DECIMAL for exact financial
+values. Use foreign keys, indexes, constraints and transactions.
+
+Use one row per financial observation. Never store multiple years in an
+unlabelled list as the canonical financial record.
+
+A recommended logical schema includes:
+
+- companies;
+- research_sessions;
+- documents;
+- document_pages or parsed_elements;
+- document_tables and table_cells, where needed;
+- document_chunks;
+- financial_metrics or metric_dictionary;
+- financial_observations;
+- evidence_references;
+- validation_results;
+- risk_findings;
+- research_queries and research_responses;
+- agent_runs and workflow_events;
+- generated_reports.
+
+The exact physical schema may be normalized differently, but it must preserve
+the same relationships and traceability.
+
+For financial_observations, preserve at least:
+- observation_id;
+- company_id and document_id;
+- metric_code and original metric_label;
+- financial year and period dates/type;
+- standalone/consolidated statement context;
+- raw_value_text;
+- normalized_value NUMERIC;
+- currency, unit and scale factor;
+- source page and table/row/column references;
+- evidence reference;
+- extraction and validation status.
+
+Use transactions so related records are not left partially persisted.
+Use unique constraints or idempotency keys to prevent duplicate observations
+when a document or graph node is retried.
+
+Do not automatically overwrite a previously validated observation with a
+new extraction. Retain provenance and implement an explicit versioning or
+supersession policy.
+
+Vector storage is an index for retrieval, not the source of truth. If the
+vector index is deleted or rebuilt, the application must be able to recreate
+it from the original documents, parsed content and stored chunk records.
+
+================================================================================
+16. IMPLEMENTATION ORDER AND ACCEPTANCE GATES FOR THESE ENHANCEMENTS
+================================================================================
+
+Implement the enhancements in this order:
+
+Phase A — Audit current implementation
+1. Inspect current parser, chunker, embedding model and vector-store code.
+2. Inspect database models, migrations and persistence code.
+3. Trace representative values from PDF through API and dashboard.
+4. Identify the first stage where decimals, keywords, units, periods or
+   table relationships are lost.
+5. Record a baseline evaluation before modifying code.
+
+Phase B — Repair source preservation
+1. Improve PDF classification and parsing.
+2. Reconstruct financial tables with headers and cell relationships.
+3. Create the structured intermediate representation.
+4. Preserve raw text, raw numeric strings and source coordinates.
+5. Add decimal-safe parsing and explicit unit handling.
+
+Phase C — Repair chunking and retrieval
+1. Implement narrative, table, observation and evidence chunk types.
+2. Add metadata-rich chunk records.
+3. Implement or verify keyword retrieval.
+4. Implement or verify vector retrieval.
+5. Add RRF and reranking only after the base retrievers are tested.
+6. Ensure every retrieved chunk links back to the original page/table.
+
+Phase D — Repair persistence and orchestration
+1. Implement one-row-per-observation financial storage.
+2. Add validation gates before verified persistence.
+3. Integrate the upload and research workflows with LangGraph.
+4. Add checkpointing, bounded retries, idempotency and workflow status.
+5. Add evidence and data-lineage inspection tools.
+
+Phase E — Regression and acceptance testing
+The implementation is accepted only when tests demonstrate that:
+
+- Decimal strings remain unchanged through parsing and extraction.
+- Negative numbers and parentheses retain their correct meaning.
+- Each value remains associated with the correct financial year.
+- Currency and unit context are preserved.
+- Table row and column relationships survive parsing and chunking.
+- Original labels and evidence remain searchable.
+- Vector embeddings do not replace or mutate source values.
+- Every stored financial observation can be traced to its source.
+- Re-ingestion and graph retries do not create duplicate records.
+- Failed or ambiguous values are marked for review, not silently accepted.
+- Retrieval returns relevant evidence for a labelled test set.
+- The LangGraph sequential upload flow and conditional branches pass
+  integration tests.
+- Research answers and generated reports cite validated source evidence.
+
+Do not rewrite the entire application before completing the audit. Preserve
+working functionality, implement targeted fixes, and report exactly which
+components were changed, which tests were run and which acceptance criteria
+remain incomplete.
+
+END OF ADDITIONAL REQUIREMENTS

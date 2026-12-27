@@ -24,6 +24,7 @@ import { CompanyComparisonPage } from './components/CompanyComparisonPage.tsx';
 import { RiskIntelligencePage } from './components/RiskIntelligencePage.tsx';
 import { ResearchInsightsPage } from './components/ResearchInsightsPage.tsx';
 import { ReportsPage } from './components/ReportsPage.tsx';
+import { SettingsPage } from './components/SettingsPage.tsx';
 
 export function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -168,7 +169,7 @@ export function App() {
       {bannerError && (
         <div
           role="alert"
-          className="mb-5 flex items-center justify-between gap-3 rounded-md border border-red-200 bg-danger-soft px-4 py-2.5 text-[13px] text-danger"
+          className="mb-5 flex items-center justify-between gap-3 rounded-md border border-danger-border bg-danger-soft px-4 py-2.5 text-[13px] text-danger"
         >
           <span>{bannerError}</span>
           <button
@@ -236,6 +237,7 @@ export function App() {
             <ResearchInsightsPage execution={execution} />
           )}
           {activePage === 'reports' && <ReportsPage execution={execution} />}
+          {activePage === 'settings' && <SettingsPage />}
         </>
       )}
     </Layout>

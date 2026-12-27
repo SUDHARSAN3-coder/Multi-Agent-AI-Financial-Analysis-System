@@ -6,7 +6,8 @@ export type PageId =
   | 'comparison'
   | 'risks'
   | 'insights'
-  | 'reports';
+  | 'reports'
+  | 'settings';
 
 export interface AuthConfigResponse {
   configured: boolean;
@@ -299,6 +300,7 @@ export interface ComparisonRow {
   current_value?: number | string | null;
   absolute_change?: number | null;
   percent_change?: number | null;
+  percentage_change?: number | null;
   change_reason?: string;
   reason?: string;
   source_page?: number | null;

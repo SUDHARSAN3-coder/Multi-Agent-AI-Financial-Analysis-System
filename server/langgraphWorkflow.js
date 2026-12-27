@@ -327,3 +327,155 @@ export async function runLangGraphSixAgentWorkflow({
     workflowStatus,
   };
 }
+
+// ============================================================
+// Separate LangGraph.js Research Query Workflow (Intent-Routed)
+// Only invokes Extraction / Red Flag / Comparison / Report when needed.
+// ============================================================
+const ResearchWorkflowState = Annotation.Root({
+  query: Annotation(),
+  executionId: Annotation(),
+  intent: Annotation(),
+  requiredAgents: Annotation(),
+  structuredData: Annotation(),
+  documentEvidence: Annotation(),
+  agentOutputs: Annotation(),
+  evidenceVerified: Annotation(),
+  answer: Annotation(),
+  routeLog: Annotation(),
+});
+
+export function classifyResearchIntent(query) {
+  const q = String(query || '').toLowerCase();
+  const required = new Set(['research']);
+  let intent = 'metric_lookup';
+
+  if (/\b(pdf|export|generate report|download report|research report)\b/.test(q)) {
+    intent = 'report_request';
+    required.add('report');
+  } else if (/\b(compare|versus|\bvs\.?\b|benchmark|peer|higher than|lower than)\b/.test(q)) {
+    intent = 'comparison';
+    required.add('comparison');
+  } else if (/\b(risk|red flag|auditor|material weakness|going concern|solvency|debt|distress|warning|anomaly)\b/.test(q)) {
+    intent = 'risk_analysis';
+    required.add('red_flag');
+  } else if (/\b(extract|missing|find value|not listed|footnote|capex|capital expenditure|quick ratio)\b/.test(q)) {
+    intent = 'targeted_extraction';
+    required.add('extraction');
+  } else if (/\b(summarize|summary|overview|performance|outlook|explain)\b/.test(q)) {
+    intent = 'comprehensive_summary';
+  }
+
+  return { intent, requiredAgents: [...required] };
+}
+
+export async function runLangGraphResearchWorkflow({
+  query,
+  executionId,
+  handlers = {},
+}) {
+  const graph = new StateGraph(ResearchWorkflowState)
+    .addNode('understand_query', async (state) => {
+      const { intent, requiredAgents } = classifyResearchIntent(state.query);
+      return {
+        intent,
+        requiredAgents,
+        routeLog: [...(state.routeLog || []), { node: 'understand_query', intent, requiredAgents }],
+      };
+    })
+    .addNode('retrieve_structured_data', async (state) => {
+      const data = handlers.retrieveStructured ? await handlers.retrieveStructured(state.query, state.executionId) : null;
+      return {
+        structuredData: data,
+        routeLog: [...(state.routeLog || []), { node: 'retrieve_structured_data', count: Array.isArray(data) ? data.length : 0 }],
+      };
+    })
+    .addNode('retrieve_document_evidence', async (state) => {
+      const ev = handlers.retrieveEvidence ? await handlers.retrieveEvidence(state.query, state.executionId) : [];
+      return {
+        documentEvidence: ev,
+        routeLog: [...(state.routeLog || []), { node: 'retrieve_document_evidence', count: Array.isArray(ev) ? ev.length : 0 }],
+      };
+    })
+    .addNode('route_specialist_agents', async (state) => {
+      const outputs = { ...(state.agentOutputs || {}) };
+      const log = [...(state.routeLog || [])];
+      for (const agent of state.requiredAgents || []) {
+        if (agent === 'extraction' && handlers.runExtraction) {
+          outputs.extraction = await handlers.runExtraction(state.query, state.executionId);
+          log.push({ node: 'specialist_extraction', invoked: true });
+        } else if (agent === 'red_flag' && handlers.runRedFlag) {
+          outputs.red_flag = await handlers.runRedFlag(state.query, state.executionId);
+          log.push({ node: 'specialist_red_flag', invoked: true });
+        } else if (agent === 'comparison' && handlers.runComparison) {
+          outputs.comparison = await handlers.runComparison(state.query, state.executionId);
+          log.push({ node: 'specialist_comparison', invoked: true });
+        } else if (agent === 'report' && handlers.runReport) {
+          outputs.report = await handlers.runReport(state.query, state.executionId);
+          log.push({ node: 'specialist_report', invoked: true });
+        }
+      }
+      return { agentOutputs: outputs, routeLog: log };
+    })
+    .addNode('verify_evidence', async (state) => {
+      const hasData = (Array.isArray(state.structuredData) && state.structuredData.length > 0) ||
+        (Array.isArray(state.documentEvidence) && state.documentEvidence.length > 0);
+      return {
+        evidenceVerified: hasData,
+        routeLog: [...(state.routeLog || []), { node: 'verify_evidence', verified: hasData }],
+      };
+    })
+    .addNode('compose_answer', async (state) => {
+      const answer = handlers.composeAnswer
+        ? await handlers.composeAnswer(state)
+        : (state.evidenceVerified ? 'Grounded answer generated from retrieved evidence.' : 'Insufficient verified evidence in the uploaded document to answer this question.');
+      return {
+        answer,
+        routeLog: [...(state.routeLog || []), { node: 'compose_answer' }],
+      };
+    })
+    .addEdge(START, 'understand_query')
+    .addEdge('understand_query', 'retrieve_structured_data')
+    .addEdge('retrieve_structured_data', 'retrieve_document_evidence')
+    .addConditionalEdges(
+      'retrieve_document_evidence',
+      (state) => ((state.requiredAgents || []).some((a) => a !== 'research') ? 'route_specialist_agents' : 'verify_evidence'),
+      {
+        route_specialist_agents: 'route_specialist_agents',
+        verify_evidence: 'verify_evidence',
+      },
+    )
+    .addEdge('route_specialist_agents', 'verify_evidence')
+    .addEdge('verify_evidence', 'compose_answer')
+    .addEdge('compose_answer', END);
+
+  const compiled = graph.compile({ checkpointer: workflowCheckpointer });
+  const threadId = `research_${executionId}_${Date.now()}`;
+  const finalState = await compiled.invoke(
+    {
+      query,
+      executionId,
+      intent: 'metric_lookup',
+      requiredAgents: ['research'],
+      structuredData: [],
+      documentEvidence: [],
+      agentOutputs: {},
+      evidenceVerified: false,
+      answer: '',
+      routeLog: [],
+    },
+    { configurable: { thread_id: threadId } },
+  );
+
+  return {
+    orchestration_engine: 'langgraph.js',
+    thread_id: threadId,
+    intent: finalState.intent,
+    required_agents: finalState.requiredAgents,
+    evidence_verified: finalState.evidenceVerified,
+    route_log: finalState.routeLog,
+    agent_outputs: finalState.agentOutputs,
+    answer: finalState.answer,
+  };
+}
+

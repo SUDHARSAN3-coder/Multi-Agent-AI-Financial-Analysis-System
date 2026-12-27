@@ -19,6 +19,23 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
+    <script>
+      try {
+        localStorage.removeItem('marketpulse_theme_preview');
+        var mpPref = localStorage.getItem('marketpulse_theme_preference');
+        var mpResolved = 'light';
+        if (mpPref === 'dark') {
+          mpResolved = 'dark';
+        } else if (mpPref === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          mpResolved = 'dark';
+        }
+        document.documentElement.dataset.theme = mpResolved;
+        document.documentElement.style.colorScheme = mpResolved;
+      } catch (e) {
+        document.documentElement.dataset.theme = 'light';
+        document.documentElement.style.colorScheme = 'light';
+      }
+    </script>
   </head>
   <body class="bg-canvas text-ink antialiased">
     <div id="root"></div>

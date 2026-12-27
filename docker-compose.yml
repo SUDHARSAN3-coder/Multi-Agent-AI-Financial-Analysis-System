@@ -1,0 +1,24 @@
+# Optional local PostgreSQL + pgvector service for MarketPulse on Windows/Linux
+# Start with: docker compose up -d
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: marketpulse-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${SQL_DB_NAME:-marketpulse}
+      POSTGRES_USER: ${SQL_USER:-postgres}
+      POSTGRES_PASSWORD: ${SQL_PASSWORD:-marketpulse_local_change_me}
+    ports:
+      - "${SQL_PORT:-5432}:5432"
+    volumes:
+      - marketpulse_pgdata:/var/lib/postgresql/data
+      - ./migrations/001_canonical_financial_schema.sql:/docker-entrypoint-initdb.d/001_canonical_financial_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SQL_USER:-postgres} -d ${SQL_DB_NAME:-marketpulse}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  marketpulse_pgdata:

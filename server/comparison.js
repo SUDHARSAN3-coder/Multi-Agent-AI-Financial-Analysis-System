@@ -90,6 +90,7 @@ const CORE_YOY_GROUPS = [
 const INCOME_STATEMENT_METRICS = new Set([
   'operating_revenue',
   'revenue',
+  'total_income',
   'gross_profit',
   'ebitda',
   'ebit',

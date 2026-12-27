@@ -140,7 +140,7 @@ export function FinancialAnalysisPage({ execution, onExecutionUpdated }: Financi
                 onClick={() => setGroupId(g.id)}
                 className={`rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                   groupId === g.id
-                    ? 'bg-accent-soft text-accent'
+                    ? 'bg-accent-soft text-accent-text'
                     : 'text-ink-secondary hover:bg-subtle hover:text-ink'
                 }`}
               >

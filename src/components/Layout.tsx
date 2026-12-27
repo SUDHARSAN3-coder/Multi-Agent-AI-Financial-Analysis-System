@@ -9,11 +9,13 @@ import {
   Menu,
   MessageSquareText,
   Scale,
+  Settings,
   ShieldAlert,
   Upload,
   X,
 } from 'lucide-react';
 import type { AuthUserSummary, ExecutionHistoryItem, PageId } from '../types/marketpulse.ts';
+import { useTheme } from '../lib/theme.tsx';
 
 interface LayoutProps {
   activePage: PageId;
@@ -36,6 +38,7 @@ const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard
   { id: 'risks', label: 'Risk Intelligence', icon: ShieldAlert },
   { id: 'insights', label: 'Research Insights', icon: MessageSquareText },
   { id: 'reports', label: 'Reports', icon: FileText },
+  { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
 const PAGE_TITLES: Record<PageId, { title: string; subtitle: string }> = {
@@ -71,6 +74,10 @@ const PAGE_TITLES: Record<PageId, { title: string; subtitle: string }> = {
     title: 'Reports',
     subtitle: 'Structured eight-section financial report preview with PDF, JSON, and CSV exports.',
   },
+  settings: {
+    title: 'Settings',
+    subtitle: 'Manage workspace appearance and display preferences.',
+  },
 };
 
 export function Layout({
@@ -85,6 +92,8 @@ export function Layout({
   children,
 }: LayoutProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const { resolvedTheme } = useTheme();
+  const isDark = resolvedTheme === 'dark';
   const meta = PAGE_TITLES[activePage];
 
   const handleSelect = (page: PageId) => {
@@ -93,21 +102,21 @@ export function Layout({
   };
 
   const renderSidebarContent = () => (
-    <div className="flex h-full flex-col bg-surface border-r border-line">
-      <div className="flex items-center justify-between px-5 h-16 border-b border-line">
+    <div className="flex h-full flex-col bg-sidebar-bg border-r border-sidebar-border">
+      <div className="flex items-center justify-between px-5 h-16 border-b border-sidebar-border">
         <button
           type="button"
           onClick={() => handleSelect('overview')}
           className="flex items-center gap-2.5 text-left cursor-pointer"
         >
-          <span className="flex h-8 w-8 items-center justify-center rounded-md bg-ink text-white text-sm font-bold tracking-tight">
+          <span className="flex h-8 w-8 items-center justify-center rounded-md bg-brand-mark-bg text-brand-mark-ink text-sm font-bold tracking-tight">
             M
           </span>
           <span className="leading-none">
-            <span className="block text-[15px] font-bold tracking-tight text-ink">
-              Market<span className="text-accent">Pulse</span>
+            <span className="block text-[15px] font-bold tracking-tight text-sidebar-ink">
+              Market<span className="text-brand-pulse">Pulse</span>
             </span>
-            <span className="mt-1 block text-[11px] font-medium text-ink-muted">
+            <span className="mt-1 block text-[11px] font-medium text-sidebar-subtle">
               Financial Intelligence
             </span>
           </span>
@@ -116,7 +125,7 @@ export function Layout({
           type="button"
           aria-label="Close navigation menu"
           onClick={() => setDrawerOpen(false)}
-          className="lg:hidden rounded-md p-1.5 text-ink-muted hover:bg-subtle hover:text-ink cursor-pointer"
+          className="lg:hidden rounded-md p-1.5 text-sidebar-subtle hover:bg-sidebar-hover hover:text-sidebar-ink cursor-pointer"
         >
           <X className="h-5 w-5" />
         </button>
@@ -131,36 +140,47 @@ export function Layout({
               type="button"
               onClick={() => handleSelect(id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`w-full flex items-center gap-3 rounded-md px-3 py-2 text-[13.5px] font-medium transition-colors cursor-pointer ${
+              className={`relative w-full flex items-center gap-3 rounded-md px-3 py-2 text-[13.5px] font-medium transition-colors cursor-pointer ${
                 isActive
-                  ? 'bg-accent-soft text-accent'
-                  : 'text-ink-secondary hover:bg-subtle hover:text-ink'
+                  ? 'bg-sidebar-active-bg text-sidebar-active-ink'
+                  : 'text-sidebar-muted hover:bg-sidebar-hover hover:text-sidebar-ink'
               }`}
             >
-              <Icon className="h-4 w-4 shrink-0" strokeWidth={isActive ? 2.25 : 1.75} />
+              {isDark && isActive && (
+                <span
+                  aria-hidden="true"
+                  className="absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-highlight"
+                />
+              )}
+              <Icon
+                className={`h-4 w-4 shrink-0 ${
+                  isActive ? 'text-sidebar-active-icon' : ''
+                }`}
+                strokeWidth={isActive ? 2.25 : 1.75}
+              />
               <span className="truncate">{label}</span>
             </button>
           );
         })}
       </nav>
 
-      <div className="border-t border-line p-4 space-y-3">
+      <div className="border-t border-sidebar-border p-4 space-y-3">
         <button
           type="button"
           onClick={() => handleSelect('workspace')}
-          className="w-full flex items-center justify-center gap-2 rounded-md bg-ink px-3 py-2 text-[13px] font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+          className="w-full flex items-center justify-center gap-2 rounded-md bg-sidebar-cta-bg px-3 py-2 text-[13px] font-semibold text-sidebar-cta-ink hover:bg-sidebar-cta-hover transition-colors cursor-pointer"
         >
           <Upload className="h-3.5 w-3.5" />
           Upload Filing
         </button>
 
         {user && (
-          <div className="flex items-center justify-between gap-2 pt-2 border-t border-line">
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-sidebar-border">
             <div className="min-w-0">
-              <div className="truncate text-[12.5px] font-semibold text-ink">
+              <div className="truncate text-[12.5px] font-semibold text-sidebar-ink">
                 {user.displayName}
               </div>
-              <div className="truncate text-[11px] text-ink-muted">
+              <div className="truncate text-[11px] text-sidebar-subtle">
                 {user.isLocalDemo ? 'Local workspace' : user.email}
               </div>
             </div>
@@ -169,7 +189,7 @@ export function Layout({
                 type="button"
                 aria-label="Sign out"
                 onClick={onSignOut}
-                className="rounded-md p-1.5 text-ink-muted hover:bg-subtle hover:text-ink cursor-pointer"
+                className="rounded-md p-1.5 text-sidebar-subtle hover:bg-sidebar-hover hover:text-sidebar-ink cursor-pointer"
               >
                 <LogOut className="h-4 w-4" />
               </button>
@@ -194,7 +214,7 @@ export function Layout({
             type="button"
             aria-label="Dismiss navigation overlay"
             onClick={() => setDrawerOpen(false)}
-            className="fixed inset-0 bg-slate-900/40 cursor-pointer"
+            className="fixed inset-0 bg-overlay cursor-pointer"
           />
           <aside className="relative z-10 w-64 max-w-[82vw] h-full shadow-xl">
             {renderSidebarContent()}
@@ -203,7 +223,7 @@ export function Layout({
       )}
 
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-16 bg-surface/95 backdrop-blur border-b border-line px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 h-16 bg-header-bg backdrop-blur border-b border-line px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -218,13 +238,15 @@ export function Layout({
                 {meta.title}
               </h1>
               <p className="hidden sm:block truncate text-[12px] text-ink-muted">
-                {activeCompanyLabel ? `${activeCompanyLabel} · ${meta.subtitle}` : meta.subtitle}
+                {activeCompanyLabel && activePage !== 'settings'
+                  ? `${activeCompanyLabel} · ${meta.subtitle}`
+                  : meta.subtitle}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {executions.length > 0 && (
+            {executions.length > 0 && activePage !== 'settings' && (
               <div className="flex items-center gap-2">
                 <label htmlFor="active-document-select" className="sr-only">
                   Active financial document

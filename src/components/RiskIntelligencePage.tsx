@@ -89,7 +89,7 @@ export function RiskIntelligencePage({ execution, onExecutionUpdated }: RiskInte
               onClick={() => setFilter(btn.id)}
               className={`rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                 filter === btn.id
-                  ? 'bg-accent-soft text-accent'
+                  ? 'bg-accent-soft text-accent-text'
                   : 'text-ink-secondary hover:bg-subtle hover:text-ink'
               }`}
             >
@@ -123,7 +123,7 @@ export function RiskIntelligencePage({ execution, onExecutionUpdated }: RiskInte
                 <details key={f.id || idx} className="py-4 group">
                   <summary className="list-none cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="space-y-1 min-w-0">
-                      <h3 className="text-[14.5px] font-semibold text-ink group-hover:text-accent">
+                      <h3 className="text-[14.5px] font-semibold text-ink group-hover:text-accent-text">
                         {f.title || f.issue || 'Financial risk observation'}
                       </h3>
                       <div className="text-[12px] text-ink-muted">
@@ -134,7 +134,7 @@ export function RiskIntelligencePage({ execution, onExecutionUpdated }: RiskInte
                         {f.page !== null && f.page !== undefined && <span> · p. {f.page}</span>}
                       </div>
                     </div>
-                    <span className="text-[12px] font-medium text-accent shrink-0">
+                    <span className="text-[12px] font-medium text-accent-text shrink-0">
                       Inspect details
                     </span>
                   </summary>

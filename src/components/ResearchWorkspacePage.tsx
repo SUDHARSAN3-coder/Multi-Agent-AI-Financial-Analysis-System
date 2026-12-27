@@ -251,7 +251,7 @@ export function ResearchWorkspacePage({
               <button
                 type="submit"
                 disabled={creating}
-                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-ink px-3.5 py-2 text-[13px] font-semibold text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-btn-primary px-3.5 py-2 text-[13px] font-semibold text-btn-primary-ink hover:bg-btn-primary-hover disabled:opacity-60 cursor-pointer shrink-0"
               >
                 <FolderPlus className="h-4 w-4" />
                 {creating ? 'Creating…' : 'Create'}
@@ -416,7 +416,7 @@ export function ResearchWorkspacePage({
                       onClick={() => onSelectExecution(item.execution_id)}
                       className={`rounded-md px-3 py-1.5 text-[12px] font-semibold cursor-pointer shrink-0 ${
                         isActive
-                          ? 'bg-accent-soft text-accent'
+                          ? 'bg-accent-soft text-accent-text'
                           : 'border border-line-strong text-ink hover:bg-subtle'
                       }`}
                     >

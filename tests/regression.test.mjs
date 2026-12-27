@@ -8,6 +8,7 @@ import {
   validateUploadedBuffer,
   classifyMaterialWeaknessContext,
   buildSemanticChunks,
+  runEvaluation,
 } from '../server/documentProcessor.js';
 import {
   extractNumericTokens,
@@ -15,7 +16,10 @@ import {
   reconstructFinancialContext,
   toStructuredFinancialRecord,
   auditGeneratedClaims,
+  parseDecimalSafe,
+  buildTypedChunks,
 } from '../server/ragContext.js';
+import { classifyResearchIntent, runLangGraphResearchWorkflow } from '../server/langgraphWorkflow.js';
 import { vectorStore, tokenizeForSearch } from '../server/vectorStore.js';
 import { parseRobustJson } from '../server/aiRouter.js';
 import {
@@ -38,6 +42,7 @@ import {
   buildPeerExplanation,
 } from '../server/analystExplanations.js';
 import {
+  buildCsv,
   buildReportDocument,
   agentPayload,
   renderPdf,
@@ -111,9 +116,12 @@ await test('deterministic PDF extraction extracts core metrics, periods, and uni
   const metrics = out.validated_extraction?.metrics || [];
   const names = new Set(metrics.map((m) => m.name));
 
-  for (const required of ['operating_revenue', 'net_profit', 'total_assets', 'total_liabilities', 'shareholders_equity', 'operating_cash_flow']) {
+  for (const required of ['operating_revenue', 'profit_after_tax', 'total_assets', 'total_liabilities', 'shareholders_equity', 'operating_cash_flow']) {
     assert.ok(names.has(required), `Missing expected metric: ${required} (got: ${[...names].join(', ')})`);
   }
+  assert.ok(!names.has('net_profit'), 'Must NOT emit duplicate net_profit clone row alongside profit_after_tax');
+  const patRec = metrics.find((m) => m.name === 'profit_after_tax');
+  assert.ok(Array.isArray(patRec?.aliases) && patRec.aliases.includes('net_profit'), 'profit_after_tax should retain net_profit alias metadata');
   const rev24 = metrics.find((m) => m.name === 'operating_revenue' && m.period === 'FY2024');
   assert.equal(rev24?.value, 2500);
   assert.equal(rev24?.unit, 'crore');
@@ -1393,11 +1401,12 @@ await test('Multi-page PDF tables link continuation pages, inherit headers, and 
   assert.ok(String(rev25.evidence.column || '').includes('FY2025'));
   assert.ok(rev25.schema_record && rev25.schema_record.evidence && rev25.schema_record.verification_status === 'VERIFIED');
 
-  const net25 = metrics.find((m) => m.name === 'net_profit' && m.period === 'FY2025');
-  assert.ok(net25, 'Expected FY2025 net_profit extracted from page 2 continuation table');
+  const net25 = metrics.find((m) => m.name === 'profit_after_tax' && m.period === 'FY2025');
+  assert.ok(net25, 'Expected FY2025 profit_after_tax extracted from page 2 continuation table');
   assert.equal(net25.value, 100);
   assert.equal(net25.evidence.page, 2);
   assert.equal(net25.evidence.table_id, t2.table_id);
+  assert.equal(metrics.some((m) => m.name === 'net_profit'), false, 'No duplicate net_profit clone should be emitted');
 
   // Verify evidence preserved through normalization, financial analysis ratios, synthesis & workflow trace
   const norm = out.normalization?.normalized_metrics || [];
@@ -1589,5 +1598,337 @@ await test('Risk Intelligence suppresses tagline company names, clipped ICFR/PCA
   assert.ok(icrMetrics.some((m) => m.name === 'ebit' && m.value === 35662 && m.period === 'FY2025'), 'Expected Profit before finance cost 35662 extracted as ebit');
 });
 
+await test('parseDecimalSafe preserves exact decimals, locale formats, negatives, missing indicators, and flags ambiguity', () => {
+  assert.equal(parseDecimalSafe('125.75').normalized_value, '125.75');
+  assert.equal(parseDecimalSafe('(125.75)').normalized_value, '-125.75');
+  const ind = parseDecimalSafe('₹ 1,62,990.50 crore');
+  assert.equal(ind.normalized_value, '162990.50');
+  assert.equal(ind.currency, 'INR');
+  assert.equal(ind.unit, 'crore');
+  assert.equal(parseDecimalSafe('1.250,75').normalized_value, '1250.75');
+  assert.equal(parseDecimalSafe('—').status, 'MISSING');
+  assert.equal(parseDecimalSafe('—').normalized_value, null);
+  assert.equal(parseDecimalSafe('125,75').status, 'NEEDS_REVIEW');
+  assert.equal(parseDecimalSafe('125,75').normalized_value, null);
+});
+
+await test('buildTypedChunks produces all four chunk strategies and LangGraph research workflow routes selectively', async () => {
+  const chunks = buildTypedChunks({
+    documentId: 'doc-4type',
+    filename: 'ar.pdf',
+    companyName: 'Infosys Limited',
+    baseChunks: [
+      { id: 'n1', is_table: false, page: 1, text: 'Executive overview text.' },
+      { id: 't1', is_table: true, page: 2, table_id: 'tbl_p2_1', text: 'Particulars | FY2025\nRevenue | 150.50' },
+    ],
+    validatedMetrics: [
+      { name: 'revenue', value: 150.5, original_value: '150.50', currency: 'INR', unit: 'crore', period: 'FY2025', reporting_scope: 'consolidated', page: 2, table: 'Table 3', table_id: 'tbl_p2_1', row: 'Revenue', column: 'FY2025', source_text: 'Revenue | 150.50', validation_status: 'validated' },
+    ],
+  });
+  const types = new Set(chunks.map((c) => c.chunk_type));
+  assert.deepEqual([...types].sort(), ['evidence', 'narrative', 'observation', 'table']);
+
+  assert.deepEqual(classifyResearchIntent('What was revenue in FY2025?').requiredAgents, ['research']);
+  assert.ok(classifyResearchIntent('Compare Apple vs Microsoft').requiredAgents.includes('comparison'));
+  assert.ok(classifyResearchIntent('Identify going concern risks').requiredAgents.includes('red_flag'));
+
+  let riskInvoked = false;
+  let cmpInvoked = false;
+  const wf = await runLangGraphResearchWorkflow({
+    query: 'Any auditor material weakness risks?',
+    executionId: 'doc-4type',
+    handlers: {
+      retrieveStructured: async () => [{ metric: 'revenue', value: 150.5 }],
+      retrieveEvidence: async () => [{ page: 2, text: 'Revenue 150.50' }],
+      runRedFlag: async () => { riskInvoked = true; return { count: 0 }; },
+      runComparison: async () => { cmpInvoked = true; return {}; },
+    },
+  });
+  assert.equal(wf.orchestration_engine, 'langgraph.js');
+  assert.equal(wf.intent, 'risk_analysis');
+  assert.equal(riskInvoked, true);
+  assert.equal(cmpInvoked, false);
+  assert.equal(wf.evidence_verified, true);
+});
+
+await test('audit regression: total_income and total_expenses stay separate from revenue and operating_expenses', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([612, 792]);
+  const lines = [
+    'Standalone Statement of Profit and Loss (in INR crore)',
+    'Particulars | FY2025 | FY2024',
+    'Revenue from operations | 1,36,592 | 1,28,933',
+    'Total income | 1,41,374 | 1,36,350',
+    'Total expenses | 1,05,712 | 1,00,120',
+    'Profit after tax | 25,568 | 27,234',
+  ];
+  lines.forEach((line, i) => page.drawText(line, { x: 40, y: 740 - i * 24, size: 11, font }));
+  const parsed = await parseDocumentBuffer(Buffer.from(await doc.save()), 'statement_sep.pdf');
+  const out = await orchestrateDocument(parsed, 'audit-sep', { userId: 9991, skipLlmExtraction: true });
+  const metrics = out.validated_extraction?.metrics || [];
+
+  const opRev = metrics.find((m) => m.name === 'operating_revenue' && m.period === 'FY2025');
+  const totInc = metrics.find((m) => m.name === 'total_income' && m.period === 'FY2025');
+  const totExp = metrics.find((m) => m.name === 'total_expenses' && m.period === 'FY2025');
+  const revWrong = metrics.find((m) => m.name === 'revenue' && m.value === 141374);
+  const opexWrong = metrics.find((m) => m.name === 'operating_expenses' && m.value === 105712);
+
+  assert.equal(opRev?.value, 136592);
+  assert.equal(totInc?.value, 141374);
+  assert.equal(totExp?.value, 105712);
+  assert.equal(revWrong, undefined, 'Total income must NOT be mapped to revenue');
+  assert.equal(opexWrong, undefined, 'Total expenses must NOT be mapped to operating_expenses');
+  assert.equal(metrics.filter((m) => m.name === 'net_profit').length, 0, 'Duplicate net_profit clones must not be emitted');
+});
+
+await test('audit regression: parenthetical footnote markers, zero-padded indices, and negative revenue are blocked', () => {
+  const base = { currency: 'INR', unit: 'crore', period: 'FY2025', reporting_scope: 'consolidated', source: 'ar.pdf', page: 15, validation_status: 'validated', source_text: 'table row' };
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'free_cash_flow', value: -3, original_value: '(3)' }), false);
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'eps', value: -1, original_value: '(1)', unit: 'per share', currency: 'INR' }), false);
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'debt_to_equity_ratio', value: -3, original_value: '(3)', unit: 'ratio', currency: '' }), false);
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'shareholders_equity', value: -1, original_value: '(1)' }), false);
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'revenue', value: 7, original_value: '07' }), false);
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'revenue', value: 8, original_value: '08' }), false);
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'revenue', value: -2994, original_value: '(2,994)' }), false);
+  // Legitimate negative cash flow and decimal revenue must still pass
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'investing_cash_flow', value: -1943, original_value: '(1,943)' }), true);
+  assert.equal(isVerifiedFinancialMetric({ ...base, name: 'revenue', value: 1250.75, original_value: '1,250.75' }), true);
+
+  // Negative revenue must NOT compute Asset Turnover = 0x
+  const analysis = runFinancialAnalysisAgent({
+    metrics: [
+      { name: 'revenue', value: -2994, original_value: '(2,994)', currency: 'INR', unit: 'crore', period: 'FY2025', reporting_scope: 'standalone', validation_status: 'validated', source: 'ar.pdf', page: 203 },
+      { name: 'total_assets', value: 124936, original_value: '1,24,936', currency: 'INR', unit: 'crore', period: 'FY2025', reporting_scope: 'standalone', validation_status: 'validated', source: 'ar.pdf', page: 195 },
+    ],
+  });
+  assert.equal(analysis.ratios.some((r) => r.name === 'asset_turnover'), false, 'Negative revenue must not produce asset_turnover');
+  assert.ok(analysis.not_calculated.some((n) => n.metric_name === 'asset_turnover' && /negative revenue/i.test(n.reason)));
+});
+
+await test('audit regression: page-heading scope overrides footnote mention of opposing scope', async () => {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const p1 = doc.addPage([612, 792]);
+  [
+    'Standalone Financial Statements',
+    'Statement of Profit and Loss (in INR crore)',
+    'Particulars | FY2025 | FY2024',
+    'Revenue from operations | 1,36,592 | 1,28,933',
+    'Profit after tax | 25,568 | 27,234',
+    'Note: See also consolidated financial statements for subsidiary disclosures.',
+  ].forEach((line, i) => p1.drawText(line, { x: 40, y: 740 - i * 24, size: 11, font }));
+
+  const parsed = await parseDocumentBuffer(Buffer.from(await doc.save()), 'scope_heading.pdf');
+  assert.equal(parsed.pages[0].reporting_scope, 'standalone', 'Heading "Standalone" must override footnote mention of "consolidated"');
+  const out = await orchestrateDocument(parsed, 'audit-scope', { userId: 9992, skipLlmExtraction: true });
+  const rev = out.validated_extraction.metrics.find((m) => m.name === 'operating_revenue' && m.period === 'FY2025');
+  assert.equal(rev?.reporting_scope, 'standalone');
+});
+
+await test('audit regression: canonical periods collapse, latest-period ROE wins, severe conflicts cap score, and PDF export keeps full references & arrows', async () => {
+  const doc = {
+    filename: 'audit_export.pdf',
+    file_type: 'PDF',
+    pages: [
+      { page: 1, text: 'Consolidated Statement (INR crore)\nRevenue from operations: FY 2025 1,62,990 crore, March 31, 2024 1,53,670 crore', reporting_scope: 'consolidated', section_type: 'profit_and_loss', detected_periods: ['FY 2025', 'March 31, 2024'] },
+    ],
+    sheets: [],
+    tables: [],
+    document_metadata: { company_name: 'Test Corp', reporting_scope: 'consolidated', currency: 'INR' },
+  };
+  const out = await orchestrateDocument(doc, 'audit-canon', { userId: 9994, skipLlmExtraction: true });
+  const revs = out.validated_extraction.metrics.filter((m) => m.name === 'operating_revenue');
+  assert.ok(revs.some((m) => m.period === 'FY2025'), 'FY 2025 must canonicalize to FY2025');
+
+  // Latest-period ROE selected in analyst explanations & synthesis
+  const exec = {
+    execution_id: 'exec-export',
+    filename: 'audit_export.pdf',
+    document_metadata: { company_name: 'Test Corp' },
+    validated_extraction: {
+      metrics: Array.from({ length: 85 }, (_, i) => ({
+        name: i === 0 ? 'operating_revenue' : i === 1 ? 'profit_after_tax' : `metric_${i}`,
+        value: 1000 + i,
+        original_value: String(1000 + i),
+        currency: 'INR',
+        unit: 'crore',
+        period: 'FY2025',
+        reporting_scope: 'consolidated',
+        page: i + 1,
+        source: 'audit_export.pdf',
+        source_text: `row ${i}`,
+        validation_status: 'validated',
+        extraction_confidence: 0.95,
+      })),
+    },
+    financial_analysis: {
+      ratios: [
+        { name: 'return_on_equity', label: 'Return On Equity', value: 32.32, unit: '%', period: 'FY2024', reporting_scope: 'consolidated', formula: 'pat / eq * 100', calculation_status: 'CALCULATED' },
+        { name: 'return_on_equity', label: 'Return On Equity', value: 30.59, unit: '%', period: 'FY2025', reporting_scope: 'consolidated', formula: 'pat / eq * 100', calculation_status: 'CALCULATED' },
+      ],
+      growth_metrics: [
+        { metric: 'operating_revenue', previous_period: 'FY2024', current_period: 'FY2025', percentage_change: 5.94, reporting_scope: 'consolidated' },
+      ],
+    },
+    evaluation: { overall_score: 55, verdict: 'Material conflicts detected — analyst review required', category_scores: { validation_quality: 0 } },
+  };
+  const report = buildReportDocument(exec, { agent: 'complete' });
+  assert.equal(report.source_references.length, 85, 'Source References must NOT silently truncate at 60');
+  const expl = buildAllAnalystExplanations(exec);
+  assert.ok(expl.ratios.sections.A.text.includes('30.59%'), 'Must pick FY2025 ROE (30.59%) instead of FY2024 (32.32%)');
+  const pdfBuf = await renderPdf(exec, 'complete');
+  assert.ok(pdfBuf.length > 1000, 'PDF must render cleanly');
+
+  // Verify material weakness boilerplate fix for clipped ICFR sentence
+  const mw = classifyMaterialWeaknessContext(
+    "deficiency or material weakness in the Company s internal",
+    'material weakness',
+    'Internal Financial Controls',
+    "assessing whether there is a deficiency or material weakness in the Company s internal financial controls over financial reporting and evaluating the design and operating effectiveness",
+  );
+  assert.equal(mw.is_alert, false, 'Clipped ICFR boilerplate must be suppressed');
+});
+
+await test('audit regression: evaluation score caps honestly when severe unresolved conflicts exist', async () => {
+  const manyReviewItems = Array.from({ length: 30 }, (_, i) => ({
+    name: 'revenue',
+    value: i + 1,
+    original_value: String(i + 1),
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    reason: `Conflicting value #${i}`,
+  }));
+  const mockAccepted = Array.from({ length: 17 }, (_, i) => ({
+    name: ['revenue', 'operating_revenue', 'operating_expenses', 'ebitda', 'ebit', 'profit_before_tax', 'profit_after_tax', 'total_assets', 'total_liabilities', 'shareholders_equity', 'current_assets', 'current_liabilities', 'operating_cash_flow', 'investing_cash_flow', 'financing_cash_flow', 'total_debt', 'cash_and_cash_equivalents'][i],
+    value: 1000,
+    reporting_scope: 'consolidated',
+    source_text: 'row',
+    page: 1,
+  }));
+  const capped = runEvaluation(
+    { failed_sections: [] },
+    { validated_metrics: mockAccepted, rejected_metrics: [], review_required_metrics: manyReviewItems },
+    { findings: [] },
+  );
+  assert.ok(capped.overall_score <= 59, `Expected capped score <= 59 with 30 conflicts, got ${capped.overall_score}`);
+  assert.equal(capped.verdict, 'Material conflicts detected — analyst review required');
+  assert.ok(capped.deductions.some((d) => d.category === 'validation_quality'));
+
+  // Verify primary financial statement tables are prioritized before non-financial tables
+  const chunks = buildSemanticChunks({
+    filename: 'big.pdf',
+    pages: [],
+    sheets: [],
+    tables: [
+      { table_id: 't_hr', title: 'Employee Headcount', page: 10, rows: [['Role', 'Count'], ['Dev', '100']], headers: ['Role', 'Count'], row_headings: ['Role'] },
+      { table_id: 't_bs', title: 'Consolidated Balance Sheet', page: 274, rows: [['Particulars', 'FY2025'], ['Total assets', '1,48,903']], headers: ['Particulars', 'FY2025'], row_headings: ['Total assets'], detected_periods: ['FY2025', 'FY2024'] },
+    ],
+    document_metadata: {},
+  }, 'doc-prio');
+  const firstTblChunk = chunks.find((c) => c.is_table);
+  assert.equal(firstTblChunk?.table_id, 't_bs', 'Primary financial statement table must be indexed ahead of non-financial table');
+});
+
+await test('audit regression: buildCsv formats evidence cleanly without [object Object] and preserves audit columns', async () => {
+  const csv = buildCsv({
+    execution_id: 'exec-csv-1',
+    filename: 'audit_sample.pdf',
+    validated_extraction: {
+      metrics: [
+        {
+          name: 'eps',
+          value: 64.125,
+          original_value: '64.125',
+          currency: 'INR',
+          unit: 'per share',
+          period: 'FY2025',
+          reporting_scope: 'consolidated',
+          page: 1,
+          table_title: 'Consolidated Statement of Profit and Loss',
+          row_heading: 'Basic EPS',
+          column_heading: 'FY2025',
+          validation_status: 'validated',
+          evidence: {
+            document: 'audit_sample.pdf',
+            document_id: 'exec-csv-1',
+            page: 1,
+            table: 'Consolidated Statement of Profit and Loss',
+            row: 'Basic EPS',
+            column: 'FY2025',
+            original_value: '64.125',
+          },
+        },
+        {
+          name: 'investing_cash_flow',
+          value: -1943,
+          original_value: '(1,943)',
+          currency: 'INR',
+          unit: 'crore',
+          period: 'FY2025',
+          reporting_scope: 'consolidated',
+          page: 2,
+          table_title: 'Cash Flow Statement',
+          row_heading: 'Net cash used in investing activities',
+          column_heading: 'FY2025',
+          validation_status: 'normalized',
+          evidence: {
+            document: 'audit_sample.pdf',
+            document_id: 'exec-csv-1',
+            page: 2,
+            table: 'Cash Flow Statement',
+            row: 'Net cash used in investing activities',
+            column: 'FY2025',
+            original_value: '(1,943)',
+          },
+        },
+      ],
+    },
+  });
+  assert.ok(!csv.includes('[object Object]'), 'CSV must never serialize evidence object as [object Object]');
+  assert.ok(csv.includes('original_value'), 'CSV must include original_value column');
+  assert.ok(csv.includes('verification_status'), 'CSV must include verification_status column');
+  assert.ok(csv.includes('table,row,column,evidence'), 'CSV must include table, row, column, evidence columns');
+  assert.ok(csv.includes('64.125'), 'CSV must preserve 3 decimal places for EPS');
+  assert.ok(csv.includes('"(1,943)"'), 'CSV must preserve original negative parentheses token');
+  assert.ok(csv.includes('Consolidated Statement of Profit and Loss'), 'CSV must preserve table title');
+  assert.ok(csv.includes('Basic EPS'), 'CSV must preserve row heading');
+});
+
+await test('audit regression: 2-decimal EPS is kept and skipped footnote marker preserves FY2024 column slot', async () => {
+  const sampleText = [
+    'Apex Industrial Systems Limited',
+    'Consolidated Statement of Profit and Loss (in INR crore)',
+    'For the year ended March 31, 2025',
+    'Particulars | FY2025 | FY2024',
+    'Revenue from operations | 1,62,990.75 | 1,53,670.25',
+    'Basic EPS (INR per share) | 64.125 | 62.75',
+    'Free cash flow | (3) | 34,549',
+  ].join('\n');
+  const out = await orchestrateDocument({
+    filename: 'slot_test.pdf',
+    file_type: 'pdf',
+    document_type: 'pdf',
+    content: sampleText,
+    pages: [{ page: 1, text: sampleText, reporting_scope: 'consolidated', section_heading: 'Consolidated Statement of Profit and Loss' }],
+    sheets: [],
+    tables: [],
+    table_count: 0,
+    document_metadata: { company_name: 'Apex Industrial Systems Limited', reporting_scope: 'consolidated' },
+    warnings: [],
+  }, 'doc-slot-1', { userId: 9996 });
+  const metrics = out.extraction?.metrics || [];
+  const eps25 = metrics.find((m) => m.name === 'eps' && m.period === 'FY2025');
+  const eps24 = metrics.find((m) => m.name === 'eps' && m.period === 'FY2024');
+  const fcf25 = metrics.find((m) => m.name === 'free_cash_flow' && m.period === 'FY2025');
+  const fcf24 = metrics.find((m) => m.name === 'free_cash_flow' && m.period === 'FY2024');
+  assert.equal(eps25?.value, 64.125, 'FY2025 EPS must preserve 3 decimals');
+  assert.equal(eps24?.value, 62.75, 'FY2024 2-decimal EPS (62.75) must NOT be dropped as Ind-AS note number');
+  assert.notEqual(eps25?.column, '31,', 'Column header must NOT be a date fragment like "31,"');
+  assert.equal(fcf25, undefined, 'Footnote marker (3) in FY2025 must NOT be extracted or filled with FY2024 value');
+  assert.equal(fcf24?.value, 34549, 'FY2024 Free cash flow (34,549) must stay in FY2024 column slot');
+});
+
 console.log(`\nALL ${passed} REGRESSION TESTS PASSED`);
+
 

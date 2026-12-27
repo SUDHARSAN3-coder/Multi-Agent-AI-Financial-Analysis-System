@@ -85,7 +85,7 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
         citation: formatEvidenceRef(ev),
       }];
     })
-  ).values()].slice(0, 60);
+  ).values()];
 
   const missingOrConflicting = [
     ...excludedMetrics.slice(0, 20).map((m) => ({
@@ -147,7 +147,7 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
     financial_position: financialPosition,
     key_observations: keyObservations,
     source_references: sourceReferences,
-    metrics: metrics.slice(0, 100),
+    metrics: metrics.slice(0, 200),
     total_metrics_count: metrics.length,
     excluded_metrics_count: excludedMetrics.length,
     ratios,
@@ -301,16 +301,62 @@ function csvCell(val) {
 export function buildCsv(execution) {
   const extraction = execution?.validated_extraction || execution?.extraction || {};
   const metrics = extraction.metrics || [];
-  const header = ['name', 'value', 'currency', 'unit', 'period', 'reporting_scope', 'source', 'page', 'sheet', 'evidence'];
+  const docName = execution?.filename || '';
+  const docId = execution?.execution_id || '';
+  const header = [
+    'name',
+    'value',
+    'original_value',
+    'currency',
+    'unit',
+    'period',
+    'reporting_scope',
+    'verification_status',
+    'source',
+    'page',
+    'sheet',
+    'table',
+    'row',
+    'column',
+    'evidence',
+  ];
   const rows = [header.join(',')];
   for (const m of metrics) {
-    rows.push(header.map((k) => csvCell(m[k])).join(','));
+    const ev = buildEvidenceObject(m, docName, docId);
+    const record = {
+      name: m.name ?? '',
+      value: m.value ?? '',
+      original_value: ev.original_value ?? m.original_value ?? '',
+      currency: m.currency ?? '',
+      unit: m.unit ?? '',
+      period: m.period ?? m.reporting_period ?? '',
+      reporting_scope: m.reporting_scope ?? '',
+      verification_status: resolveVerificationStatus(m),
+      source: m.source || ev.document || '',
+      page: m.page ?? ev.page ?? '',
+      sheet: m.sheet ?? ev.sheet ?? '',
+      table: ev.table || m.table_title || '',
+      row: ev.row || m.row_heading || '',
+      column: ev.column || m.column_heading || '',
+      evidence: formatEvidenceRef(ev),
+    };
+    rows.push(header.map((k) => csvCell(record[k])).join(','));
   }
   return rows.join('\n');
 }
 
 function sanitizePdfText(str) {
   return String(str ?? '')
+    .replace(/→/g, ' -> ')
+    .replace(/←/g, ' <- ')
+    .replace(/[–—]/g, '-')
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/·/g, '|')
+    .replace(/₹/g, 'INR ')
+    .replace(/×/g, 'x')
+    .replace(/≤/g, '<=')
+    .replace(/≥/g, '>=')
     .replace(/[^\x20-\x7E]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -405,9 +451,10 @@ export async function renderPdf(execution, agent, { includeEvaluation = true } =
   }
 
   if (['complete', 'extraction', 'validation'].includes(report.agent)) {
+    const displayedMetrics = report.metrics.slice(0, 160);
     drawHeading(`Extracted Metrics (${report.total_metrics_count})`, 12);
-    if (!report.metrics.length) drawLine('No source-supported metrics extracted.');
-    for (const m of report.metrics.slice(0, 80)) {
+    if (!displayedMetrics.length) drawLine('No source-supported metrics extracted.');
+    for (const m of displayedMetrics) {
       const ev = buildEvidenceObject(m, report.filename, report.execution_id);
       const refStr = formatEvidenceRef(ev);
       const vStatus = resolveVerificationStatus(m);
@@ -415,6 +462,9 @@ export async function renderPdf(execution, agent, { includeEvaluation = true } =
       const conf = m.extraction_confidence ? ` | ${Math.round(m.extraction_confidence * 100)}% conf` : '';
       drawLine(`- ${m.name}: ${val} ${m.currency || ''} ${m.unit || ''} | ${m.period || ''} | ${m.reporting_scope || ''} [${vStatus}${conf}]`, 8.8, 6);
       if (refStr) drawLine(`  Evidence: ${refStr}`, 7.8, 12);
+    }
+    if (report.total_metrics_count > displayedMetrics.length) {
+      drawLine(`Note: showing first ${displayedMetrics.length} of ${report.total_metrics_count} verified metrics. Download JSON/CSV export for the complete list.`, 8.0, 6);
     }
     y -= 6;
 
@@ -514,10 +564,14 @@ export async function renderPdf(execution, agent, { includeEvaluation = true } =
   }
 
   if (report.source_references?.length) {
+    const displayedRefs = report.source_references.slice(0, 250);
     drawHeading(`Source References & Evidence Ledger (${report.source_references.length})`, 12);
-    for (const ref of report.source_references.slice(0, 40)) {
+    for (const ref of displayedRefs) {
       const line = ref.citation || formatEvidenceRef(ref.evidence || ref);
       drawLine(`- [${ref.verification_status || 'VERIFIED'}] ${ref.metric || 'Metric'}: ${line}`, 8.0, 6);
+    }
+    if (report.source_references.length > displayedRefs.length) {
+      drawLine(`Note: showing first ${displayedRefs.length} of ${report.source_references.length} source references.`, 7.8, 6);
     }
     y -= 6;
   }

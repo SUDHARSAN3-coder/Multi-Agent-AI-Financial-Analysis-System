@@ -335,3 +335,222 @@ export function auditGeneratedClaims(answerText, { validatedMetrics = [], calcul
     all_supported: unsupported.length === 0,
   };
 }
+
+/**
+ * Locale-aware exact decimal parser preserving raw text, sign, decimal precision,
+ * and flagging missing or ambiguous formats without guessing or silently using float.
+ */
+export function parseDecimalSafe(rawInput) {
+  const rawText = rawInput === null || rawInput === undefined ? '' : String(rawInput).trim();
+  const base = {
+    raw_value_text: rawText,
+    normalized_value: null,
+    is_negative: false,
+    is_missing: false,
+    currency: null,
+    unit: null,
+    locale_format: 'unknown',
+    status: 'NEEDS_REVIEW',
+    reason: '',
+  };
+
+  if (!rawText || /^(?:[-–—]+|n\/?a|nil|none|\.{2,}|—)$/i.test(rawText)) {
+    return { ...base, is_missing: true, status: 'MISSING', reason: 'Missing or dash value indicator (not converted to zero).' };
+  }
+
+  let work = rawText;
+  let isNegative = false;
+  if (/^\(.*\)$/.test(work)) {
+    isNegative = true;
+    work = work.slice(1, -1).trim();
+  }
+  if (/^[-−–]/.test(work)) {
+    isNegative = true;
+    work = work.slice(1).trim();
+  }
+
+  // Detect currency symbol/code without dropping it from raw_value_text
+  if (/(?:₹|\bINR\b|\bRs\.?\b)/i.test(work)) base.currency = 'INR';
+  else if (/(?:\$|\bUSD\b)/i.test(work)) base.currency = 'USD';
+  else if (/(?:€|\bEUR\b)/i.test(work)) base.currency = 'EUR';
+  else if (/(?:£|\bGBP\b)/i.test(work)) base.currency = 'GBP';
+
+  if (/\b(?:crores?|cr\.?)\b/i.test(work)) base.unit = 'crore';
+  else if (/\b(?:lakhs?|lacs?)\b/i.test(work)) base.unit = 'lakh';
+  else if (/\b(?:billions?|bn\.?)\b/i.test(work)) base.unit = 'billion';
+  else if (/\b(?:millions?|mn\.?)\b/i.test(work)) base.unit = 'million';
+  else if (/\b(?:thousands?)\b/i.test(work)) base.unit = 'thousand';
+  else if (/%/.test(work)) base.unit = '%';
+
+  const numericCore = work
+    .replace(/\b(?:INR|USD|EUR|GBP|Rs\.?|crores?|cr\.?|lakhs?|lacs?|millions?|mn\.?|billions?|bn\.?|thousands?)\b/gi, '')
+    .replace(/[₹$€£%\s]/g, '')
+    .trim();
+
+  if (!/^\d[\d.,]*$/.test(numericCore)) {
+    return { ...base, is_negative: isNegative, status: 'NEEDS_REVIEW', reason: 'Unrecognized or mixed numeric token.' };
+  }
+
+  const hasComma = numericCore.includes(',');
+  const hasDot = numericCore.includes('.');
+  let plain = '';
+  let localeFormat = 'plain';
+
+  if (hasComma && hasDot) {
+    const lastComma = numericCore.lastIndexOf(',');
+    const lastDot = numericCore.lastIndexOf('.');
+    if (lastDot > lastComma) {
+      // US/UK/Indian grouping: 1,250.75 or 1,62,990.50
+      if (!/^\d{1,3}(?:,\d{2,3})+\.\d+$/.test(numericCore)) {
+        return { ...base, is_negative: isNegative, status: 'NEEDS_REVIEW', reason: 'Ambiguous comma/dot grouping.' };
+      }
+      plain = numericCore.replace(/,/g, '');
+      localeFormat = /^\d{1,2}(?:,\d{2})+,\d{3}\.\d+$/.test(numericCore) ? 'indian' : 'standard';
+    } else {
+      // European grouping: 1.250,75
+      if (!/^\d{1,3}(?:\.\d{3})+,\d+$/.test(numericCore)) {
+        return { ...base, is_negative: isNegative, status: 'NEEDS_REVIEW', reason: 'Ambiguous European dot/comma grouping.' };
+      }
+      plain = numericCore.replace(/\./g, '').replace(',', '.');
+      localeFormat = 'european';
+    }
+  } else if (hasComma && !hasDot) {
+    const commaCount = (numericCore.match(/,/g) || []).length;
+    if (/^\d{1,3}(?:,\d{2,3})+$/.test(numericCore) && (commaCount >= 2 || /,\d{3}$/.test(numericCore))) {
+      plain = numericCore.replace(/,/g, '');
+      localeFormat = /^\d{1,2}(?:,\d{2})+,\d{3}$/.test(numericCore) ? 'indian_integer' : 'standard_integer';
+    } else if (commaCount === 1 && /,\d{1,2}$/.test(numericCore)) {
+      // Ambiguous single comma with 1-2 trailing digits (could be European decimal or typo)
+      return { ...base, is_negative: isNegative, status: 'NEEDS_REVIEW', reason: 'Ambiguous single comma separator (possible decimal comma).' };
+    } else {
+      return { ...base, is_negative: isNegative, status: 'NEEDS_REVIEW', reason: 'Ambiguous comma grouping.' };
+    }
+  } else if (hasDot && !hasComma) {
+    const dotCount = (numericCore.match(/\./g) || []).length;
+    if (dotCount > 1) {
+      return { ...base, is_negative: isNegative, status: 'NEEDS_REVIEW', reason: 'Multiple decimal separators detected.' };
+    }
+    plain = numericCore;
+    localeFormat = 'decimal';
+  } else {
+    plain = numericCore;
+    localeFormat = 'integer';
+  }
+
+  // Strip unnecessary leading zeros while preserving exact decimal digits
+  const [intPartRaw, fracPart] = plain.split('.');
+  const intPart = intPartRaw.replace(/^0+(?=\d)/, '') || '0';
+  const normalizedMagnitude = fracPart !== undefined ? `${intPart}.${fracPart}` : intPart;
+  const isZero = /^0(?:\.0+)?$/.test(normalizedMagnitude);
+  const signedDecimal = isNegative && !isZero ? `-${normalizedMagnitude}` : normalizedMagnitude;
+
+  return {
+    ...base,
+    normalized_value: signedDecimal,
+    is_negative: isNegative && !isZero,
+    is_missing: false,
+    locale_format: localeFormat,
+    status: 'VERIFIED',
+    reason: 'Parsed with exact decimal preservation.',
+  };
+}
+
+/**
+ * Generates typed context-preserving retrieval chunks across all four strategies:
+ * narrative, table, observation, and evidence.
+ */
+export function buildTypedChunks({
+  documentId = '',
+  filename = 'Uploaded document',
+  companyName = '',
+  baseChunks = [],
+  validatedMetrics = [],
+} = {}) {
+  const out = [];
+  let idx = 0;
+
+  // 1. Narrative & 2. Table chunks from base semantic chunks
+  for (const ch of baseChunks || []) {
+    const chunkType = ch.is_table ? 'table' : 'narrative';
+    out.push({
+      ...ch,
+      chunk_id: ch.id || `${documentId || 'doc'}_${chunkType}_${idx}`,
+      chunk_type: chunkType,
+      document_id: ch.document_id || documentId,
+      company_name: ch.company_name || companyName || null,
+      chunk_index: idx++,
+    });
+  }
+
+  // 3. Individual financial observation chunks & 4. Evidence chunks
+  for (const m of validatedMetrics || []) {
+    const ev = buildEvidenceObject(m, filename, documentId);
+    const rec = toStructuredFinancialRecord(m, filename, documentId);
+    if (!rec || !ev) continue;
+    const obsId = `${documentId || 'doc'}_obs_${idx}`;
+    const obsText = [
+      companyName ? `Company: ${companyName}` : null,
+      `Statement: ${rec.table || rec.reporting_scope || 'Financial Statement'}`,
+      `Metric: ${rec.row || rec.metric} (${rec.canonical_name})`,
+      rec.financial_year ? `Financial period: ${rec.financial_year}` : null,
+      `Value as reported: ${rec.original_value ?? rec.value}`,
+      rec.currency ? `Currency: ${rec.currency}` : null,
+      rec.raw_unit ? `Unit: ${rec.raw_unit}` : null,
+      `Source: ${ev.document}${ev.page !== null ? `, page ${ev.page}` : ev.sheet ? `, sheet ${ev.sheet}` : ''}${ev.table ? `, ${ev.table}` : ''}`,
+    ].filter(Boolean).join('\n');
+
+    out.push({
+      chunk_id: obsId,
+      chunk_type: 'observation',
+      document_id: documentId,
+      company_name: companyName || null,
+      source: ev.document,
+      section: rec.table || 'Financial Observation',
+      section_heading: rec.table || '',
+      section_type: 'financial_observation',
+      page: ev.page,
+      sheet: ev.sheet,
+      table_id: ev.table_id,
+      table_title: ev.table,
+      periods: rec.financial_year ? [rec.financial_year] : [],
+      reporting_scope: rec.reporting_scope,
+      currency: rec.currency,
+      unit: rec.raw_unit || rec.unit,
+      metric_code: rec.canonical_name,
+      metric_label: rec.row || rec.metric,
+      is_table: Boolean(ev.table_id),
+      chunk_index: idx++,
+      text: obsText,
+      evidence: ev,
+    });
+
+    if (ev.snippet) {
+      out.push({
+        chunk_id: `${documentId || 'doc'}_ev_${idx}`,
+        chunk_type: 'evidence',
+        document_id: documentId,
+        company_name: companyName || null,
+        source: ev.document,
+        section: ev.table || 'Source Evidence',
+        section_heading: ev.table || '',
+        section_type: 'evidence',
+        page: ev.page,
+        sheet: ev.sheet,
+        table_id: ev.table_id,
+        table_title: ev.table,
+        periods: rec.financial_year ? [rec.financial_year] : [],
+        reporting_scope: rec.reporting_scope,
+        currency: rec.currency,
+        unit: rec.raw_unit || rec.unit,
+        metric_code: rec.canonical_name,
+        is_table: Boolean(ev.table_id),
+        chunk_index: idx++,
+        text: `Evidence for ${rec.metric} (${rec.financial_year || 'period'}): ${ev.snippet}`,
+        evidence: ev,
+      });
+    }
+  }
+
+  return out;
+}
+

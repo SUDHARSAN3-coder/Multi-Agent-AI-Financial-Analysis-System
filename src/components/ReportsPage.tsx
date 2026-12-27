@@ -337,7 +337,7 @@ export function ReportsPage({ execution }: ReportsPageProps) {
                     <span className="num text-ink-secondary">
                       {row.previous_period || report.yoy_comparison.previous_period} →{' '}
                       {row.current_period || report.yoy_comparison.current_period} ·{' '}
-                      <strong className="text-ink">{formatPercentChange(row.percent_change)}</strong>
+                      <strong className="text-ink">{formatPercentChange(row.percentage_change ?? row.percent_change)}</strong>
                     </span>
                   </li>
                 ))}
