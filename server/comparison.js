@@ -67,6 +67,8 @@ const EXACT_METRIC_ALIASES = {
   debt_to_equity: 'debt_to_equity_ratio',
   cash_flow_from_operating_activities: 'operating_cash_flow',
   net_cash_from_operating_activities: 'operating_cash_flow',
+  net_cash_generated_by_operating_activities: 'operating_cash_flow',
+  net_cash_generated_from_operating_activities: 'operating_cash_flow',
   cash_flow_from_investing_activities: 'investing_cash_flow',
   cash_flow_from_financing_activities: 'financing_cash_flow',
   finance_costs: 'interest_expenses',
@@ -89,12 +91,17 @@ const CORE_YOY_GROUPS = [
 
 const INCOME_STATEMENT_METRICS = new Set([
   'operating_revenue',
+  'other_operating_revenue',
+  'cost_of_sales',
+  'deferred_revenue',
+  'unbilled_revenue',
   'revenue',
   'total_income',
   'gross_profit',
   'ebitda',
   'ebit',
   'operating_profit',
+  'profit_before_exceptional_items',
   'profit_before_tax',
   'profit_after_tax',
   'operating_expenses',
@@ -109,18 +116,29 @@ const INCOME_STATEMENT_METRICS = new Set([
 
 const BALANCE_SHEET_METRICS = new Set([
   'total_assets',
+  'non_current_assets',
+  'other_current_assets',
   'current_assets',
   'total_liabilities',
+  'non_current_liabilities',
+  'other_current_liabilities',
   'current_liabilities',
   'shareholders_equity',
   'total_debt',
+  'long_term_borrowings',
+  'short_term_borrowings',
+  'cash_and_cash_equivalents',
+  'cash_and_bank_balances',
+  'closing_cash_balance',
 ]);
 
 const CASH_FLOW_METRICS = new Set([
+  'cash_generated_from_operations',
   'operating_cash_flow',
   'investing_cash_flow',
   'financing_cash_flow',
   'free_cash_flow',
+  'closing_cash_balance',
 ]);
 
 const MIN_VALID_YEAR = 1990;
