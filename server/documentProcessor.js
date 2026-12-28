@@ -4,7 +4,7 @@ import path from 'node:path';
 import * as XLSX from 'xlsx';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { vectorStore } from './vectorStore.js';
-import { complete, hasConfiguredProvider, parseRobustJson } from './aiRouter.js';
+import { complete, hasConfiguredProvider, parseRobustJson, redactSecrets } from './aiRouter.js';
 import {
   runNormalizationAgent,
   runFinancialAnalysisAgent,
@@ -3942,8 +3942,8 @@ export async function orchestrateDocument(doc, executionId, options = {}) {
         ragError = ragMeta.embedding_error;
       } catch (err) {
         ragStatus = 'failed';
-        ragError = err.message;
-        extraStageErrors.push({ stage: 'rag', error: err.message });
+        ragError = redactSecrets(err?.message || 'Vector indexing failed.');
+        extraStageErrors.push({ stage: 'rag', error: ragError });
       }
 
       const evidenceVerification = runEvidenceVerificationAgent({
@@ -4004,8 +4004,9 @@ export async function orchestrateDocument(doc, executionId, options = {}) {
           });
           if (response.text) analysis = response.text;
         } catch (err) {
-          synthesisWarning = `LLM synthesis unavailable; deterministic evidence summary retained (${err.message}).`;
-          extraStageErrors.push({ stage: 'synthesis_llm', error: err.message });
+          const safeErr = redactSecrets(err?.message || 'LLM synthesis request failed.');
+          synthesisWarning = `LLM synthesis unavailable; deterministic evidence summary retained (${safeErr}).`;
+          extraStageErrors.push({ stage: 'synthesis_llm', error: safeErr });
         }
       }
 
@@ -4043,7 +4044,7 @@ export async function orchestrateDocument(doc, executionId, options = {}) {
           ragStatus,
           ragError,
           analysis,
-          analysisStatus: 'success',
+          analysisStatus: synthesisWarning ? 'partial' : 'success',
           synthesisWarning,
         },
       };

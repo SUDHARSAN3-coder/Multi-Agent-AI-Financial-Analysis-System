@@ -51,6 +51,7 @@ import {
   getEvaluationHistory,
 } from './server/aiEvaluation.js';
 import { parseDocumentBuffer, orchestrateDocument } from './server/documentProcessor.js';
+import { isWorkflowRunning } from './server/langgraphWorkflow.js';
 import {
   checkPythonHealth,
   extractWithPython,
@@ -586,6 +587,12 @@ app.post('/api/documents/:executionId/workflow/resume', requireAuth, createRateL
       table_extraction_meta: execution.document_agent?.table_extraction_meta || null,
     };
 
+    if (isWorkflowRunning(executionId)) {
+      return res.status(409).json({
+        detail: 'A workflow execution is already running for this document. Please wait for it to finish before resuming.',
+      });
+    }
+
     const pipeline = await orchestrateDocument(doc, executionId, {
       userId: req.dbUser.id,
       resumeFromWorkflow: resumeWorkflow,
@@ -607,6 +614,9 @@ app.post('/api/documents/:executionId/workflow/resume', requireAuth, createRateL
     appCache.invalidateDocument(req.dbUser.id, executionId);
     res.json(decorateExecution(updated));
   } catch (err) {
+    if (err?.code === 'DUPLICATE_EXECUTION' || err?.status === 409) {
+      return res.status(409).json({ detail: err.message || 'Duplicate workflow execution prevented.' });
+    }
     sendDbError(res, err, 'Could not resume the six-agent workflow.');
   }
 });
