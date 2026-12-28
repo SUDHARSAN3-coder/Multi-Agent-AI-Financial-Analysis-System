@@ -47,7 +47,7 @@ export function ResearchWorkspacePage({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const handleUploadFile = async (file: File | undefined) => {
-    if (!file) return;
+    if (!file || uploading) return;
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
     if (!['pdf', 'xlsx', 'xls', 'csv'].includes(ext)) {
       setUploadStatus({
@@ -90,6 +90,7 @@ export function ResearchWorkspacePage({
 
   const handleCreateSession = async (e: FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     const trimmed = newName.trim();
     if (!trimmed) {
       setSessionError('Enter a session name.');

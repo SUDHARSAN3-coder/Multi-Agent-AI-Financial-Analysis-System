@@ -24,14 +24,28 @@ export function ResearchInsightsPage({ execution }: ResearchInsightsPageProps) {
   useEffect(() => {
     if (!execution) {
       setMessages([]);
+      setLoadingHistory(false);
       return;
     }
+    let cancelled = false;
     setLoadingHistory(true);
     setError('');
     void getChatHistory(execution.execution_id)
-      .then((list) => setMessages(list))
-      .catch(() => setMessages([]))
-      .finally(() => setLoadingHistory(false));
+      .then((list) => {
+        if (!cancelled) setMessages(list);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setMessages([]);
+          setError(err instanceof Error ? err.message : 'Unable to load conversation history.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [execution?.execution_id]);
 
   const submitQuestion = async (raw: string) => {

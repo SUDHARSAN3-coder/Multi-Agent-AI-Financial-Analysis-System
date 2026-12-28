@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, asc, desc, eq, gte, sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, redactDbError } from './index.ts';
 import {
   aiExecutionHistory,
   analysisExecutions,
@@ -8,6 +8,7 @@ import {
   chatMessages,
   companies,
   companyComparisons,
+  disagreementReviews,
   documentUsageStats,
   documents,
   evidenceReferences,
@@ -18,7 +19,7 @@ import {
 } from './schema.ts';
 
 function wrapDbError(context: string, error: unknown): never {
-  console.error(`Database error [${context}]:`, error);
+  console.error(`Database error [${context}]:`, redactDbError(error));
   throw new Error('Database operation failed. Please try again later.', { cause: error });
 }
 
@@ -768,8 +769,108 @@ export async function recordGeneratedReport(
     });
     return { recorded: true, warning: null };
   } catch (error) {
-    console.error('Database telemetry error [recordGeneratedReport]:', error);
+    console.error('Database telemetry error [recordGeneratedReport]:', redactDbError(error));
     return { recorded: false, warning: 'Report audit log could not be persisted.' };
+  }
+}
+
+// ------------------------------------------------------------
+// Persistent Analyst Disagreement Reviews (audit trail)
+// ------------------------------------------------------------
+export async function recordDisagreementReview(
+  userId: number,
+  executionId: string,
+  entry: {
+    review_id?: string;
+    disagreement_id: string;
+    item_id?: string | null;
+    status?: string;
+    note?: string | null;
+    reviewed_by?: string | null;
+    reviewer_uid?: string | null;
+    reviewed_at?: string | Date;
+  },
+) {
+  const uid = assertValidOwnerId(userId, 'recordDisagreementReview');
+  const reviewId = String(entry.review_id || crypto.randomUUID());
+  const status = entry.status === 'open' ? 'open' : 'reviewed';
+  const reviewedAt = entry.reviewed_at ? new Date(entry.reviewed_at) : new Date();
+  const safeReviewedAt = Number.isNaN(reviewedAt.getTime()) ? new Date() : reviewedAt;
+
+  try {
+    return await db.transaction(async (tx) => {
+      const owner = await tx
+        .select({ userId: analysisExecutions.userId })
+        .from(analysisExecutions)
+        .where(eq(analysisExecutions.executionId, executionId))
+        .limit(1);
+      if (!owner[0] || owner[0].userId !== uid) {
+        const forbidden = new Error('Execution not found for authenticated user.');
+        (forbidden as Error & { status?: number }).status = owner[0] ? 403 : 404;
+        throw forbidden;
+      }
+
+      const [saved] = await tx
+        .insert(disagreementReviews)
+        .values({
+          reviewId,
+          userId: uid,
+          executionId,
+          disagreementId: String(entry.disagreement_id),
+          itemId: entry.item_id ? String(entry.item_id) : null,
+          status,
+          note: entry.note ? String(entry.note).slice(0, 2000) : null,
+          reviewedBy: entry.reviewed_by ? String(entry.reviewed_by).slice(0, 200) : null,
+          reviewerUid: entry.reviewer_uid ? String(entry.reviewer_uid).slice(0, 200) : null,
+          reviewedAt: safeReviewedAt,
+        })
+        .returning();
+
+      return {
+        review_id: saved.reviewId,
+        execution_id: saved.executionId,
+        disagreement_id: saved.disagreementId,
+        item_id: saved.itemId,
+        status: saved.status,
+        note: saved.note,
+        reviewed_by: saved.reviewedBy,
+        reviewer_uid: saved.reviewerUid,
+        reviewed_at: toIso(saved.reviewedAt),
+      };
+    });
+  } catch (error) {
+    const code = (error as Error & { status?: number })?.status;
+    if (code === 403 || code === 404) throw error;
+    wrapDbError('recordDisagreementReview', error);
+  }
+}
+
+export async function listDisagreementReviews(userId: number, executionId: string) {
+  const uid = assertValidOwnerId(userId, 'listDisagreementReviews');
+  try {
+    const rows = await db
+      .select()
+      .from(disagreementReviews)
+      .where(
+        and(
+          eq(disagreementReviews.userId, uid),
+          eq(disagreementReviews.executionId, executionId),
+        ),
+      )
+      .orderBy(desc(disagreementReviews.reviewedAt));
+    return rows.map((r) => ({
+      review_id: r.reviewId,
+      execution_id: r.executionId,
+      disagreement_id: r.disagreementId,
+      item_id: r.itemId,
+      status: r.status,
+      note: r.note,
+      reviewed_by: r.reviewedBy,
+      reviewer_uid: r.reviewerUid,
+      reviewed_at: toIso(r.reviewedAt),
+    }));
+  } catch (error) {
+    wrapDbError('listDisagreementReviews', error);
   }
 }
 
@@ -795,12 +896,10 @@ export async function recordCacheEvent(hit: boolean, docId: string | null = null
           cacheMisses: hit ? documentUsageStats.cacheMisses : sql`${documentUsageStats.cacheMisses} + 1`,
           updatedAt: new Date(),
         },
-        setWhere: userId != null
-          ? sql`(${documentUsageStats.userId} = ${userId} OR ${documentUsageStats.userId} IS NULL)`
-          : undefined,
+        setWhere: userId != null ? eq(documentUsageStats.userId, userId) : sql`${documentUsageStats.userId} IS NULL`,
       });
   } catch (error) {
-    console.error('Database error [recordCacheEvent]:', error);
+    console.error('Database error [recordCacheEvent]:', redactDbError(error));
   }
 }
 
@@ -826,12 +925,10 @@ export async function recordDurationEvent(
           processingDurationSeconds: sql`${documentUsageStats.processingDurationSeconds} + ${safe}`,
           updatedAt: new Date(),
         },
-        setWhere: userId != null
-          ? sql`(${documentUsageStats.userId} = ${userId} OR ${documentUsageStats.userId} IS NULL)`
-          : undefined,
+        setWhere: userId != null ? eq(documentUsageStats.userId, userId) : sql`${documentUsageStats.userId} IS NULL`,
       });
   } catch (error) {
-    console.error('Database error [recordDurationEvent]:', error);
+    console.error('Database error [recordDurationEvent]:', redactDbError(error));
   }
 }
 
@@ -906,13 +1003,11 @@ export async function recordProviderCallEvent({
             totalTokens: sql`${documentUsageStats.totalTokens} + ${tokens}`,
             updatedAt: new Date(),
           },
-          setWhere: userId != null
-            ? sql`(${documentUsageStats.userId} = ${userId} OR ${documentUsageStats.userId} IS NULL)`
-            : undefined,
+          setWhere: userId != null ? eq(documentUsageStats.userId, userId) : sql`${documentUsageStats.userId} IS NULL`,
         });
     }
   } catch (error) {
-    console.error('Database error [recordProviderCallEvent]:', error);
+    console.error('Database error [recordProviderCallEvent]:', redactDbError(error));
   }
 }
 
@@ -935,7 +1030,7 @@ export async function recordQueueStateEvent(entry: {
       success: null,
     });
   } catch (error) {
-    console.error('Database error [recordQueueStateEvent]:', error);
+    console.error('Database error [recordQueueStateEvent]:', redactDbError(error));
   }
 }
 

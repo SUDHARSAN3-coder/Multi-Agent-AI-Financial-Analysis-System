@@ -30,17 +30,28 @@ export function ReportsPage({ execution }: ReportsPageProps) {
   useEffect(() => {
     if (!execution) {
       setReport(null);
+      setLoading(false);
       return;
     }
+    let cancelled = false;
     setLoading(true);
     setError('');
     void getReportPreview(execution.execution_id, includeEvaluation, 'complete')
-      .then((doc) => setReport(doc))
-      .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Unable to generate report preview.');
-        setReport(null);
+      .then((doc) => {
+        if (!cancelled) setReport(doc);
       })
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to generate report preview.');
+          setReport(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [execution?.execution_id, includeEvaluation]);
 
   const handleDownload = async (label: string, url: string, fallbackName: string) => {

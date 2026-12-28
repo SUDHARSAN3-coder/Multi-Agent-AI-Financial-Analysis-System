@@ -764,15 +764,21 @@ function collectResearchProvenance(structuredData, documentEvidence, agentOutput
     seen.add(key);
     refs.push({
       origin,
+      document_id: item.document_id || null,
       source,
       page,
       sheet,
       table: item.table || item.table_title || null,
-      row: item.row || null,
-      column: item.column || null,
+      table_id: item.table_id || null,
+      row: item.row || item.row_label || null,
+      column: item.column || item.column_label || null,
       metric: item.name || item.metric_name || null,
       period: item.period || null,
       reporting_scope: item.reporting_scope || null,
+      source_type: item.source_type || null,
+      extraction_confidence: item.extraction_confidence ?? null,
+      evidence_authority: item.evidence_authority || null,
+      value_type: item.value_type || null,
     });
   };
   for (const item of Array.isArray(structuredData) ? structuredData : []) pushRef('structured_data', item);

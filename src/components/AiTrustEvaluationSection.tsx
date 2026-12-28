@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -76,6 +76,14 @@ export function AiTrustEvaluationSection() {
   const [savingWeights, setSavingWeights] = useState(false);
   const [weightMsg, setWeightMsg] = useState('');
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setError('');
@@ -84,15 +92,20 @@ export function AiTrustEvaluationSection() {
         getLatestAiEvaluation(),
         getAiEvaluationHistory(),
       ]);
+      if (!mountedRef.current) return;
       setLatest(latestRes);
       setHistory(Array.isArray(histRes.runs) ? histRes.runs : []);
       if (latestRes.weights_used) {
         setWeightDraft(latestRes.weights_used);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load AI evaluation metrics.');
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Unable to load AI evaluation metrics.');
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -117,6 +130,7 @@ export function AiTrustEvaluationSection() {
   };
 
   const handleSaveWeights = async () => {
+    if (savingWeights) return;
     setSavingWeights(true);
     setWeightMsg('');
     setError('');

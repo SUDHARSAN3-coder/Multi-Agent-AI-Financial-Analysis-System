@@ -576,3 +576,71 @@ export interface EvaluationHistoryItem {
   failed: number;
   duration_ms: number;
 }
+
+export interface CurrentUserProfile {
+  uid: string;
+  email: string;
+  display_name?: string | null;
+  photo_url?: string | null;
+  role?: string;
+}
+
+export interface ReportListItem {
+  execution_id: string;
+  filename: string;
+  upload_timestamp?: string | null;
+  status?: string;
+}
+
+export interface ResearchSearchFilters {
+  document_id?: string;
+  execution_id?: string;
+  company_name?: string;
+  period?: string;
+  reporting_scope?: 'consolidated' | 'standalone' | 'unknown';
+  section_type?: string;
+  table_id?: string;
+  is_table?: boolean;
+  page_min?: number;
+  page_max?: number;
+}
+
+export interface ResearchSearchResponse {
+  status: string;
+  query: string;
+  retrieval_mode?: string;
+  vector_used?: boolean;
+  semantic_search_active?: boolean;
+  results: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface ResearchAnswerResponse {
+  status: string;
+  verification_status?: string;
+  agent?: string;
+  execution_id: string;
+  provider?: string;
+  answer: string;
+  citations?: ChatMessage['citations'];
+  rag?: Record<string, unknown>;
+  source_execution?: { filename?: string; execution_id?: string };
+}
+
+export interface AgentStatusResponse {
+  execution_id?: string;
+  latest_execution_id?: string | null;
+  orchestration_status?: string;
+  agents: Record<string, string>;
+  agent_trace: Array<Record<string, unknown>>;
+  providers?: Record<string, unknown>;
+  queue?: Array<Record<string, unknown>>;
+}
+
+export interface HealthStatusResponse {
+  status?: string;
+  enabled?: boolean;
+  reachable?: boolean;
+  [key: string]: unknown;
+}
+

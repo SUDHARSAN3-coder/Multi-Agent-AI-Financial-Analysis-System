@@ -245,7 +245,7 @@ export async function requestPython(path, options = {}) {
         state.cooldownUntil = 0;
         state.successfulRequests += 1;
         state.lastCheckedAt = new Date().toISOString();
-        if (apiKey && path !== '/api/health') state.authStatus = 'ok';
+        if (apiKey && safePath !== '/api/health') state.authStatus = 'ok';
         return {
           ok: true,
           skipped: false,

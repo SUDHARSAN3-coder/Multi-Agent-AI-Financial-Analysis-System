@@ -1,4 +1,4 @@
-import { db, isDbConfigured } from './index.ts';
+import { db, isDbConfigured, redactDbError } from './index.ts';
 import { users } from './schema.ts';
 
 export type DbUser = typeof users.$inferSelect;
@@ -64,7 +64,7 @@ export async function getOrCreateUser(
     }
     return result[0];
   } catch (error) {
-    console.error('Database user upsert failed:', error);
+    console.error('Database user upsert failed:', redactDbError(error));
     throw new Error('Database operation failed. Please try again later.', { cause: error });
   }
 }

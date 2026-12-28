@@ -61,20 +61,31 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
     void listComparisonDocuments()
       .then((list) => {
+        if (cancelled) return;
         setDocs(list);
-        if (list.length >= 1 && !leftDocId) setLeftDocId(list[0].document_id);
-        if (list.length >= 2 && !rightDocId) setRightDocId(list[1].document_id);
+        if (list.length >= 1) setLeftDocId((prev) => prev || list[0].document_id);
+        if (list.length >= 2) setRightDocId((prev) => prev || list[1].document_id);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to load comparable filings.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [execution?.execution_id]);
 
   useEffect(() => {
     if (!execution) {
       setYoy(null);
+      setLoading(false);
       return;
     }
+    let cancelled = false;
     setLoading(true);
     setError('');
     void getYoYComparison(execution.execution_id, {
@@ -83,13 +94,20 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
       scope: scope || undefined,
     })
       .then((res) => {
-        setYoy(res);
+        if (!cancelled) setYoy(res);
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Unable to load year-over-year comparison.');
-        setYoy(null);
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Unable to load year-over-year comparison.');
+          setYoy(null);
+        }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [execution?.execution_id, prevPeriod, currPeriod, scope]);
 
   // Reset manual period picks when switching documents
@@ -112,6 +130,7 @@ export function CompanyComparisonPage({ execution }: CompanyComparisonPageProps)
   }, [leftDocId, rightDocId, docs]);
 
   const runPeerCompare = async () => {
+    if (loading) return;
     if (!leftDocId || !rightDocId || leftDocId === rightDocId || !peerPeriod) {
       setError('Select two different filings with a shared reporting period.');
       return;

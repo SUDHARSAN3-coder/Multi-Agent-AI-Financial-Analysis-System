@@ -1,7 +1,9 @@
 import { relations } from 'drizzle-orm';
 import {
+  bigserial,
   boolean,
   customType,
+  date,
   doublePrecision,
   index,
   integer,
@@ -12,6 +14,7 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  uuid,
 } from 'drizzle-orm/pg-core';
 
 // PostgreSQL pgvector column type supporting variable embedding dimensions cleanly
@@ -398,6 +401,19 @@ export const documentChunks = pgTable(
     isTable: boolean('is_table').notNull().default(false),
     chunkType: text('chunk_type').notNull().default('narrative'),
     tableId: text('table_id'),
+    tableTitle: text('table_title'),
+    tableGroupId: text('table_group_id'),
+    continuedFromPage: integer('continued_from_page'),
+    rowHeadingsJson: jsonb('row_headings_json').$type<string[]>().notNull().default([]),
+    columnHeadingsJson: jsonb('column_headings_json').$type<string[]>().notNull().default([]),
+    rowLabel: text('row_label'),
+    columnLabel: text('column_label'),
+    originalValue: text('original_value'),
+    metricCode: text('metric_code'),
+    sourceType: text('source_type'),
+    extractionConfidence: doublePrecision('extraction_confidence'),
+    evidenceAuthority: text('evidence_authority'),
+    valueType: text('value_type'),
     currency: text('currency'),
     unit: text('unit'),
     chunkIndex: integer('chunk_index').notNull().default(0),
@@ -433,6 +449,188 @@ export const aiEvaluationRuns = pgTable(
   (table) => [index('ai_eval_runs_user_created_idx').on(table.userId, table.createdAt)],
 );
 
+// Normalized analyst disagreement reviews (audit trail)
+export const disagreementReviews = pgTable(
+  'disagreement_reviews',
+  {
+    reviewId: text('review_id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    executionId: text('execution_id')
+      .references(() => analysisExecutions.executionId, { onDelete: 'cascade' })
+      .notNull(),
+    disagreementId: text('disagreement_id').notNull(),
+    itemId: text('item_id'),
+    status: text('status').notNull().default('reviewed'),
+    note: text('note'),
+    reviewedBy: text('reviewed_by'),
+    reviewerUid: text('reviewer_uid'),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('disagreement_reviews_user_exec_idx').on(table.userId, table.executionId, table.reviewedAt),
+    index('disagreement_reviews_disagreement_idx').on(table.executionId, table.disagreementId),
+  ],
+);
+
+// Versioned migration tracking table
+export const schemaMigrations = pgTable('schema_migrations', {
+  version: text('version').primaryKey(),
+  description: text('description').notNull(),
+  appliedAt: timestamp('applied_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// Reconciled canonical financial tables shared with Python sidecar (migrations/001 + 002)
+export const documentTables = pgTable(
+  'document_tables',
+  {
+    tableId: text('table_id').primaryKey(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    documentId: text('document_id').notNull(),
+    tableGroupId: text('table_group_id'),
+    title: text('title').notNull(),
+    statementType: text('statement_type').notNull().default('unknown'),
+    pageNumber: integer('page_number'),
+    continuedFromPage: integer('continued_from_page'),
+    continuedFromTableId: text('continued_from_table_id'),
+    headersJson: jsonb('headers_json').$type<string[]>().notNull().default([]),
+    rowHeadingsJson: jsonb('row_headings_json').$type<string[]>().notNull().default([]),
+    currency: text('currency'),
+    unit: text('unit'),
+    parserName: text('parser_name'),
+    parserVersion: text('parser_version'),
+    qualityPassed: boolean('quality_passed').notNull().default(true),
+    qualityWarningsJson: jsonb('quality_warnings_json').$type<string[]>().notNull().default([]),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_document_tables_doc').on(table.documentId),
+    index('idx_document_tables_user_doc').on(table.userId, table.documentId),
+  ],
+);
+
+export const tableCells = pgTable(
+  'table_cells',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    tableId: text('table_id')
+      .references(() => documentTables.tableId, { onDelete: 'cascade' })
+      .notNull(),
+    rowIndex: integer('row_index').notNull(),
+    colIndex: integer('col_index').notNull(),
+    rowLabel: text('row_label'),
+    columnHeader: text('column_header'),
+    period: text('period'),
+    rawText: text('raw_text').notNull(),
+    valueNumeric: numeric('value_numeric', { precision: 24, scale: 6 }),
+    validationStatus: text('validation_status').notNull().default('NEEDS_REVIEW'),
+    bboxJson: jsonb('bbox_json').$type<Record<string, unknown>>(),
+  },
+  (table) => [uniqueIndex('table_cells_tbl_row_col_idx').on(table.tableId, table.rowIndex, table.colIndex)],
+);
+
+export const metricDictionary = pgTable('metric_dictionary', {
+  metricCode: text('metric_code').primaryKey(),
+  displayName: text('display_name').notNull(),
+  statementCategory: text('statement_category').notNull(),
+  aliasesJson: jsonb('aliases_json').$type<string[]>().notNull().default([]),
+  description: text('description'),
+});
+
+export const financialObservations = pgTable(
+  'financial_observations',
+  {
+    observationId: uuid('observation_id').defaultRandom().primaryKey(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    companyId: text('company_id').notNull(),
+    documentId: text('document_id').notNull(),
+    metricCode: text('metric_code').notNull(),
+    metricLabel: text('metric_label').notNull(),
+    financialYear: text('financial_year').notNull().default(''),
+    periodStart: date('period_start'),
+    periodEnd: date('period_end'),
+    periodType: text('period_type').notNull().default('annual'),
+    statementType: text('statement_type').notNull().default('unknown'),
+    valueRawText: text('value_raw_text').notNull(),
+    valueNumeric: numeric('value_numeric', { precision: 24, scale: 6 }),
+    currency: text('currency'),
+    unit: text('unit'),
+    scaleFactor: numeric('scale_factor', { precision: 20, scale: 6 }).notNull().default('1'),
+    sourcePage: integer('source_page'),
+    tableId: text('table_id'),
+    rowIndex: integer('row_index'),
+    columnIndex: integer('column_index'),
+    rowLabel: text('row_label'),
+    columnHeader: text('column_header'),
+    evidenceText: text('evidence_text'),
+    validationStatus: text('validation_status').notNull().default('NEEDS_REVIEW'),
+    reviewReason: text('review_reason'),
+    extractionModel: text('extraction_model'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_financial_observation').on(
+      table.companyId,
+      table.documentId,
+      table.metricCode,
+      table.financialYear,
+      table.statementType,
+    ),
+    index('idx_fin_obs_doc').on(table.documentId),
+    index('idx_fin_obs_user_doc').on(table.userId, table.documentId),
+    index('idx_fin_obs_lookup').on(
+      table.companyId,
+      table.metricCode,
+      table.financialYear,
+      table.statementType,
+    ),
+    index('idx_fin_obs_status').on(table.validationStatus),
+  ],
+);
+
+export const validationResults = pgTable('validation_results', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  observationId: uuid('observation_id')
+    .references(() => financialObservations.observationId, { onDelete: 'cascade' })
+    .notNull(),
+  checkName: text('check_name').notNull(),
+  passed: boolean('passed').notNull(),
+  severity: text('severity').notNull().default('info'),
+  detail: text('detail'),
+  checkedAt: timestamp('checked_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const agentRuns = pgTable(
+  'agent_runs',
+  {
+    runId: uuid('run_id').defaultRandom().primaryKey(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    workflowType: text('workflow_type').notNull(),
+    documentId: text('document_id'),
+    graphVersion: text('graph_version').notNull().default('2.0'),
+    status: text('status').notNull(),
+    currentNode: text('current_node'),
+    retryCount: integer('retry_count').notNull().default(0),
+    startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (table) => [index('idx_agent_runs_user_doc').on(table.userId, table.documentId)],
+);
+
+export const workflowEvents = pgTable('workflow_events', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  runId: uuid('run_id')
+    .references(() => agentRuns.runId, { onDelete: 'cascade' })
+    .notNull(),
+  nodeName: text('node_name').notNull(),
+  status: text('status').notNull(),
+  durationMs: integer('duration_ms'),
+  payloadJson: jsonb('payload_json').$type<Record<string, unknown>>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 // Drizzle Relations
 export const usersRelations = relations(users, ({ many }) => ({
   companies: many(companies),
@@ -443,6 +641,7 @@ export const usersRelations = relations(users, ({ many }) => ({
   comparisons: many(companyComparisons),
   conversations: many(chatConversations),
   reports: many(generatedReports),
+  disagreementReviews: many(disagreementReviews),
 }));
 
 export const sessionsRelations = relations(researchSessions, ({ one, many }) => ({
@@ -458,6 +657,7 @@ export const executionsRelations = relations(analysisExecutions, ({ one, many })
   risks: many(riskFindings),
   conversations: many(chatConversations),
   reports: many(generatedReports),
+  disagreementReviews: many(disagreementReviews),
 }));
 
 export const conversationsRelations = relations(chatConversations, ({ one, many }) => ({

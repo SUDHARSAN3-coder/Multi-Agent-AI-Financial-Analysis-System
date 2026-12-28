@@ -5,11 +5,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { and, asc, desc, eq, gte, isNotNull, lte, sql } from 'drizzle-orm';
-import { db, isDbConfigured } from '../src/db/index.ts';
+import { db, isDbConfigured, redactDbError, validateVectorDimensions } from '../src/db/index.ts';
 import { documentChunks } from '../src/db/schema.ts';
 import { embedTexts, embedTextsWithProgress, isGeminiConfigured, EMBEDDING_MODEL } from './geminiClient.js';
 import { computeFinancialRetrievalSignals, extractNumericTokens } from './ragContext.js';
 import { appCache } from './cache.js';
+
+export function checkPgvectorCompatibility() {
+  const rawDim = Number.parseInt(String(process.env.EMBEDDING_DIM ?? ''), 10);
+  const configuredDim = Number.isInteger(rawDim) && rawDim > 0 ? rawDim : null;
+  const nodeModel = EMBEDDING_MODEL || null;
+  const warnings = [];
+  if (!isDbConfigured) {
+    warnings.push('PostgreSQL is not configured; pgvector storage inactive (in-memory BM25 fallback active).');
+  }
+  if (!configuredDim) {
+    warnings.push('EMBEDDING_DIM is not explicitly set; document_chunks.embedding uses unconstrained vector column.');
+  }
+  return {
+    db_configured: isDbConfigured,
+    store_table: 'document_chunks',
+    embedding_column_type: 'vector (unconstrained)',
+    node_embedding_model: nodeModel,
+    configured_embedding_dim: configuredDim,
+    embeddings_api_configured: isGeminiConfigured(),
+    python_default_model_note: 'BAAI/bge-small-en-v1.5 (384 dims) unless EMBEDDING_MODEL and EMBEDDING_DIM match.',
+    fixed_dim_vector_index_created: false,
+    warnings,
+  };
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,6 +131,23 @@ function mapRow(row) {
     periods: Array.isArray(row.periodsJson) ? row.periodsJson : [],
     reporting_scope: row.reportingScope,
     is_table: Boolean(row.isTable),
+    chunk_type: row.chunkType || 'narrative',
+    table_id: row.tableId || null,
+    table_title: row.tableTitle || null,
+    table_group_id: row.tableGroupId || null,
+    continued_from_page: row.continuedFromPage ?? null,
+    row_headings: Array.isArray(row.rowHeadingsJson) ? row.rowHeadingsJson : [],
+    column_headings: Array.isArray(row.columnHeadingsJson) ? row.columnHeadingsJson : [],
+    row_label: row.rowLabel || null,
+    column_label: row.columnLabel || null,
+    original_value: row.originalValue ?? null,
+    metric_code: row.metricCode || null,
+    source_type: row.sourceType || null,
+    extraction_confidence: row.extractionConfidence ?? null,
+    evidence_authority: row.evidenceAuthority || null,
+    value_type: row.valueType || null,
+    currency: row.currency || '',
+    unit: row.unit || '',
     chunk_index: row.chunkIndex,
     text: row.text,
     tokens: Array.isArray(row.tokensJson) ? row.tokensJson : [],
@@ -170,6 +211,93 @@ function parseHeaderField(text, label) {
   return m ? m[1].trim() : null;
 }
 
+function normalizeSnippetFingerprint(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[^a-z0-9.]+/g, ' ')
+    .trim()
+    .slice(0, 260);
+}
+
+/**
+ * Deduplicates overlapping or repeated evidence chunks while preserving the highest-ranked
+ * instance and never collapsing distinct documents, pages, sheets, or reporting scopes.
+ */
+export function deduplicateSearchResults(results = []) {
+  const seen = new Set();
+  const deduped = [];
+  let removedCount = 0;
+  for (const item of results || []) {
+    if (!item || typeof item !== 'object') continue;
+    const fp = normalizeSnippetFingerprint(item.text);
+    const key = [
+      item.document_id || item.source || '',
+      item.page ?? '',
+      item.sheet ?? '',
+      item.table_id || '',
+      String(item.reporting_scope || 'unknown').toLowerCase(),
+      fp,
+    ].join('|');
+    if (seen.has(key)) {
+      removedCount += 1;
+      continue;
+    }
+    seen.add(key);
+    deduped.push(item);
+  }
+  return { results: deduped, duplicates_removed: removedCount };
+}
+
+/**
+ * Shared Reciprocal Rank Fusion (RRF) + financial signal ranker used by both
+ * live pgvector hybrid search and deterministic mocked hybrid tests.
+ */
+export function rankHybridRrf({
+  candidates = [],
+  bm25RankMap = new Map(),
+  bm25ScoreMap = new Map(),
+  vectorRankMap = new Map(),
+  vectorScoreMap = new Map(),
+  query = '',
+  mode = 'hybrid',
+  vectorUsed = false,
+  rrfK = 60,
+} = {}) {
+  return (candidates || []).map((rec) => {
+    const bm25Score = bm25ScoreMap.get(rec.id) || 0;
+    const vectorScore = vectorScoreMap.get(rec.id) ?? null;
+    const signals = computeFinancialRetrievalSignals(query, rec);
+    let combinedScore = 0;
+
+    if (vectorUsed && mode === 'vector') {
+      combinedScore = vectorScore ?? 0;
+    } else if (vectorUsed) {
+      const vRank = vectorRankMap.get(rec.id);
+      const lRank = bm25RankMap.get(rec.id);
+      combinedScore =
+        (vRank ? 1 / (rrfK + vRank) : 0) +
+        (lRank && bm25Score > 0 ? 1 / (rrfK + lRank) : 0) +
+        signals.exact_numeric_score * 0.03 +
+        signals.period_match_score * 0.01 +
+        signals.metric_specificity_score * 0.012 +
+        (signals.scope_match === 'exact' ? 0.012 : signals.scope_match === 'mismatch' ? -0.02 : 0) +
+        (signals.period_mismatch ? -0.015 : 0) +
+        (signals.table_boost > 0 ? 0.008 : 0);
+    } else {
+      combinedScore = bm25Score + signals.total_boost;
+    }
+
+    return {
+      rec,
+      bm25Score,
+      vectorScore,
+      signals,
+      combinedScore,
+    };
+  }).sort((a, b) => b.combinedScore - a.combinedScore);
+}
+
 function hydrateChunkEvidence(rec) {
   const meta = memChunkMeta.get(rec.id) || {};
   const tableId = rec.table_id || meta.table_id || parseHeaderField(rec.text, 'TableID') || null;
@@ -187,6 +315,14 @@ function hydrateChunkEvidence(rec) {
   const rowHeadings = Array.isArray(rec.row_headings) && rec.row_headings.length
     ? rec.row_headings
     : (Array.isArray(meta.row_headings) ? meta.row_headings : []);
+  const sourceType = rec.source_type || meta.source_type || rec.section_type || null;
+  const extractionConfidence = rec.extraction_confidence ?? meta.extraction_confidence ?? null;
+  const evidenceAuthority = rec.evidence_authority || meta.evidence_authority || null;
+  const valueType = rec.value_type || meta.value_type || null;
+  const rowLabel = rec.row_label || meta.row_label || null;
+  const columnLabel = rec.column_label || meta.column_label || null;
+  const originalValue = rec.original_value ?? meta.original_value ?? null;
+  const metricCode = rec.metric_code || meta.metric_code || null;
 
   let structuredTable = null;
   if (tableId) {
@@ -203,6 +339,14 @@ function hydrateChunkEvidence(rec) {
     unit,
     column_headings: columnHeadings,
     row_headings: rowHeadings,
+    source_type: sourceType,
+    extraction_confidence: extractionConfidence,
+    evidence_authority: evidenceAuthority,
+    value_type: valueType,
+    row_label: rowLabel,
+    column_label: columnLabel,
+    original_value: originalValue,
+    metric_code: metricCode,
     structured_table: structuredTable
       ? {
           table_id: structuredTable.table_id,
@@ -229,12 +373,21 @@ function hydrateChunkEvidence(rec) {
       sheet: rec.sheet ?? null,
       table: tableTitle,
       table_id: tableId,
+      row: rowLabel,
+      column: columnLabel,
+      original_value: originalValue,
+      metric_code: metricCode,
       continued_from_page: continuedFromPage,
       column_headings: columnHeadings,
       row_headings: rowHeadings,
       currency,
       unit,
+      periods: Array.isArray(rec.periods) ? rec.periods : [],
       reporting_scope: rec.reporting_scope || 'unknown',
+      source_type: sourceType,
+      extraction_confidence: extractionConfidence,
+      evidence_authority: evidenceAuthority,
+      value_type: valueType,
       excerpt: String(rec.text || '').slice(0, 600),
     },
   };
@@ -368,8 +521,17 @@ class PostgresVectorStore {
         'GEMINI_API_KEY is not configured; chunks stored in PostgreSQL for BM25 lexical retrieval only (semantic vector search inactive).';
     }
 
+    const expectedDimRaw = Number.parseInt(String(process.env.EMBEDDING_DIM ?? ''), 10);
+    const expectedDim = Number.isInteger(expectedDimRaw) && expectedDimRaw > 0 ? expectedDimRaw : null;
+
     const values = chunks.map((chunk, idx) => {
-      const vec = Array.isArray(vectors[idx]) && vectors[idx].length ? vectors[idx] : null;
+      const candidateVec = Array.isArray(vectors[idx]) && vectors[idx].length ? vectors[idx] : null;
+      const vecCheck = candidateVec ? validateVectorDimensions(candidateVec, expectedDim) : null;
+      const vec = vecCheck && vecCheck.valid ? candidateVec : null;
+      if (candidateVec && vecCheck && !vecCheck.valid && !embeddingError) {
+        embeddingError = `Vector validation rejected chunk ${idx}: ${vecCheck.reason}`;
+      }
+      const conf = chunk.extraction_confidence ?? chunk.evidence?.extraction_confidence ?? null;
       return {
         id: `${uid}::${docId}::${idx}`,
         userId: uid,
@@ -387,6 +549,31 @@ class PostgresVectorStore {
         periodsJson: Array.isArray(chunk.periods) ? chunk.periods.map(String) : [],
         reportingScope: String(chunk.reporting_scope || 'unknown').toLowerCase(),
         isTable: Boolean(chunk.is_table),
+        chunkType: String(chunk.chunk_type || (chunk.is_table ? 'table' : 'narrative')),
+        tableId: chunk.table_id || chunk.evidence?.table_id || null,
+        tableTitle: chunk.table_title || chunk.section_heading || chunk.evidence?.table || null,
+        tableGroupId: chunk.table_group_id || null,
+        continuedFromPage:
+          chunk.continued_from_page != null && Number.isInteger(Number(chunk.continued_from_page))
+            ? Number(chunk.continued_from_page)
+            : null,
+        rowHeadingsJson: Array.isArray(chunk.row_headings) ? chunk.row_headings.map(String) : [],
+        columnHeadingsJson: Array.isArray(chunk.column_headings) ? chunk.column_headings.map(String) : [],
+        rowLabel: chunk.row_label || chunk.row || chunk.evidence?.row || null,
+        columnLabel: chunk.column_label || chunk.column || chunk.evidence?.column || null,
+        originalValue:
+          chunk.original_value != null
+            ? String(chunk.original_value)
+            : chunk.evidence?.original_value != null
+              ? String(chunk.evidence.original_value)
+              : null,
+        metricCode: chunk.metric_code || null,
+        sourceType: chunk.source_type || chunk.evidence?.source_type || chunk.chunk_type || null,
+        extractionConfidence: conf !== null && Number.isFinite(Number(conf)) ? Number(conf) : null,
+        evidenceAuthority: chunk.evidence_authority || chunk.evidence?.evidence_authority || null,
+        valueType: chunk.value_type || chunk.evidence?.value_type || null,
+        currency: chunk.currency ? String(chunk.currency) : null,
+        unit: chunk.unit ? String(chunk.unit) : null,
         chunkIndex: idx,
         text: String(chunk.text || ''),
         tokensJson: tokenizeForSearch(`${chunk.section_heading || ''} ${chunk.table_title || ''} ${(chunk.row_headings || []).join(' ')} ${(chunk.column_headings || []).join(' ')} ${chunk.text || ''}`),
@@ -396,21 +583,30 @@ class PostgresVectorStore {
       };
     });
 
-    // Store rich table/evidence metadata alongside chunk IDs (and optional structured tables)
+    // Store rich table/evidence metadata alongside chunk IDs (never invent missing fields)
     for (let i = 0; i < values.length; i++) {
       const chunk = chunks[i];
       const v = values[i];
+      const conf = chunk.extraction_confidence ?? chunk.evidence?.extraction_confidence ?? null;
       memChunkMeta.set(v.id, {
         user_id: uid,
         document_id: docId,
-        table_id: chunk.table_id || null,
-        table_title: chunk.table_title || chunk.section_heading || null,
+        table_id: chunk.table_id || chunk.evidence?.table_id || null,
+        table_title: chunk.table_title || chunk.section_heading || chunk.evidence?.table || null,
         table_group_id: chunk.table_group_id || null,
         continued_from_page: chunk.continued_from_page ?? null,
         row_headings: Array.isArray(chunk.row_headings) ? chunk.row_headings.map(String) : [],
         column_headings: Array.isArray(chunk.column_headings) ? chunk.column_headings.map(String) : [],
         currency: chunk.currency || '',
         unit: chunk.unit || '',
+        source_type: chunk.source_type || chunk.evidence?.source_type || chunk.chunk_type || null,
+        extraction_confidence: conf !== null && Number.isFinite(Number(conf)) ? Number(conf) : null,
+        evidence_authority: chunk.evidence_authority || chunk.evidence?.evidence_authority || null,
+        value_type: chunk.value_type || chunk.evidence?.value_type || null,
+        row_label: chunk.row_label || chunk.row || chunk.evidence?.row || null,
+        column_label: chunk.column_label || chunk.column || chunk.evidence?.column || null,
+        original_value: chunk.original_value ?? chunk.evidence?.original_value ?? null,
+        metric_code: chunk.metric_code || null,
       });
     }
     if (Array.isArray(options.tables) && options.tables.length) {
@@ -447,6 +643,14 @@ class PostgresVectorStore {
           column_headings: meta.column_headings,
           currency: meta.currency,
           unit: meta.unit,
+          source_type: meta.source_type,
+          extraction_confidence: meta.extraction_confidence,
+          evidence_authority: meta.evidence_authority,
+          value_type: meta.value_type,
+          row_label: meta.row_label,
+          column_label: meta.column_label,
+          original_value: meta.original_value,
+          metric_code: meta.metric_code,
           text: v.text,
           tokens: v.tokensJson,
           embedding: v.embedding,
@@ -490,18 +694,21 @@ class PostgresVectorStore {
     };
   }
 
-  async search(query, { userId, filters = {}, topK = 6, mode = 'hybrid' } = {}) {
+  async search(query, { userId, filters = {}, topK = 6, mode = 'hybrid', mockVectorHits = null } = {}) {
     const uid = assertValidUserId(userId);
     const safeTopK = Math.max(1, Math.min(Number(topK) || 6, 30));
     const scopedDocId = filters.document_id || filters.execution_id || null;
+    const useMockVec = Array.isArray(mockVectorHits);
     const retrievalCacheKey = appCache.buildKey('retrieval', {
       userId: uid,
       docId: scopedDocId || 'all_docs',
       payload: { query: String(query || '').trim().toLowerCase(), filters, topK: safeTopK, mode },
     });
-    const cachedHit = appCache.get(retrievalCacheKey, 'retrieval');
-    if (cachedHit.hit) {
-      return { ...cachedHit.value, cache_hit: true };
+    if (!useMockVec) {
+      const cachedHit = appCache.get(retrievalCacheKey, 'retrieval');
+      if (cachedHit.hit) {
+        return { ...cachedHit.value, cache_hit: true };
+      }
     }
 
     if (!isDbConfigured) {
@@ -509,8 +716,8 @@ class PostgresVectorStore {
       const candidates = [...memChunks.values()].filter((rec) => {
         if (rec.user_id !== uid) return false;
         if (docId && rec.document_id !== String(docId)) return false;
-        if (filters.reporting_scope && rec.reporting_scope !== String(filters.reporting_scope).trim().toLowerCase()) return false;
-        if (filters.section_type && rec.section_type !== String(filters.section_type).trim().toLowerCase()) return false;
+        if (filters.reporting_scope && String(rec.reporting_scope || 'unknown').toLowerCase() !== String(filters.reporting_scope).trim().toLowerCase()) return false;
+        if (filters.section_type && String(rec.section_type || 'general').toLowerCase() !== String(filters.section_type).trim().toLowerCase()) return false;
         if ((filters.is_table === true || filters.is_table === false) && Boolean(rec.is_table) !== Boolean(filters.is_table)) return false;
         if (filters.table_id && (rec.table_id || memChunkMeta.get(rec.id)?.table_id) !== String(filters.table_id)) return false;
         if (Number.isFinite(Number(filters.page_min)) && (rec.page == null || rec.page < Number(filters.page_min))) return false;
@@ -525,6 +732,7 @@ class PostgresVectorStore {
           semantic_search_active: false,
           vector_used: false,
           exact_numeric_matches: 0,
+          duplicates_removed: 0,
           embedding_status: 'in_memory_fallback',
           embedding_error: 'PostgreSQL is not configured; using in-memory BM25 + exact numerical retrieval.',
           embedding_model: null,
@@ -535,15 +743,43 @@ class PostgresVectorStore {
         };
       }
       const queryTokens = tokenizeForSearch(query);
-      const ranked = computeBm25Scores(queryTokens, candidates)
-        .map(({ rec, score }) => {
-          const signals = computeFinancialRetrievalSignals(query, rec);
-          return { rec, bm25Score: score, signals, totalScore: score + signals.total_boost };
-        })
-        .sort((a, b) => b.totalScore - a.totalScore);
-      const positive = ranked.filter((item) => item.totalScore > 0);
+      const bm25Ranked = computeBm25Scores(queryTokens, candidates).sort((a, b) => b.score - a.score);
+      const bm25RankMap = new Map();
+      const bm25ScoreMap = new Map();
+      bm25Ranked.forEach((item, rank) => {
+        bm25RankMap.set(item.rec.id, rank + 1);
+        bm25ScoreMap.set(item.rec.id, item.score);
+      });
+
+      const vectorRankMap = new Map();
+      const vectorScoreMap = new Map();
+      let vectorUsed = false;
+      if (useMockVec && mode !== 'bm25') {
+        const candidateIds = new Set(candidates.map((c) => c.id));
+        const validHits = mockVectorHits
+          .filter((h) => h && candidateIds.has(h.id))
+          .sort((a, b) => (Number(b.similarity) || 0) - (Number(a.similarity) || 0));
+        validHits.forEach((h, rank) => {
+          vectorRankMap.set(h.id, rank + 1);
+          vectorScoreMap.set(h.id, Number(h.similarity) || 0);
+        });
+        vectorUsed = validHits.length > 0;
+      }
+
+      const ranked = rankHybridRrf({
+        candidates,
+        bm25RankMap,
+        bm25ScoreMap,
+        vectorRankMap,
+        vectorScoreMap,
+        query,
+        mode,
+        vectorUsed,
+      });
+
+      const positive = ranked.filter((item) => item.combinedScore > 0);
       const hasNumericHits = ranked.some((item) => item.signals.matched_numbers.length > 0);
-      const results = (positive.length ? positive : ranked).slice(0, safeTopK).map(({ rec, bm25Score, signals, totalScore }) => {
+      const hydrated = (vectorUsed ? ranked : (positive.length ? positive : ranked)).map(({ rec, bm25Score, vectorScore, signals, combinedScore }) => {
         const evidenceMeta = hydrateChunkEvidence(rec);
         return {
           id: rec.id,
@@ -560,34 +796,43 @@ class PostgresVectorStore {
           is_table: rec.is_table,
           ...evidenceMeta,
           text: rec.text,
-          score: Math.round(totalScore * 10000) / 10000,
+          score: Math.round(combinedScore * 10000) / 10000,
           bm25_score: Math.round(bm25Score * 10000) / 10000,
           exact_numeric_score: signals.exact_numeric_score,
           matched_numbers: signals.matched_numbers,
           matched_periods: signals.matched_periods,
+          matched_metric_phrases: signals.matched_metric_phrases,
+          scope_match: signals.scope_match,
           table_boost: signals.table_boost,
-          cosine_similarity: null,
+          cosine_similarity: vectorScore !== null ? Math.round(vectorScore * 10000) / 10000 : null,
         };
       });
+      const { results: dedupedResults, duplicates_removed: duplicatesRemoved } = deduplicateSearchResults(hydrated);
+      const results = dedupedResults.slice(0, safeTopK);
       const memOut = {
         results,
-        retrieval_mode: hasNumericHits ? 'bm25_numeric_lexical' : 'bm25_lexical_only',
+        retrieval_mode: vectorUsed
+          ? (mode === 'vector' ? 'dense_vector_cosine_mocked' : 'hybrid_vector_bm25_numeric_rrf_mocked')
+          : (hasNumericHits ? 'bm25_numeric_lexical' : 'bm25_lexical_only'),
         bm25_engine: 'in_memory_bm25_plus_numeric',
         fts_prefilter_used: false,
-        semantic_search_active: false,
-        vector_used: false,
+        semantic_search_active: vectorUsed,
+        vector_used: vectorUsed,
         exact_numeric_matches: results.reduce((sum, r) => sum + (r.matched_numbers?.length || 0), 0),
-        embedding_status: 'in_memory_fallback',
-        embedding_error: 'PostgreSQL is not configured; using in-memory BM25 + exact numerical retrieval.',
-        embedding_model: null,
-        embedded_candidates: 0,
+        duplicates_removed: duplicatesRemoved,
+        embedding_status: vectorUsed ? 'mocked_for_test' : 'in_memory_fallback',
+        embedding_error: vectorUsed ? null : 'PostgreSQL is not configured; using in-memory BM25 + exact numerical retrieval.',
+        embedding_model: vectorUsed ? 'mock-vector' : null,
+        embedded_candidates: vectorUsed ? vectorRankMap.size : 0,
         total_candidates: candidates.length,
         total_matching_in_db: candidates.length,
         filters_applied: filters,
         persistence: 'in_memory_fallback',
         cache_hit: false,
       };
-      appCache.set(retrievalCacheKey, memOut, { namespace: 'retrieval', userId: uid, docId: scopedDocId || 'all_docs' });
+      if (!useMockVec) {
+        appCache.set(retrievalCacheKey, memOut, { namespace: 'retrieval', userId: uid, docId: scopedDocId || 'all_docs' });
+      }
       return memOut;
     }
 
@@ -609,6 +854,23 @@ class PostgresVectorStore {
       periodsJson: documentChunks.periodsJson,
       reportingScope: documentChunks.reportingScope,
       isTable: documentChunks.isTable,
+      chunkType: documentChunks.chunkType,
+      tableId: documentChunks.tableId,
+      tableTitle: documentChunks.tableTitle,
+      tableGroupId: documentChunks.tableGroupId,
+      continuedFromPage: documentChunks.continuedFromPage,
+      rowHeadingsJson: documentChunks.rowHeadingsJson,
+      columnHeadingsJson: documentChunks.columnHeadingsJson,
+      rowLabel: documentChunks.rowLabel,
+      columnLabel: documentChunks.columnLabel,
+      originalValue: documentChunks.originalValue,
+      metricCode: documentChunks.metricCode,
+      sourceType: documentChunks.sourceType,
+      extractionConfidence: documentChunks.extractionConfidence,
+      evidenceAuthority: documentChunks.evidenceAuthority,
+      valueType: documentChunks.valueType,
+      currency: documentChunks.currency,
+      unit: documentChunks.unit,
       chunkIndex: documentChunks.chunkIndex,
       text: documentChunks.text,
       tokensJson: documentChunks.tokensJson,
@@ -752,7 +1014,7 @@ class PostgresVectorStore {
         }
       } catch (err) {
         embeddingStatus = 'embeddings_failed';
-        embeddingError = `Vector similarity query failed: ${err.message}. Falling back to BM25 lexical retrieval.`;
+        embeddingError = `Vector similarity query failed: ${redactDbError(err)}. Falling back to BM25 lexical retrieval.`;
       }
     }
 
@@ -784,29 +1046,21 @@ class PostgresVectorStore {
       bm25ScoreMap.set(item.rec.id, item.score);
     });
 
-    // 4. Truthful scoring: dense cosine, RRF hybrid (k=60) + exact numeric/period/table signals, or BM25+numeric fallback
-    const rrfK = 60;
-    const scored = candidates.map((rec) => {
-      const bm25Score = bm25ScoreMap.get(rec.id) || 0;
-      const vectorScore = vectorScoreMap.get(rec.id) ?? null;
-      const signals = computeFinancialRetrievalSignals(query, rec);
-      let combinedScore = 0;
-
-      if (vectorUsed && mode === 'vector') {
-        combinedScore = vectorScore ?? 0;
-      } else if (vectorUsed) {
-        const vRank = vectorRankMap.get(rec.id);
-        const lRank = bm25RankMap.get(rec.id);
-        combinedScore =
-          (vRank ? 1 / (rrfK + vRank) : 0) +
-          (lRank && bm25Score > 0 ? 1 / (rrfK + lRank) : 0) +
-          signals.exact_numeric_score * 0.03 +
-          signals.period_match_score * 0.01 +
-          (signals.table_boost > 0 ? 0.008 : 0);
-      } else {
-        combinedScore = bm25Score + signals.total_boost;
-      }
-
+    // 4. Shared RRF hybrid scoring (k=60) + financial signals + deduplication
+    const rankedPg = rankHybridRrf({
+      candidates,
+      bm25RankMap,
+      bm25ScoreMap,
+      vectorRankMap,
+      vectorScoreMap,
+      query,
+      mode,
+      vectorUsed,
+      rrfK: 60,
+    });
+    const positive = rankedPg.filter((item) => item.combinedScore > 0);
+    const hasNumericHits = rankedPg.some((item) => item.signals.matched_numbers.length > 0);
+    const hydratedPg = (vectorUsed ? rankedPg : positive.length ? positive : rankedPg).map(({ rec, bm25Score, vectorScore, signals, combinedScore }) => {
       const evidenceMeta = hydrateChunkEvidence(rec);
       return {
         id: rec.id,
@@ -828,15 +1082,14 @@ class PostgresVectorStore {
         exact_numeric_score: signals.exact_numeric_score,
         matched_numbers: signals.matched_numbers,
         matched_periods: signals.matched_periods,
+        matched_metric_phrases: signals.matched_metric_phrases,
+        scope_match: signals.scope_match,
         table_boost: signals.table_boost,
         cosine_similarity: vectorScore !== null ? Math.round(vectorScore * 10000) / 10000 : null,
       };
     });
-
-    scored.sort((a, b) => b.score - a.score);
-    const positive = scored.filter((item) => item.score > 0);
-    const hasNumericHits = scored.some((item) => item.matched_numbers.length > 0);
-    const results = (vectorUsed ? scored : positive.length ? positive : scored).slice(0, safeTopK);
+    const { results: dedupedPg, duplicates_removed: duplicatesRemovedPg } = deduplicateSearchResults(hydratedPg);
+    const results = dedupedPg.slice(0, safeTopK);
 
     const pgOut = {
       results,
@@ -852,6 +1105,7 @@ class PostgresVectorStore {
       semantic_search_active: vectorUsed,
       vector_used: vectorUsed,
       exact_numeric_matches: results.reduce((sum, r) => sum + (r.matched_numbers?.length || 0), 0),
+      duplicates_removed: duplicatesRemovedPg,
       embedding_status: embeddingStatus,
       embedding_error: embeddingError,
       embedding_model: vectorModel,
@@ -888,6 +1142,23 @@ class PostgresVectorStore {
         periodsJson: documentChunks.periodsJson,
         reportingScope: documentChunks.reportingScope,
         isTable: documentChunks.isTable,
+        chunkType: documentChunks.chunkType,
+        tableId: documentChunks.tableId,
+        tableTitle: documentChunks.tableTitle,
+        tableGroupId: documentChunks.tableGroupId,
+        continuedFromPage: documentChunks.continuedFromPage,
+        rowHeadingsJson: documentChunks.rowHeadingsJson,
+        columnHeadingsJson: documentChunks.columnHeadingsJson,
+        rowLabel: documentChunks.rowLabel,
+        columnLabel: documentChunks.columnLabel,
+        originalValue: documentChunks.originalValue,
+        metricCode: documentChunks.metricCode,
+        sourceType: documentChunks.sourceType,
+        extractionConfidence: documentChunks.extractionConfidence,
+        evidenceAuthority: documentChunks.evidenceAuthority,
+        valueType: documentChunks.valueType,
+        currency: documentChunks.currency,
+        unit: documentChunks.unit,
         chunkIndex: documentChunks.chunkIndex,
         text: documentChunks.text,
         tokensJson: documentChunks.tokensJson,

@@ -114,9 +114,13 @@ const upload = multer({
 });
 
 function sendDbError(res, err, fallback = 'Database operation failed. Please try again later.') {
-  console.error('API database error:', err);
-  const status = err?.status && Number.isInteger(err.status) ? err.status : 500;
-  res.status(status).json({ detail: status >= 500 ? fallback : err.message || fallback });
+  console.error('API database error:', redactSecrets(err?.message || err));
+  const rawStatus = Number(err?.status ?? err?.statusCode);
+  const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+  const detail = status >= 500
+    ? fallback
+    : redactSecrets(err?.message || fallback);
+  res.status(status).json({ detail });
 }
 
 function compactWorkflowForStorage(workflow) {
@@ -368,8 +372,13 @@ app.post('/api/evaluation/run', requireAuth, createRateLimiter('evaluation', { t
     });
     res.json(run);
   } catch (err) {
-    const status = err?.status && Number.isInteger(err.status) ? err.status : 500;
-    res.status(status).json({ detail: err?.message || 'Automated evaluation run failed.' });
+    const rawStatus = Number(err?.status ?? err?.statusCode);
+    const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+    res.status(status).json({
+      detail: status >= 500
+        ? 'Automated evaluation run failed.'
+        : redactSecrets(err?.message || 'Automated evaluation run failed.'),
+    });
   }
 });
 
@@ -435,9 +444,14 @@ app.get('/api/sessions/:sessionId', requireAuth, async (req, res) => {
 });
 
 app.patch('/api/sessions/:sessionId', requireAuth, createRateLimiter('mutation'), async (req, res) => {
+  if (req.body?.name !== undefined) {
+    if (typeof req.body.name !== 'string' || !req.body.name.trim()) {
+      return res.status(422).json({ detail: 'Session name cannot be empty.' });
+    }
+  }
   try {
     const item = await updateSessionRecord(req.dbUser.id, req.params.sessionId, {
-      name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+      name: typeof req.body?.name === 'string' ? req.body.name.trim() : undefined,
       description: req.body?.description !== undefined ? req.body.description : undefined,
       status: typeof req.body?.status === 'string' ? req.body.status : undefined,
     });
@@ -684,6 +698,8 @@ app.post('/api/documents/:executionId/retrieval-evaluation/run', requireAuth, cr
         query: `${label} ${m.period || ''}`.trim(),
         filters: { document_id: executionId },
       };
+      if (m.period) tc.expected_period = String(m.period);
+      if (m.reporting_scope && m.reporting_scope !== 'unknown') tc.expected_scope = String(m.reporting_scope);
       if (m.page !== null && m.page !== undefined) tc.expected_pages = [Number(m.page)];
       else if (m.sheet) tc.expected_sheets = [String(m.sheet)];
       if (m.source_text || m.evidence) {
@@ -1021,7 +1037,11 @@ app.get('/api/comparison/year-over-year/:executionId', requireAuth, createRateLi
 
 app.post('/api/comparison/compare', requireAuth, createRateLimiter('query', { timeoutMs: 30000 }), async (req, res) => {
   const p = req.body || {};
-  const mode = p.mode === 'periods' ? 'periods' : 'companies';
+  const rawMode = p.mode === undefined || p.mode === null || p.mode === '' ? 'companies' : String(p.mode).trim();
+  if (rawMode !== 'companies' && rawMode !== 'periods') {
+    return res.status(422).json({ detail: 'Comparison mode must be "companies" or "periods".' });
+  }
+  const mode = rawMode;
   if (!p.left_document_id) return res.status(422).json({ detail: 'left_document_id is required.' });
   try {
     const leftResult = await getExecutionRecord(req.dbUser.id, String(p.left_document_id));
@@ -1077,11 +1097,21 @@ app.post('/api/comparison/compare', requireAuth, createRateLimiter('query', { ti
     });
 
     result.analyst_explanation = buildPeerExplanation(result);
+    const safeConfiguration = {
+      mode,
+      left_document_id: String(p.left_document_id),
+      right_document_id: p.right_document_id ? String(p.right_document_id) : null,
+      period: p.period ? String(p.period) : null,
+      previous_period: p.previous_period ? String(p.previous_period) : null,
+      current_period: p.current_period ? String(p.current_period) : null,
+      scope: p.scope ? String(p.scope) : null,
+      confirm_company_identity: Boolean(p.confirm_company_identity),
+    };
     const comparisonId = await saveComparisonRecord(req.dbUser.id, {
       ...result,
       comparison_kind: 'peer',
-      document_ids: [p.left_document_id, ...(p.right_document_id ? [p.right_document_id] : [])],
-      configuration: p,
+      document_ids: [String(p.left_document_id), ...(p.right_document_id ? [String(p.right_document_id)] : [])],
+      configuration: safeConfiguration,
     });
     result.comparison_id = comparisonId;
     res.json(result);
@@ -1282,6 +1312,13 @@ async function generateResearchAnswer(userId, executionId, question, history) {
     continued_from_page: chunk.continued_from_page ?? null,
     column_headings: Array.isArray(chunk.column_headings) ? chunk.column_headings : [],
     row_headings: Array.isArray(chunk.row_headings) ? chunk.row_headings : [],
+    row_label: chunk.row_label || null,
+    column_label: chunk.column_label || null,
+    original_value: chunk.original_value ?? null,
+    source_type: chunk.source_type || chunk.section_type || null,
+    extraction_confidence: chunk.extraction_confidence ?? null,
+    evidence_authority: chunk.evidence_authority || null,
+    value_type: chunk.value_type || null,
     structured_table: chunk.structured_table || null,
     supporting_evidence: chunk.supporting_evidence || null,
     is_table: Boolean(chunk.is_table),
@@ -1297,6 +1334,7 @@ async function generateResearchAnswer(userId, executionId, question, history) {
     exact_numeric_score: chunk.exact_numeric_score ?? 0,
     matched_numbers: Array.isArray(chunk.matched_numbers) ? chunk.matched_numbers : [],
     matched_periods: Array.isArray(chunk.matched_periods) ? chunk.matched_periods : [],
+    scope_match: chunk.scope_match || 'neutral',
     table_boost: chunk.table_boost ?? 0,
     text: chunk.text || '',
   }));
@@ -1371,12 +1409,28 @@ async function generateResearchAnswer(userId, executionId, question, history) {
     calculations: execution.validated_extraction?.calculations || [],
     retrievedPassages: citedChunks,
   });
-  if (!claimVerification.all_supported && claimVerification.unsupported_claims.length) {
-    answer = `${answer}\n\n[Verification Notice: The following numeric figure(s) could not be matched verbatim against the cited document evidence: ${claimVerification.unsupported_claims.join(', ')}. Treat them as unverified.]`;
+  if (claimVerification.verification_status === 'NEEDS_REVIEW') {
+    const noticeParts = [];
+    if (claimVerification.unsupported_claims.length) {
+      noticeParts.push(`unsupported figure(s): ${claimVerification.unsupported_claims.join(', ')}`);
+    }
+    if (claimVerification.invalid_citations?.length) {
+      noticeParts.push(`invalid citation reference(s): ${claimVerification.invalid_citations.join(', ')}`);
+    }
+    if (claimVerification.citation_mismatches?.length) {
+      noticeParts.push(`citation-to-claim mismatch(es): ${claimVerification.citation_mismatches.map((m) => m.figure).join(', ')}`);
+    }
+    if (claimVerification.conflicting_evidence?.length) {
+      noticeParts.push(`conflicting evidence on ${claimVerification.conflicting_evidence.map((c) => `${c.metric} (${c.period})`).join(', ')}`);
+    }
+    if (noticeParts.length) {
+      answer = `${answer}\n\n[Verification Status: NEEDS_REVIEW — ${noticeParts.join('; ')}. Verify against cited source pages before relying on these figures.]`;
+    }
   }
 
   return {
-    status: 'success',
+    status: claimVerification.verification_status === 'NEEDS_REVIEW' ? 'needs_review' : 'success',
+    verification_status: claimVerification.verification_status,
     agent: 'research',
     execution_id: executionId,
     provider,
@@ -1388,18 +1442,29 @@ async function generateResearchAnswer(userId, executionId, question, history) {
       section: c.section,
       table: c.table_title,
       table_id: c.table_id,
+      row: c.row_label,
+      column: c.column_label,
+      original_value: c.original_value,
       column_headings: c.column_headings,
       row_headings: c.row_headings,
       continued_from_page: c.continued_from_page,
       page: c.page,
       sheet: c.sheet,
       section_type: c.section_type,
+      source_type: c.source_type,
+      extraction_confidence: c.extraction_confidence,
+      evidence_authority: c.evidence_authority,
+      value_type: c.value_type,
+      periods: c.periods,
+      currency: c.currency,
+      unit: c.unit,
       is_table: c.is_table,
       reporting_scope: c.reporting_scope,
       score: c.score,
       cosine_similarity: c.cosine_similarity,
       matched_numbers: c.matched_numbers,
       matched_periods: c.matched_periods,
+      scope_match: c.scope_match,
       supporting_evidence: c.supporting_evidence,
       structured_table: c.structured_table,
     })),
@@ -1438,7 +1503,20 @@ app.get('/api/rag/stats', requireAuth, async (req, res) => {
 app.post('/api/research/search', requireAuth, createRateLimiter('query', { timeoutMs: 30000 }), async (req, res) => {
   const query = String(req.body?.query || '').trim();
   if (query.length < 2) return res.status(422).json({ detail: 'Query must be at least 2 characters.' });
-  const filters = req.body?.filters && typeof req.body.filters === 'object' ? req.body.filters : {};
+  const rawFilters = req.body?.filters && typeof req.body.filters === 'object' ? req.body.filters : {};
+  const filters = {};
+  if (rawFilters.document_id) filters.document_id = String(rawFilters.document_id).trim();
+  if (rawFilters.execution_id) filters.execution_id = String(rawFilters.execution_id).trim();
+  if (rawFilters.company_name) filters.company_name = String(rawFilters.company_name).trim();
+  if (rawFilters.period) filters.period = String(rawFilters.period).trim();
+  if (rawFilters.reporting_scope && ['consolidated', 'standalone', 'unknown'].includes(String(rawFilters.reporting_scope).trim().toLowerCase())) {
+    filters.reporting_scope = String(rawFilters.reporting_scope).trim().toLowerCase();
+  }
+  if (rawFilters.section_type) filters.section_type = String(rawFilters.section_type).trim().toLowerCase();
+  if (rawFilters.table_id) filters.table_id = String(rawFilters.table_id).trim();
+  if (rawFilters.is_table === true || rawFilters.is_table === false) filters.is_table = rawFilters.is_table;
+  if (rawFilters.page_min !== undefined && Number.isFinite(Number(rawFilters.page_min))) filters.page_min = Number(rawFilters.page_min);
+  if (rawFilters.page_max !== undefined && Number.isFinite(Number(rawFilters.page_max))) filters.page_max = Number(rawFilters.page_max);
   const topK = Math.max(1, Math.min(Number(req.body?.top_k) || 6, 30));
   const mode = ['hybrid', 'vector', 'bm25'].includes(req.body?.mode) ? req.body.mode : 'hybrid';
   try {
@@ -1589,11 +1667,15 @@ app.get('/api/reports/:executionId', requireAuth, async (req, res) => {
 
 app.post('/api/reports/generate', requireAuth, createRateLimiter('report', { timeoutMs: 60000 }), async (req, res) => {
   const { execution_id, sections: requested = ['extraction', 'validation', 'red_flag', 'evaluation'] } = req.body || {};
+  const executionId = String(execution_id || '').trim();
+  if (!executionId) {
+    return res.status(422).json({ detail: 'execution_id is required.' });
+  }
   const sectionList = Array.isArray(requested)
     ? requested.map((s) => String(s)).slice(0, 12)
     : ['extraction', 'validation', 'red_flag', 'evaluation'];
   try {
-    const execution = await getExecutionRecord(req.dbUser.id, String(execution_id || ''));
+    const execution = await getExecutionRecord(req.dbUser.id, executionId);
     if (!execution) return res.status(404).json({ detail: 'Report execution was not found.' });
     const out = {};
     for (const name of sectionList) {

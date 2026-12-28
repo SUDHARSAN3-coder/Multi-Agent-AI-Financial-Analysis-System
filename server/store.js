@@ -11,6 +11,7 @@ const memExecutionsByHash = new Map();
 const memComparisons = new Map();
 const memChats = new Map();
 const memUsageByDoc = new Map();
+const memDisagreementReviews = new Map();
 const memAiHistory = [];
 const memCompanies = new Map();
 let nextCompanyId = 1;
@@ -236,11 +237,48 @@ export async function recordGeneratedReport(userId, executionId, reportType, for
   return { recorded: true, warning: null };
 }
 
+export async function recordDisagreementReview(userId, executionId, entry = {}) {
+  if (isDbConfigured) return pgRepo.recordDisagreementReview(userId, executionId, entry);
+  const exec = memExecutions.get(userKey(userId, executionId));
+  if (!exec) {
+    const err = new Error('Execution not found for authenticated user.');
+    err.status = 404;
+    throw err;
+  }
+  const key = userKey(userId, executionId);
+  const list = memDisagreementReviews.get(key) || [];
+  const saved = {
+    review_id: String(entry.review_id || crypto.randomUUID()),
+    execution_id: executionId,
+    disagreement_id: String(entry.disagreement_id || ''),
+    item_id: entry.item_id ? String(entry.item_id) : null,
+    status: entry.status === 'open' ? 'open' : 'reviewed',
+    note: entry.note ? String(entry.note).slice(0, 2000) : null,
+    reviewed_by: entry.reviewed_by ? String(entry.reviewed_by).slice(0, 200) : null,
+    reviewer_uid: entry.reviewer_uid ? String(entry.reviewer_uid).slice(0, 200) : null,
+    reviewed_at: entry.reviewed_at ? String(entry.reviewed_at) : nowIso(),
+  };
+  list.unshift(saved);
+  memDisagreementReviews.set(key, list);
+  return saved;
+}
+
+export async function listDisagreementReviews(userId, executionId) {
+  if (isDbConfigured) return pgRepo.listDisagreementReviews(userId, executionId);
+  return memDisagreementReviews.get(userKey(userId, executionId)) || [];
+}
+
+function usageKey(docId, userId) {
+  return userKey(userId ?? 'anon', docId);
+}
+
 function getOrInitUsage(docId, userId) {
-  let row = memUsageByDoc.get(docId);
+  const key = usageKey(docId, userId);
+  let row = memUsageByDoc.get(key);
   if (!row) {
     row = {
-      userId,
+      userId: userId ?? null,
+      docId,
       total_requests: 0,
       successful_requests: 0,
       failed_requests: 0,
@@ -250,7 +288,7 @@ function getOrInitUsage(docId, userId) {
       cache_misses: 0,
       processing_duration_seconds: 0,
     };
-    memUsageByDoc.set(docId, row);
+    memUsageByDoc.set(key, row);
   }
   return row;
 }
@@ -317,7 +355,7 @@ export async function recordQueueStateEvent(entry) {
 export async function getUsageStats(docId = null, userId = null) {
   if (isDbConfigured) return pgRepo.getUsageStats(docId, userId);
   if (docId) {
-    const r = memUsageByDoc.get(docId);
+    const r = memUsageByDoc.get(usageKey(docId, userId));
     return {
       total_requests: r?.total_requests ?? 0,
       successful_requests: r?.successful_requests ?? 0,
@@ -340,7 +378,7 @@ export async function getUsageStats(docId = null, userId = null) {
     processing_duration_seconds: 0,
   };
   for (const r of memUsageByDoc.values()) {
-    if (userId != null && r.userId != null && r.userId !== userId) continue;
+    if (userId != null && r.userId !== userId) continue;
     agg.total_requests += r.total_requests;
     agg.successful_requests += r.successful_requests;
     agg.failed_requests += r.failed_requests;
@@ -359,7 +397,7 @@ export async function getProviderUsageStats(userId = null) {
   const minuteAgo = Date.now() - 60000;
   const out = {};
   for (const r of memAiHistory) {
-    if (userId != null && r.userId != null && r.userId !== userId) continue;
+    if (userId != null && r.userId !== userId) continue;
     if (r.createdAt < dayAgo || !r.provider || r.success === null) continue;
     if (!out[r.provider]) {
       out[r.provider] = {
@@ -404,7 +442,7 @@ export async function listQueueStateEvents(userId = null, limit = 50) {
   if (isDbConfigured) return pgRepo.listQueueStateEvents(userId, limit);
   const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
   return memAiHistory
-    .filter((r) => userId == null || r.userId == null || r.userId === userId)
+    .filter((r) => userId == null || r.userId === userId)
     .slice(0, safeLimit)
     .map((r) => ({
       id: r.id,

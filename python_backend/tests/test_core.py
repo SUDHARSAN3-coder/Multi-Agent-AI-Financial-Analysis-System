@@ -285,5 +285,111 @@ class TestHybridRetrievalAndWorkflow(unittest.TestCase):
             self.assertEqual(types, {"narrative", "table", "observation", "evidence"})
 
 
+class TestDatabaseArchitectureHardening(unittest.TestCase):
+    def test_redact_db_error_strips_credentials(self) -> None:
+        from app.db import redact_db_error
+
+        raw = (
+            "Connection failed: postgresql://appuser:supersecret@db.internal:5432/marketpulse "
+            "password=my_pass token=tok_123 Bearer abc.def.ghi AIzaSyDummyKey123456789012345"
+        )
+        redacted = redact_db_error(raw)
+        self.assertNotIn("supersecret", redacted)
+        self.assertNotIn("my_pass", redacted)
+        self.assertNotIn("tok_123", redacted)
+        self.assertNotIn("abc.def.ghi", redacted)
+        self.assertNotIn("AIzaSyDummyKey", redacted)
+        self.assertIn("postgresql://[REDACTED]", redacted)
+
+    def test_validate_vector_dimensions_never_truncates_or_pads(self) -> None:
+        from app.db import check_vector_readiness, validate_vector_dimensions
+
+        self.assertTrue(validate_vector_dimensions([0.1, 0.2, 0.3], expected_dim=3)["valid"])
+        mismatch = validate_vector_dimensions([0.1, 0.2], expected_dim=3)
+        self.assertFalse(mismatch["valid"])
+        self.assertEqual(mismatch["reason"], "dimension_mismatch_expected_3_got_2")
+        self.assertFalse(validate_vector_dimensions([0.1, float("nan")], expected_dim=2)["valid"])
+        self.assertFalse(validate_vector_dimensions([], expected_dim=3)["valid"])
+        self.assertFalse(validate_vector_dimensions("not-a-vec", expected_dim=3)["valid"])
+        readiness = check_vector_readiness()
+        self.assertFalse(readiness["fixed_dim_vector_index_created"])
+        self.assertIn("embedding_dim", readiness)
+
+    def test_search_chunks_fts_rejects_disallowed_table_and_invalid_user(self) -> None:
+        from app.db import search_chunks_fts
+
+        with self.assertRaises(ValueError):
+            search_chunks_fts("revenue", table="users; DROP TABLE users;--")
+        with self.assertRaises(ValueError):
+            search_chunks_fts("revenue", user_id=0)
+        with self.assertRaises(ValueError):
+            search_chunks_fts("revenue", user_id=True)  # type: ignore[arg-type]
+
+    def test_persist_observations_rolls_back_and_redacts_on_error(self) -> None:
+        from app import db as db_mod
+
+        rolled_back = {"called": False}
+
+        class FakeCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def executemany(self, sql, params):
+                raise RuntimeError("ERROR at postgresql://admin:topsecret@localhost/db")
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                raise AssertionError("commit must not be called on failure")
+
+            def rollback(self):
+                rolled_back["called"] = True
+
+        with patch.object(db_mod, "get_conn", return_value=FakeConn()):
+            with self.assertRaises(RuntimeError) as ctx:
+                db_mod.persist_observations(
+                    [
+                        {
+                            "company_id": "acme",
+                            "document_id": "doc1",
+                            "metric_code": "revenue",
+                            "metric_label": "Revenue",
+                            "financial_year": "FY2025",
+                            "period_type": "annual",
+                            "statement_type": "consolidated",
+                            "value_raw_text": "100",
+                            "value_numeric": "100",
+                            "currency": "INR",
+                            "unit": "crore",
+                            "scale_factor": "1",
+                            "source_page": 1,
+                            "table_id": "t1",
+                            "row_index": 1,
+                            "column_index": 1,
+                            "row_label": "Revenue",
+                            "column_header": "FY2025",
+                            "evidence_text": "Revenue 100",
+                            "validation_status": "VERIFIED",
+                            "review_reason": None,
+                        }
+                    ],
+                    user_id=7,
+                )
+        self.assertTrue(rolled_back["called"])
+        self.assertNotIn("topsecret", str(ctx.exception))
+        self.assertIn("postgresql://[REDACTED]", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
