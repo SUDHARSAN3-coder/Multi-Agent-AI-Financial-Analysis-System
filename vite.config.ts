@@ -7,6 +7,7 @@ export default defineConfig({
   server: {
     middlewareMode: true,
     hmr: false,
+    allowedHosts: true,
   },
   build: {
     outDir: 'dist',

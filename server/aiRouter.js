@@ -1,16 +1,66 @@
-// Server-side multi-provider AI router (Groq -> Gemini via @google/genai -> OpenRouter).
+// Server-side multi-provider AI router (configurable order: Gemini / Groq / OpenRouter)
+// Includes error classification, bounded exponential backoff, automatic fallback telemetry,
+// per-provider health tracking, and deterministic user-isolated response caching.
 import crypto from 'node:crypto';
 import { recordProviderCallEvent, recordQueueStateEvent } from './store.js';
 import { generateInteractionText, DEFAULT_TEXT_MODEL, EMBEDDING_MODEL, isGeminiConfigured } from './geminiClient.js';
+import { appCache } from './cache.js';
 
 export class AIRoutingError extends Error {
-  constructor(message) {
+  constructor(message, { attempts = [], classification = 'all_providers_failed' } = {}) {
     super(message);
     this.name = 'AIRoutingError';
+    this.attempts = attempts;
+    this.classification = classification;
   }
 }
 
 const cooldownUntil = new Map();
+const providerHealthMap = new Map(); // provider -> { requests, successes, failures, consecutiveFailures, lastLatencyMs, lastError, lastErrorType, lastSuccessAt, lastFailureAt, status }
+
+function ensureHealth(provider) {
+  if (!providerHealthMap.has(provider)) {
+    providerHealthMap.set(provider, {
+      requests: 0,
+      successes: 0,
+      failures: 0,
+      consecutiveFailures: 0,
+      lastLatencyMs: null,
+      lastError: null,
+      lastErrorType: null,
+      lastSuccessAt: null,
+      lastFailureAt: null,
+    });
+  }
+  return providerHealthMap.get(provider);
+}
+
+export function classifyProviderError(err) {
+  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status) || null;
+  const msg = String(err?.message || '');
+  if (err?.name === 'AbortError' || /timeout|timed out|aborted/i.test(msg)) {
+    return { type: 'timeout', status: status || 504, retryable: true, triggerCooldown: false };
+  }
+  if (status === 401 || status === 403 || /\b(401|403|invalid api key|unauthorized|forbidden)\b/i.test(msg)) {
+    return { type: 'permanent_auth', status: status || 401, retryable: false, triggerCooldown: true };
+  }
+  if (status === 400 || status === 404 || status === 422) {
+    return { type: 'invalid_request', status, retryable: false, triggerCooldown: false };
+  }
+  if (status === 429 || /\b429\b|rate.?limit|quota/i.test(msg)) {
+    return { type: 'rate_limited', status: 429, retryable: false, triggerCooldown: true };
+  }
+  if (status !== null && status >= 500 && status <= 504) {
+    return { type: 'transient_server', status, retryable: true, triggerCooldown: false };
+  }
+  if (/econnreset|enotfound|fetch failed|network/i.test(msg)) {
+    return { type: 'network', status: status || 503, retryable: true, triggerCooldown: false };
+  }
+  if (/empty response/i.test(msg)) {
+    return { type: 'empty_response', status: 502, retryable: true, triggerCooldown: false };
+  }
+  return { type: 'unknown', status, retryable: false, triggerCooldown: false };
+}
 
 function getTimeoutMs() {
   const sec = Number(process.env.AI_PROVIDER_TIMEOUT_SECONDS);
@@ -20,6 +70,11 @@ function getTimeoutMs() {
 function getCooldownMs() {
   const sec = Number(process.env.AI_ROUTER_429_COOLDOWN_SECONDS);
   return (Number.isFinite(sec) && sec >= 1 ? sec : 30) * 1000;
+}
+
+function getMaxRetriesPerProvider() {
+  const n = Number(process.env.AI_PROVIDER_MAX_RETRIES);
+  return Number.isInteger(n) && n >= 0 ? Math.min(n, 3) : 1;
 }
 
 const CLOUD_PROVIDERS = ['gemini', 'groq', 'openrouter'];
@@ -59,16 +114,62 @@ export function getProviderOrder() {
 
 export function providerConfiguration() {
   const order = getProviderOrder();
+  const now = Date.now();
   const map = {
     groq: { provider: 'groq', configured: Boolean(getProviderKey('groq')), model: getProviderModel('groq') },
     gemini: { provider: 'gemini', configured: isGeminiConfigured(), model: getProviderModel('gemini'), embedding_model: EMBEDDING_MODEL },
     openrouter: { provider: 'openrouter', configured: Boolean(getProviderKey('openrouter')), model: getProviderModel('openrouter') },
   };
-  return order.map((p) => map[p]);
+  return order.map((p) => {
+    const h = ensureHealth(p);
+    const cd = cooldownUntil.get(p) || 0;
+    const isCoolingDown = now < cd;
+    let healthStatus = 'unconfigured';
+    if (map[p].configured) {
+      if (isCoolingDown) healthStatus = 'cooling_down';
+      else if (h.consecutiveFailures >= 3) healthStatus = 'unavailable';
+      else if (h.consecutiveFailures >= 1) healthStatus = 'degraded';
+      else healthStatus = 'healthy';
+    }
+    return {
+      ...map[p],
+      health_status: healthStatus,
+      cooldown_remaining_seconds: isCoolingDown ? Math.ceil((cd - now) / 1000) : 0,
+      requests: h.requests,
+      successes: h.successes,
+      failures: h.failures,
+      last_latency_ms: h.lastLatencyMs,
+      last_error_type: h.lastErrorType,
+      last_success_at: h.lastSuccessAt,
+      last_failure_at: h.lastFailureAt,
+    };
+  });
+}
+
+export function getProviderHealth() {
+  const providers = providerConfiguration();
+  const configuredCount = providers.filter((p) => p.configured).length;
+  const availableCount = providers.filter((p) => p.configured && p.health_status !== 'cooling_down' && p.health_status !== 'unavailable').length;
+  return {
+    checked_at: new Date().toISOString(),
+    provider_order: getProviderOrder(),
+    configured_count: configuredCount,
+    available_count: availableCount,
+    fallback_ready: availableCount >= 2,
+    timeout_seconds: Math.round(getTimeoutMs() / 1000),
+    cooldown_seconds: Math.round(getCooldownMs() / 1000),
+    max_retries_per_provider: getMaxRetriesPerProvider(),
+    providers,
+  };
 }
 
 export function hasConfiguredProvider() {
   return CLOUD_PROVIDERS.some((p) => Boolean(getProviderKey(p)));
+}
+
+export function resetProviderCooldownsForTests() {
+  cooldownUntil.clear();
+  providerHealthMap.clear();
 }
 
 function estimateTokens(messages) {
@@ -221,104 +322,215 @@ export async function complete(
     jsonSchema = null,
     jsonMode = false,
     thinkingLevel = null,
+    cacheable = false,
+    cacheTtlMs = null,
+    providerInvoker = null, // optional test hook for deterministic fallback testing
   } = {}
 ) {
   const requestId = crypto.randomUUID();
   const now = Date.now();
   const estimatedInput = estimateTokens(messages);
-  const route = getProviderOrder().filter((p) => {
+
+  // Check deterministic user-isolated LLM response cache when explicitly enabled
+  let llmCacheKey = null;
+  if (cacheable && userId != null) {
+    llmCacheKey = appCache.buildKey('llm', {
+      userId,
+      docId: docId || 'global',
+      payload: { task, messages, temperature, maxCompletionTokens, jsonMode, jsonSchema },
+    });
+    const hit = appCache.get(llmCacheKey, 'llm');
+    if (hit.hit) {
+      return { ...hit.value, cache_hit: true, cache_age_ms: hit.ageMs };
+    }
+  }
+
+  const ordered = getProviderOrder();
+  const route = ordered.filter((p) => {
+    if (providerInvoker) return true;
     if (!getProviderKey(p)) return false;
     return now >= (cooldownUntil.get(p) || 0);
   });
 
   if (!route.length) {
     await recordQueueStateEvent({ id: requestId, task, provider: null, status: 'no_provider_configured', docId, userId });
-    throw new AIRoutingError('No AI provider API key is configured or all providers are cooling down.');
+    throw new AIRoutingError('No AI provider API key is configured or all providers are cooling down.', {
+      attempts: ordered.map((p) => ({
+        provider: p,
+        skipped: true,
+        reason: getProviderKey(p) ? 'cooling_down' : 'unconfigured',
+      })),
+      classification: 'no_provider_available',
+    });
   }
 
+  const maxRetries = getMaxRetriesPerProvider();
+  const attempts = [];
   let lastError = null;
-  for (const provider of route) {
+  let lastClassification = 'all_providers_failed';
+
+  for (let pIdx = 0; pIdx < route.length; pIdx++) {
+    const provider = route[pIdx];
     const key = getProviderKey(provider);
     const model = getProviderModel(provider);
+    const health = ensureHealth(provider);
     await recordQueueStateEvent({ id: requestId, task, provider, status: 'running', docId, userId });
-    try {
-      let result;
-      if (provider === 'gemini') {
-        const systemInstruction = messages.find((m) => m.role === 'system')?.content || '';
-        const prompt = messages
-          .filter((m) => m.role !== 'system')
-          .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
-          .join('\n\n');
-        const responseFormat = jsonSchema
-          ? { type: 'text', mime_type: 'application/json', schema: jsonSchema }
-          : jsonMode
-            ? { type: 'text', mime_type: 'application/json' }
-            : null;
-        const res = await generateInteractionText({
-          systemInstruction,
-          prompt,
+
+    for (let retry = 0; retry <= maxRetries; retry++) {
+      const attemptStart = Date.now();
+      health.requests += 1;
+      try {
+        let result;
+        if (providerInvoker) {
+          result = await providerInvoker(provider, { model, messages, temperature, maxCompletionTokens, retry });
+        } else if (provider === 'gemini') {
+          const systemInstruction = messages.find((m) => m.role === 'system')?.content || '';
+          const prompt = messages
+            .filter((m) => m.role !== 'system')
+            .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
+            .join('\n\n');
+          const responseFormat = jsonSchema
+            ? { type: 'text', mime_type: 'application/json', schema: jsonSchema }
+            : jsonMode
+              ? { type: 'text', mime_type: 'application/json' }
+              : null;
+          const res = await generateInteractionText({
+            systemInstruction,
+            prompt,
+            model,
+            responseFormat,
+            thinkingLevel,
+          });
+          const reportedTokens = Number.isFinite(Number(res.tokens)) && Number(res.tokens) > 0 ? Number(res.tokens) : 0;
+          result = { text: res.text, tokens: reportedTokens };
+        } else if (provider === 'groq') {
+          result = await callOpenAICompatible(
+            'https://api.groq.com/openai/v1/chat/completions',
+            { Authorization: `Bearer ${key}` },
+            model,
+            messages,
+            temperature,
+            maxCompletionTokens,
+            { jsonMode: Boolean(jsonMode || jsonSchema) }
+          );
+        } else {
+          const headers = { Authorization: `Bearer ${key}` };
+          if (process.env.OPENROUTER_SITE_URL) headers['HTTP-Referer'] = process.env.OPENROUTER_SITE_URL;
+          result = await callOpenAICompatible(
+            'https://openrouter.ai/api/v1/chat/completions',
+            headers,
+            model,
+            messages,
+            temperature,
+            maxCompletionTokens,
+            { jsonMode: Boolean(jsonMode || jsonSchema) }
+          );
+        }
+
+        if (!result?.text) throw Object.assign(new Error('Empty response'), { status: 502 });
+
+        const latencyMs = Math.max(0, Date.now() - attemptStart);
+        health.successes += 1;
+        health.consecutiveFailures = 0;
+        health.lastLatencyMs = latencyMs;
+        health.lastSuccessAt = new Date().toISOString();
+        health.lastError = null;
+        health.lastErrorType = null;
+
+        attempts.push({ provider, model, retry, ok: true, latency_ms: latencyMs });
+        const fallbackOccurred = pIdx > 0 && attempts.some((a) => !a.ok && a.provider !== provider);
+
+        await recordProviderCallEvent({
+          requestId,
+          provider,
           model,
-          responseFormat,
-          thinkingLevel,
+          task,
+          success: true,
+          retries: retry,
+          tokens: result.tokens || 0,
+          estimatedInput,
+          reservedOutput: maxCompletionTokens,
+          docId,
+          userId,
         });
-        const reportedTokens = Number.isFinite(Number(res.tokens)) && Number(res.tokens) > 0 ? Number(res.tokens) : 0;
-        result = { text: res.text, tokens: reportedTokens };
-      } else if (provider === 'groq') {
-        result = await callOpenAICompatible(
-          'https://api.groq.com/openai/v1/chat/completions',
-          { Authorization: `Bearer ${key}` },
+        await recordQueueStateEvent({ id: requestId, task, provider, status: 'completed', docId, userId });
+
+        const payload = {
+          provider,
           model,
-          messages,
-          temperature,
-          maxCompletionTokens,
-          { jsonMode: Boolean(jsonMode || jsonSchema) }
-        );
-      } else {
-        const headers = { Authorization: `Bearer ${key}` };
-        if (process.env.OPENROUTER_SITE_URL) headers['HTTP-Referer'] = process.env.OPENROUTER_SITE_URL;
-        result = await callOpenAICompatible(
-          'https://openrouter.ai/api/v1/chat/completions',
-          headers,
+          text: result.text,
+          tokens: result.tokens || 0,
+          fallback_occurred: fallbackOccurred,
+          attempted_providers: attempts,
+          cache_hit: false,
+        };
+        if (llmCacheKey) {
+          appCache.set(llmCacheKey, payload, {
+            namespace: 'llm',
+            userId,
+            docId: docId || 'global',
+            ttlMs: cacheTtlMs,
+          });
+        }
+        return payload;
+      } catch (err) {
+        lastError = err;
+        const latencyMs = Math.max(0, Date.now() - attemptStart);
+        const cls = classifyProviderError(err);
+        lastClassification = cls.type;
+
+        health.failures += 1;
+        health.consecutiveFailures += 1;
+        health.lastLatencyMs = latencyMs;
+        health.lastError = String(err?.message || 'Provider error').slice(0, 200);
+        health.lastErrorType = cls.type;
+        health.lastFailureAt = new Date().toISOString();
+
+        if (cls.triggerCooldown) {
+          const cdMs = cls.type === 'permanent_auth' ? Math.max(getCooldownMs(), 5 * 60 * 1000) : getCooldownMs();
+          cooldownUntil.set(provider, Date.now() + cdMs);
+        }
+
+        attempts.push({
+          provider,
           model,
-          messages,
-          temperature,
-          maxCompletionTokens,
-          { jsonMode: Boolean(jsonMode || jsonSchema) }
-        );
+          retry,
+          ok: false,
+          latency_ms: latencyMs,
+          error_type: cls.type,
+          status: cls.status,
+          error: String(err?.message || 'Provider error').slice(0, 160),
+        });
+
+        await recordProviderCallEvent({
+          requestId,
+          provider,
+          model,
+          task,
+          success: false,
+          retries: retry,
+          estimatedInput,
+          reservedOutput: maxCompletionTokens,
+          errorStatus: cls.type,
+          docId,
+          userId,
+        });
+
+        // Bounded exponential backoff ONLY for retryable transient errors
+        if (cls.retryable && retry < maxRetries) {
+          const delayMs = Math.min(250 * Math.pow(2, retry), 1500);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+        // Otherwise stop retrying this provider and fall back to the next one
+        await recordQueueStateEvent({ id: requestId, task, provider, status: 'failed', docId, userId });
+        break;
       }
-      if (!result.text) throw new Error('Empty response');
-      await recordProviderCallEvent({
-        requestId,
-        provider,
-        model,
-        task,
-        success: true,
-        tokens: result.tokens,
-        estimatedInput,
-        reservedOutput: maxCompletionTokens,
-        docId,
-        userId,
-      });
-      await recordQueueStateEvent({ id: requestId, task, provider, status: 'completed', docId, userId });
-      return { provider, model, text: result.text, tokens: result.tokens };
-    } catch (err) {
-      lastError = err;
-      if (err.status === 429) cooldownUntil.set(provider, Date.now() + getCooldownMs());
-      await recordProviderCallEvent({
-        requestId,
-        provider,
-        model,
-        task,
-        success: false,
-        estimatedInput,
-        reservedOutput: maxCompletionTokens,
-        errorStatus: err.status === 429 ? 'rate_limited' : 'error',
-        docId,
-        userId,
-      });
-      await recordQueueStateEvent({ id: requestId, task, provider, status: 'failed', docId, userId });
     }
   }
 
-  throw new AIRoutingError(lastError?.message || 'All configured AI providers failed.');
+  throw new AIRoutingError(lastError?.message || 'All configured AI providers failed.', {
+    attempts,
+    classification: lastClassification,
+  });
 }

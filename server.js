@@ -38,8 +38,24 @@ import {
 } from './server/store.js';
 import { vectorStore } from './server/vectorStore.js';
 import { evaluateRetrieval } from './server/retrievalEval.js';
-import { complete, hasConfiguredProvider, providerConfiguration, AIRoutingError } from './server/aiRouter.js';
+import { complete, hasConfiguredProvider, providerConfiguration, getProviderHealth, AIRoutingError } from './server/aiRouter.js';
+import { appCache } from './server/cache.js';
+import { createRateLimiter, getRateLimitStatus } from './server/rateLimit.js';
+import { runChartBotLangGraphWorkflow } from './server/nlSqlAgent.js';
+import { getSchemaSummary } from './server/sqlSecurity.js';
+import {
+  getEvaluationConfig,
+  updateEvaluationWeights,
+  runAutomatedAiEvaluation,
+  getLatestEvaluation,
+  getEvaluationHistory,
+} from './server/aiEvaluation.js';
 import { parseDocumentBuffer, orchestrateDocument } from './server/documentProcessor.js';
+import {
+  checkPythonHealth,
+  extractWithPython,
+  getPythonBridgeStatus,
+} from './server/pythonBridge.js';
 import { periodKey, resolveReportingPeriod, compareLatestYears, compareFinancialResults } from './server/comparison.js';
 import { AGENTS, agentPayload, buildCsv, buildReportDocument, renderPdf, safeFilename } from './server/reportExport.js';
 import { enrichEvidenceVerification } from './server/intelligenceEngine.js';
@@ -229,6 +245,9 @@ function buildGroundedFallbackAnswer(execution, question, citedChunks = []) {
   return lines.join('\n');
 }
 
+// Apply baseline API rate limiting across all /api routes
+app.use('/api', createRateLimiter('general'));
+
 // ============================================================
 // Public Health & Auth Client Config
 // ============================================================
@@ -236,11 +255,11 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', message: 'MarketPulse API is running' });
 });
 
-app.get('/api/auth/config', (_req, res) => {
+app.get('/api/auth/config', createRateLimiter('auth'), (_req, res) => {
   res.json(publicFirebaseConfig);
 });
 
-app.get('/api/auth/me', requireAuth, (req, res) => {
+app.get('/api/auth/me', createRateLimiter('auth'), requireAuth, (req, res) => {
   res.json({
     uid: req.user.uid,
     email: req.dbUser.email,
@@ -248,6 +267,109 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
     photo_url: req.dbUser.photoUrl,
     role: req.dbUser.role,
   });
+});
+
+// ============================================================
+// Infrastructure Telemetry: Cache, Rate Limiting, Provider Health
+// ============================================================
+app.get('/api/ai/providers/health', requireAuth, (_req, res) => {
+  res.json(getProviderHealth());
+});
+
+app.get('/api/python/health', requireAuth, async (req, res) => {
+  const force = String(req.query?.force || '').toLowerCase() === 'true';
+  res.json(await checkPythonHealth({ force }));
+});
+
+app.get('/api/infra/status', requireAuth, (_req, res) => {
+  res.json({
+    persistence: persistenceMode(),
+    vector_backend: vectorDbMode(),
+    cache: appCache.getStats(),
+    rate_limiting: getRateLimitStatus(),
+    providers: getProviderHealth(),
+    python_backend: getPythonBridgeStatus(),
+  });
+});
+
+// ============================================================
+// Global Floating ChartBot (LangGraph.js NL-to-SQL + Charts)
+// ============================================================
+app.get('/api/chartbot/schema', requireAuth, (_req, res) => {
+  res.json({
+    read_only: true,
+    backend: persistenceMode(),
+    tables: getSchemaSummary(),
+  });
+});
+
+app.post('/api/chartbot/query', requireAuth, createRateLimiter('chat', { timeoutMs: 60000 }), async (req, res) => {
+  const question = String(req.body?.question || '').trim();
+  if (question.length < 2) {
+    return res.status(422).json({ detail: 'Please enter a question of at least 2 characters.' });
+  }
+  if (question.length > 1500) {
+    return res.status(422).json({ detail: 'Question exceeds maximum length (1,500 characters).' });
+  }
+  const executionId = req.body?.execution_id ? String(req.body.execution_id).trim() : null;
+  const pageContext = req.body?.page_context && typeof req.body.page_context === 'object'
+    ? {
+        activePage: String(req.body.page_context.activePage || '').slice(0, 40),
+        activeCompanyLabel: String(req.body.page_context.activeCompanyLabel || '').slice(0, 120),
+        activeFilename: String(req.body.page_context.activeFilename || '').slice(0, 160),
+        scope: String(req.body.page_context.scope || '').slice(0, 20),
+      }
+    : {};
+  try {
+    const result = await runChartBotLangGraphWorkflow({
+      userId: req.dbUser.id,
+      question,
+      executionId,
+      pageContext,
+    });
+    res.json(result);
+  } catch (err) {
+    sendDbError(res, err, 'ChartBot could not process this query right now.');
+  }
+});
+
+// ============================================================
+// Automated AI Trustworthiness & Evaluation Endpoints
+// ============================================================
+app.get('/api/evaluation/config', requireAuth, (_req, res) => {
+  res.json(getEvaluationConfig());
+});
+
+app.put('/api/evaluation/config', requireAuth, (req, res) => {
+  try {
+    const weights = updateEvaluationWeights(req.body?.weights || {});
+    res.json({ status: 'updated', weights, formula: getEvaluationConfig().formula });
+  } catch (err) {
+    res.status(422).json({ detail: err?.message || 'Invalid evaluation weights.' });
+  }
+});
+
+app.get('/api/evaluation/latest', requireAuth, (req, res) => {
+  res.json(getLatestEvaluation(req.dbUser.id));
+});
+
+app.get('/api/evaluation/history', requireAuth, (req, res) => {
+  res.json({
+    runs: getEvaluationHistory(req.dbUser.id, req.query.limit),
+    config: getEvaluationConfig(),
+  });
+});
+
+app.post('/api/evaluation/run', requireAuth, createRateLimiter('evaluation', { timeoutMs: 90000 }), async (req, res) => {
+  try {
+    const run = await runAutomatedAiEvaluation(req.dbUser.id, {
+      trigger: req.body?.trigger === 'scheduled' ? 'scheduled' : 'manual',
+    });
+    res.json(run);
+  } catch (err) {
+    const status = err?.status && Number.isInteger(err.status) ? err.status : 500;
+    res.status(status).json({ detail: err?.message || 'Automated evaluation run failed.' });
+  }
 });
 
 // ============================================================
@@ -366,6 +488,7 @@ app.delete('/api/documents/:documentId', requireAuth, async (req, res) => {
   try {
     const deleted = await deleteDocumentRecord(req.dbUser.id, req.params.documentId);
     if (!deleted) return res.status(404).json({ detail: 'Document metadata not found' });
+    appCache.invalidateUser(req.dbUser.id);
     res.status(204).end();
   } catch (err) {
     sendDbError(res, err);
@@ -481,6 +604,7 @@ app.post('/api/documents/:executionId/workflow/resume', requireAuth, async (req,
     };
 
     await saveExecutionRecord(req.dbUser.id, executionId, updated);
+    appCache.invalidateDocument(req.dbUser.id, executionId);
     res.json(decorateExecution(updated));
   } catch (err) {
     sendDbError(res, err, 'Could not resume the six-agent workflow.');
@@ -517,6 +641,7 @@ app.post('/api/documents/:executionId/disagreements/review', requireAuth, async 
     // Keep original extracted values strictly untouched; only append audit record & recompute verification overlay.
     updated.evidence_verification = enrichEvidenceVerification(updated);
     await saveExecutionRecord(req.dbUser.id, executionId, updated);
+    appCache.invalidateDocument(req.dbUser.id, executionId);
     res.json({
       status: 'success',
       review: entry,
@@ -595,7 +720,7 @@ app.get('/api/documents/:executionId/reports/preview', requireAuth, async (req, 
   }
 });
 
-app.get('/api/documents/:executionId/reports/:agent', requireAuth, async (req, res) => {
+app.get('/api/documents/:executionId/reports/:agent', requireAuth, createRateLimiter('report', { timeoutMs: 60000 }), async (req, res) => {
   const { executionId, agent } = req.params;
   if (!AGENTS.has(agent)) return res.status(404).json({ detail: 'Report section not found' });
   const includeEvaluation = parseBoolFlag(req.query.include_evaluation, true);
@@ -659,7 +784,7 @@ app.get('/api/documents/:executionId/exports/extraction.csv', requireAuth, async
   }
 });
 
-app.post('/api/documents/upload', requireAuth, (req, res, next) => {
+app.post('/api/documents/upload', requireAuth, createRateLimiter('upload', { timeoutMs: 120000 }), (req, res, next) => {
   upload.single('file')(req, res, (err) => {
     if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
       return res.status(413).json({ detail: 'File exceeds the 25 MB limit.' });
@@ -711,6 +836,39 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
     await recordCacheEvent(false, executionId, req.dbUser.id);
     const extracted = await parseDocumentBuffer(file.buffer, originalName);
     const pipeline = await orchestrateDocument(extracted, executionId, { userId: req.dbUser.id });
+
+    // Optional FastAPI sidecar enrichment (persist_db=false prevents duplicate/conflicting DB writes).
+    // Node.js remains the single authoritative persistence & orchestration owner.
+    const pyRes = await extractWithPython(file.buffer, originalName, {
+      companyName: extracted?.document_metadata?.company_name || '',
+      userId: req.dbUser.id,
+      contentHash,
+    });
+    const pythonExtraction = pyRes.ok
+      ? {
+          status: 'enriched',
+          engine: pyRes.data.engine,
+          python_document_id: pyRes.data.python_document_id,
+          classification: pyRes.data.classification,
+          table_count: pyRes.data.table_count,
+          chunk_count: pyRes.data.chunk_count,
+          verified_observations: pyRes.data.verified_observations,
+          review_queue_count: pyRes.data.review_queue_count,
+          observations: pyRes.data.observations,
+          warnings: pyRes.data.warnings,
+          latency_ms: pyRes.latencyMs,
+          attempts: pyRes.attempts,
+          persisted_by_python: pyRes.data.persisted_rows,
+        }
+      : {
+          status: pyRes.errorType === 'auth_failed' ? 'auth_failed' : pyRes.skipped ? 'skipped' : 'unavailable',
+          error_type: pyRes.errorType,
+          error: pyRes.error,
+          latency_ms: pyRes.latencyMs || 0,
+          attempts: pyRes.attempts || 0,
+          persisted_by_python: 0,
+        };
+
     const pipelineStatus = pipeline.orchestration_status || 'partial';
     const durationSec = (Date.now() - started) / 1000;
     await recordDurationEvent(executionId, durationSec, req.dbUser.id);
@@ -739,6 +897,7 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
       table_count: extracted.table_count,
       document_metadata: extracted.document_metadata,
       document_warnings: extracted.warnings,
+      python_extraction: pythonExtraction,
       ...pipeline,
       workflow: compactWorkflowForStorage(pipeline.workflow),
       analysis_note: isDbConfigured
@@ -758,6 +917,7 @@ app.post('/api/documents/upload', requireAuth, (req, res, next) => {
     };
 
     await saveExecutionRecord(req.dbUser.id, executionId, result, contentHash, sessionId);
+    appCache.invalidateUser(req.dbUser.id);
     res.json(decorateExecution(result));
   } catch (err) {
     const isDbErr = Boolean(err.message?.includes('Database'));
@@ -964,7 +1124,7 @@ app.get('/api/comparison/results/:comparisonId/evidence', requireAuth, async (re
 // ============================================================
 // AI Analysis & ChartBot (Authenticated)
 // ============================================================
-app.post('/api/ai/analyze', requireAuth, async (req, res) => {
+app.post('/api/ai/analyze', requireAuth, createRateLimiter('llm', { timeoutMs: 60000 }), async (req, res) => {
   const text = String(req.body?.text || '').trim();
   if (text.length < 10) return res.status(422).json({ detail: 'Please provide at least 10 characters of text.' });
   try {
@@ -976,8 +1136,16 @@ app.post('/api/ai/analyze', requireAuth, async (req, res) => {
       temperature: 0.2,
       maxCompletionTokens: 1000,
       userId: req.dbUser.id,
+      cacheable: true,
     });
-    res.json({ status: 'success', analysis: response.text, provider: response.provider });
+    res.json({
+      status: 'success',
+      analysis: response.text,
+      provider: response.provider,
+      model: response.model,
+      fallback_occurred: Boolean(response.fallback_occurred),
+      cache_hit: Boolean(response.cache_hit),
+    });
   } catch (err) {
     if (err instanceof AIRoutingError) {
       return res.status(503).json({ detail: 'AI analysis is unavailable. Configure GROQ_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY.' });
@@ -986,7 +1154,7 @@ app.post('/api/ai/analyze', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/ai/chat', requireAuth, async (req, res) => {
+app.post('/api/ai/chat', requireAuth, createRateLimiter('chat', { timeoutMs: 60000 }), async (req, res) => {
   const question = String(req.body?.question || '').trim();
   const executionId = req.body?.execution_id ? String(req.body.execution_id) : null;
   if (question.length < 2) return res.status(422).json({ detail: 'Question must be at least 2 characters.' });
@@ -1257,7 +1425,7 @@ app.get('/api/rag/stats', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/research/search', requireAuth, async (req, res) => {
+app.post('/api/research/search', requireAuth, createRateLimiter('query', { timeoutMs: 30000 }), async (req, res) => {
   const query = String(req.body?.query || '').trim();
   if (query.length < 2) return res.status(422).json({ detail: 'Query must be at least 2 characters.' });
   const filters = req.body?.filters && typeof req.body.filters === 'object' ? req.body.filters : {};
@@ -1312,7 +1480,7 @@ app.post('/api/research/evaluate', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/research/ask', requireAuth, async (req, res) => {
+app.post('/api/research/ask', requireAuth, createRateLimiter('chat', { timeoutMs: 60000 }), async (req, res) => {
   const { execution_id, question } = req.body || {};
   if (!execution_id || !question) return res.status(422).json({ detail: 'execution_id and question are required.' });
   try {
@@ -1343,7 +1511,7 @@ app.delete('/api/research/chat/history/:executionId', requireAuth, async (req, r
   }
 });
 
-app.post('/api/research/chat', requireAuth, async (req, res) => {
+app.post('/api/research/chat', requireAuth, createRateLimiter('chat', { timeoutMs: 60000 }), async (req, res) => {
   const { execution_id, question } = req.body || {};
   if (!execution_id || !String(question || '').trim()) {
     return res.status(422).json({ detail: 'execution_id and question are required.' });
@@ -1438,7 +1606,7 @@ app.post('/api/reports/generate', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/reports/:executionId/pdf', requireAuth, async (req, res) => {
+app.get('/api/reports/:executionId/pdf', requireAuth, createRateLimiter('report', { timeoutMs: 60000 }), async (req, res) => {
   try {
     const execution = await getExecutionRecord(req.dbUser.id, req.params.executionId);
     if (!execution) return res.status(404).json({ detail: 'Report execution was not found.' });

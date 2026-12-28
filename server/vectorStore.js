@@ -9,6 +9,7 @@ import { db, isDbConfigured } from '../src/db/index.ts';
 import { documentChunks } from '../src/db/schema.ts';
 import { embedTexts, embedTextsWithProgress, isGeminiConfigured, EMBEDDING_MODEL } from './geminiClient.js';
 import { computeFinancialRetrievalSignals, extractNumericTokens } from './ragContext.js';
+import { appCache } from './cache.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -281,6 +282,7 @@ class PostgresVectorStore {
     const docId = String(documentId || '').trim();
     if (!docId) return 0;
     memTables.delete(tableStoreKey(uid, docId));
+    appCache.invalidateDocument(uid, docId);
     for (const [k, rec] of memChunkMeta.entries()) {
       if (rec.user_id === uid && rec.document_id === docId) {
         memChunkMeta.delete(k);
@@ -307,6 +309,7 @@ class PostgresVectorStore {
     const uid = assertValidUserId(userId);
     const docId = String(documentId || '').trim();
     if (!docId) throw new Error('documentId is required to index chunks.');
+    appCache.invalidateDocument(uid, docId);
 
     if (!Array.isArray(chunks) || !chunks.length) {
       await this.deleteDocument(uid, docId);
@@ -490,6 +493,16 @@ class PostgresVectorStore {
   async search(query, { userId, filters = {}, topK = 6, mode = 'hybrid' } = {}) {
     const uid = assertValidUserId(userId);
     const safeTopK = Math.max(1, Math.min(Number(topK) || 6, 30));
+    const scopedDocId = filters.document_id || filters.execution_id || null;
+    const retrievalCacheKey = appCache.buildKey('retrieval', {
+      userId: uid,
+      docId: scopedDocId || 'all_docs',
+      payload: { query: String(query || '').trim().toLowerCase(), filters, topK: safeTopK, mode },
+    });
+    const cachedHit = appCache.get(retrievalCacheKey, 'retrieval');
+    if (cachedHit.hit) {
+      return { ...cachedHit.value, cache_hit: true };
+    }
 
     if (!isDbConfigured) {
       const docId = filters.document_id || filters.execution_id || null;
@@ -556,7 +569,7 @@ class PostgresVectorStore {
           cosine_similarity: null,
         };
       });
-      return {
+      const memOut = {
         results,
         retrieval_mode: hasNumericHits ? 'bm25_numeric_lexical' : 'bm25_lexical_only',
         bm25_engine: 'in_memory_bm25_plus_numeric',
@@ -572,7 +585,10 @@ class PostgresVectorStore {
         total_matching_in_db: candidates.length,
         filters_applied: filters,
         persistence: 'in_memory_fallback',
+        cache_hit: false,
       };
+      appCache.set(retrievalCacheKey, memOut, { namespace: 'retrieval', userId: uid, docId: scopedDocId || 'all_docs' });
+      return memOut;
     }
 
     const whereClause = buildSqlWhere(uid, filters);
@@ -822,7 +838,7 @@ class PostgresVectorStore {
     const hasNumericHits = scored.some((item) => item.matched_numbers.length > 0);
     const results = (vectorUsed ? scored : positive.length ? positive : scored).slice(0, safeTopK);
 
-    return {
+    const pgOut = {
       results,
       retrieval_mode: vectorUsed
         ? mode === 'vector'
@@ -844,7 +860,10 @@ class PostgresVectorStore {
       total_matching_in_db: totalMatchingInDb,
       filters_applied: filters,
       persistence: 'postgresql_pgvector',
+      cache_hit: false,
     };
+    appCache.set(retrievalCacheKey, pgOut, { namespace: 'retrieval', userId: uid, docId: scopedDocId || 'all_docs' });
+    return pgOut;
   }
 
   async getDocumentChunks(userId, documentId) {

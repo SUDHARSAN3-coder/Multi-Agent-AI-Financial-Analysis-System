@@ -153,10 +153,11 @@ def hybrid_search(
 
     if reranker and candidates:
         rerank_scores = reranker(query, candidates)
-        for item, rs in zip(candidates, rerank_scores):
-            scores = dict(item["retrieval_scores"])
-            scores["rerank"] = round(float(rs), 6)
-            item["retrieval_scores"] = scores
-        candidates.sort(key=lambda x: x["retrieval_scores"]["rerank"] or 0.0, reverse=True)
+        if len(rerank_scores) == len(candidates):
+            for item, rs in zip(candidates, rerank_scores):
+                scores = dict(item["retrieval_scores"])
+                scores["rerank"] = round(float(rs), 6)
+                item["retrieval_scores"] = scores
+            candidates.sort(key=lambda x: x["retrieval_scores"]["rerank"] or 0.0, reverse=True)
 
     return candidates[:top_k]

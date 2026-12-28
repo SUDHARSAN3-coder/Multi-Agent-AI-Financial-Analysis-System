@@ -184,6 +184,21 @@ export async function embedTextsWithProgress(
 }
 
 export async function embedTexts(texts, options = {}) {
+  const clean = (texts || []).map((t) => String(t || '').trim().slice(0, 8000));
+  const useCache = clean.length === 1 && !options.embedFn;
+  let cacheKey = null;
+  if (useCache) {
+    const { appCache } = await import('./cache.js');
+    cacheKey = appCache.buildKey('embedding', {
+      userId: null,
+      payload: { model: EMBEDDING_MODEL, text: clean[0] },
+    });
+    const hit = appCache.get(cacheKey, 'embedding');
+    if (hit.hit) {
+      return { ...hit.value, cache_hit: true };
+    }
+  }
+
   const res = await embedTextsWithProgress(texts, options);
   if (res.status !== 'ok') {
     return {
@@ -192,15 +207,22 @@ export async function embedTexts(texts, options = {}) {
       dimensions: res.dimensions,
       status: res.status === 'partially_embedded' ? 'embeddings_partial_or_failed' : res.status,
       reason: res.reason,
+      cache_hit: false,
     };
   }
-  return {
+  const out = {
     vectors: res.vectors,
     model: res.model,
     dimensions: res.dimensions,
     status: 'ok',
     reason: null,
+    cache_hit: false,
   };
+  if (useCache && cacheKey) {
+    const { appCache } = await import('./cache.js');
+    appCache.set(cacheKey, out, { namespace: 'embedding', userId: null });
+  }
+  return out;
 }
 
 function extractInteractionText(interaction) {

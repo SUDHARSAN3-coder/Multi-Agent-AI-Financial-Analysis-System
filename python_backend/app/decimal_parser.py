@@ -2,7 +2,9 @@
 
 Never converts authoritative financial values through binary float or int.
 Distinguishes standard/Indian/European grouping, parenthetical negatives,
-missing indicators (dash/em-dash/N/A -> None, never 0), and ambiguous tokens.
+currency-prefixed negatives (e.g. "₹ (1,250.50)", "₹ -1,250.50"), trailing unit
+periods (e.g. "Cr.", "Mn."), missing indicators (dash/em-dash/N/A -> None, never 0),
+and malformed/ambiguous tokens.
 """
 from __future__ import annotations
 
@@ -13,23 +15,31 @@ from typing import Optional
 
 MISSING_RE = re.compile(r"^(?:[-–—]+|n/?a|nil|none|\.{2,})$", re.IGNORECASE)
 CURRENCY_PATTERNS = (
-    ("INR", re.compile(r"(?:₹|\bINR\b|\bRs\.?\b)", re.IGNORECASE)),
+    ("INR", re.compile(r"(?:₹|\bINR\b|\bRs\.?(?=\s|\d|$))", re.IGNORECASE)),
     ("USD", re.compile(r"(?:\$|\bUSD\b)", re.IGNORECASE)),
     ("EUR", re.compile(r"(?:€|\bEUR\b)", re.IGNORECASE)),
     ("GBP", re.compile(r"(?:£|\bGBP\b)", re.IGNORECASE)),
 )
 UNIT_PATTERNS = (
-    ("crore", re.compile(r"\b(?:crores?|cr\.?)\b", re.IGNORECASE)),
-    ("lakh", re.compile(r"\b(?:lakhs?|lacs?)\b", re.IGNORECASE)),
-    ("billion", re.compile(r"\b(?:billions?|bn\.?)\b", re.IGNORECASE)),
-    ("million", re.compile(r"\b(?:millions?|mn\.?)\b", re.IGNORECASE)),
-    ("thousand", re.compile(r"\b(?:thousands?)\b", re.IGNORECASE)),
+    ("crore", re.compile(r"\b(?:crores?\b|cr\.?(?=\s|$))", re.IGNORECASE)),
+    ("lakh", re.compile(r"\b(?:lakhs?\b|lacs?\.?(?=\s|$))", re.IGNORECASE)),
+    ("billion", re.compile(r"\b(?:billions?\b|bn\.?(?=\s|$))", re.IGNORECASE)),
+    ("million", re.compile(r"\b(?:millions?\b|mn\.?(?=\s|$))", re.IGNORECASE)),
+    ("thousand", re.compile(r"\bthousands?\b", re.IGNORECASE)),
     ("%", re.compile(r"%")),
 )
+CURRENCY_STRIP_RE = re.compile(r"(?:₹|\$|€|£|\bINR\b|\bUSD\b|\bEUR\b|\bGBP\b|\bRs\.?(?=\s|\d|\(|[-−–]|$))", re.IGNORECASE)
 UNIT_STRIP_RE = re.compile(
-    r"\b(?:INR|USD|EUR|GBP|Rs\.?|crores?|cr\.?|lakhs?|lacs?|millions?|mn\.?|billions?|bn\.?|thousands?)\b",
+    r"\b(?:crores?\b|cr\.?(?=\s|$)|lakhs?\b|lacs?\.?(?=\s|$)|millions?\b|mn\.?(?=\s|$)|billions?\b|bn\.?(?=\s|$)|thousands?\b)",
     re.IGNORECASE,
 )
+
+# Strict grouping patterns so malformed values like "12,34,56" are NEVER silently accepted
+STANDARD_DEC_RE = re.compile(r"^\d{1,3}(?:,\d{3})+\.\d+$")
+INDIAN_DEC_RE = re.compile(r"^\d{1,2}(?:,\d{2})+,\d{3}\.\d+$")
+EUROPEAN_DEC_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+,\d+$")
+STANDARD_INT_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$")
+INDIAN_INT_RE = re.compile(r"^\d{1,2}(?:,\d{2})+,\d{3}$")
 
 SCALE_TO_BASE: dict[str, Decimal] = {
     "thousand": Decimal("1000"),
@@ -87,20 +97,27 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
         )
 
     work = raw_text
-    is_negative = False
-    if work.startswith("(") and work.endswith(")"):
-        is_negative = True
-        work = work[1:-1].strip()
-    if work and work[0] in {"-", "−", "–"}:
-        is_negative = True
-        work = work[1:].strip()
-
     currency = next((code for code, pat in CURRENCY_PATTERNS if pat.search(work)), None)
     unit = next((name for name, pat in UNIT_PATTERNS if pat.search(work)), None)
     scale_factor = SCALE_TO_BASE.get(unit or "", Decimal("1"))
 
-    core = UNIT_STRIP_RE.sub("", work)
-    core = re.sub(r"[₹$€£%\s]", "", core)
+    # Strip currency & unit tokens first so "₹ (1,250.50)", "₹ -1,250.50", and "1,62,990.50 Cr." parse accurately
+    core = CURRENCY_STRIP_RE.sub("", work)
+    core = UNIT_STRIP_RE.sub("", core)
+    core = core.replace("%", "").strip()
+
+    is_negative = False
+    if core.startswith("(") and core.endswith(")"):
+        is_negative = True
+        core = core[1:-1].strip()
+    if core and core[0] in {"-", "−", "–"}:
+        is_negative = True
+        core = core[1:].strip()
+
+    # Handle trailing abbreviated unit period if regex left one after whitespace removal (e.g. "Cr.")
+    core = re.sub(r"\s+", "", core)
+    if core.endswith(".") and re.fullmatch(r"\d[\d,]*\.\d+\.", core):
+        core = core[:-1]
 
     if not core or not re.fullmatch(r"\d[\d.,]*", core):
         return DecimalParseResult(
@@ -125,7 +142,13 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
         last_comma = core.rfind(",")
         last_dot = core.rfind(".")
         if last_dot > last_comma:
-            if not re.fullmatch(r"\d{1,3}(?:,\d{2,3})+\.\d+", core):
+            if INDIAN_DEC_RE.fullmatch(core):
+                plain = core.replace(",", "")
+                locale_format = "indian"
+            elif STANDARD_DEC_RE.fullmatch(core):
+                plain = core.replace(",", "")
+                locale_format = "standard"
+            else:
                 return DecimalParseResult(
                     raw_value_text=raw_text,
                     normalized_value=None,
@@ -138,10 +161,11 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
                     status="NEEDS_REVIEW",
                     reason="Ambiguous comma/dot grouping.",
                 )
-            plain = core.replace(",", "")
-            locale_format = "indian" if re.fullmatch(r"\d{1,2}(?:,\d{2})+,\d{3}\.\d+", core) else "standard"
         else:
-            if not re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+", core):
+            if EUROPEAN_DEC_RE.fullmatch(core):
+                plain = core.replace(".", "").replace(",", ".")
+                locale_format = "european"
+            else:
                 return DecimalParseResult(
                     raw_value_text=raw_text,
                     normalized_value=None,
@@ -154,13 +178,13 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
                     status="NEEDS_REVIEW",
                     reason="Ambiguous European dot/comma grouping.",
                 )
-            plain = core.replace(".", "").replace(",", ".")
-            locale_format = "european"
     elif has_comma:
-        comma_count = core.count(",")
-        if re.fullmatch(r"\d{1,3}(?:,\d{2,3})+", core) and (comma_count >= 2 or re.search(r",\d{3}$", core)):
+        if INDIAN_INT_RE.fullmatch(core):
             plain = core.replace(",", "")
-            locale_format = "indian_integer" if re.fullmatch(r"\d{1,2}(?:,\d{2})+,\d{3}", core) else "standard_integer"
+            locale_format = "indian_integer"
+        elif STANDARD_INT_RE.fullmatch(core):
+            plain = core.replace(",", "")
+            locale_format = "standard_integer"
         else:
             return DecimalParseResult(
                 raw_value_text=raw_text,
@@ -172,10 +196,10 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
                 scale_factor=scale_factor,
                 locale_format="ambiguous",
                 status="NEEDS_REVIEW",
-                reason="Ambiguous comma separator (possible decimal comma).",
+                reason="Ambiguous comma separator (possible decimal comma or malformed grouping).",
             )
     elif has_dot:
-        if core.count(".") > 1:
+        if core.count(".") > 1 or core.endswith("."):
             return DecimalParseResult(
                 raw_value_text=raw_text,
                 normalized_value=None,
@@ -186,7 +210,7 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
                 scale_factor=scale_factor,
                 locale_format="ambiguous",
                 status="NEEDS_REVIEW",
-                reason="Multiple decimal separators detected.",
+                reason="Multiple or trailing decimal separators detected.",
             )
         plain = core
         locale_format = "decimal"
@@ -196,6 +220,8 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
 
     try:
         dec = Decimal(plain)
+        if not dec.is_finite():
+            raise InvalidOperation("Non-finite decimal")
     except InvalidOperation:
         return DecimalParseResult(
             raw_value_text=raw_text,
@@ -228,7 +254,13 @@ def parse_decimal_safe(raw_input: object) -> DecimalParseResult:
 
 
 def safe_ratio_decimal(numerator: Decimal, denominator: Decimal, multiplier: Decimal = Decimal("1")) -> Optional[Decimal]:
-    """Deterministic Decimal ratio calculation protecting against zero/invalid denominators."""
-    if numerator is None or denominator is None or denominator == 0:
+    """Deterministic Decimal ratio calculation protecting against zero, non-finite, or invalid denominators."""
+    if numerator is None or denominator is None or multiplier is None:
+        return None
+    if not isinstance(numerator, Decimal) or not isinstance(denominator, Decimal) or not isinstance(multiplier, Decimal):
+        return None
+    if not numerator.is_finite() or not denominator.is_finite() or not multiplier.is_finite():
+        return None
+    if denominator == 0:
         return None
     return (numerator / denominator) * multiplier

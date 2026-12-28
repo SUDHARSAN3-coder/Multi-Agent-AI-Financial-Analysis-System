@@ -1,16 +1,52 @@
 """Executable unit tests for pure-Python MarketPulse backend core modules."""
 from __future__ import annotations
 
+import asyncio
+import importlib
+import os
 import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
+from app import config as config_mod
 from app.chunking import build_narrative_chunks, build_observation_and_evidence_chunks, build_table_chunks
 from app.decimal_parser import parse_decimal_safe, safe_ratio_decimal
+from app.document_parser import detect_statement_type
+from app.llm_provider import call_llm, classify_error, provider_status
 from app.retrieval_rrf import hybrid_search
-from app.table_ir import StructuredTableIR
-from app.workflow import classify_research_intent, run_upload_pipeline_core
+from app.table_ir import StructuredTableIR, normalize_period_label
+from app.workflow import classify_research_intent, execute_upload_workflow, run_upload_pipeline_core
+
+
+class TestConfigHardening(unittest.TestCase):
+    def test_empty_env_strings_do_not_crash(self) -> None:
+        env = {
+            "PYTHON_BACKEND_PORT": "",
+            "AI_PROVIDER_TIMEOUT_SECONDS": "",
+            "WORKFLOW_MAX_RETRIES": "",
+            "EMBEDDING_DIM": "",
+            "MAX_UPLOAD_MB": "",
+            "CORS_ALLOWED_ORIGINS": "*",
+            "SQL_HOST": "localhost",
+            "SQL_PORT": "",
+            "SQL_DB_NAME": "marketpulse",
+            "SQL_USER": "app@user",
+            "SQL_PASSWORD": "p@ss:word/1#2",
+            "DATABASE_URL": "",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            reloaded = importlib.reload(config_mod)
+            s = reloaded.Settings()
+            self.assertEqual(s.port, 8000)
+            self.assertEqual(s.llm_timeout_seconds, 45.0)
+            self.assertEqual(s.max_retries, 2)
+            self.assertEqual(s.embedding_dim, 384)
+            self.assertNotIn("*", s.cors_origins)
+            self.assertIn("app%40user", s.database_url)
+            self.assertIn("p%40ss%3Aword%2F1%232", s.database_url)
+        importlib.reload(config_mod)
 
 
 class TestDecimalParser(unittest.TestCase):
@@ -20,41 +56,76 @@ class TestDecimalParser(unittest.TestCase):
         self.assertEqual(r.normalized_value, Decimal("125.75"))
         self.assertEqual(r.raw_value_text, "125.75")
 
-    def test_preserves_parenthetical_negative(self) -> None:
-        r = parse_decimal_safe("(125.75)")
-        self.assertEqual(r.status, "VERIFIED")
-        self.assertTrue(r.is_negative)
-        self.assertEqual(r.normalized_value, Decimal("-125.75"))
+    def test_preserves_parenthetical_and_currency_prefixed_negatives(self) -> None:
+        for raw, expected in (
+            ("(125.75)", Decimal("-125.75")),
+            ("₹ (1,250.50)", Decimal("-1250.50")),
+            ("₹ -1,250.50", Decimal("-1250.50")),
+            ("(₹ 1,62,990.50)", Decimal("-162990.50")),
+        ):
+            r = parse_decimal_safe(raw)
+            self.assertEqual(r.status, "VERIFIED", f"Failed on {raw}: {r}")
+            self.assertTrue(r.is_negative, f"Expected negative for {raw}")
+            self.assertEqual(r.normalized_value, expected)
 
-    def test_indian_and_european_formats(self) -> None:
+    def test_indian_and_european_formats_and_unit_period(self) -> None:
         ind = parse_decimal_safe("₹ 1,62,990.50 crore")
         self.assertEqual(ind.status, "VERIFIED")
         self.assertEqual(ind.normalized_value, Decimal("162990.50"))
         self.assertEqual(ind.currency, "INR")
         self.assertEqual(ind.unit, "crore")
 
+        ind_cr_dot = parse_decimal_safe("₹ 1,62,990.50 Cr.")
+        self.assertEqual(ind_cr_dot.status, "VERIFIED")
+        self.assertEqual(ind_cr_dot.normalized_value, Decimal("162990.50"))
+        self.assertEqual(ind_cr_dot.currency, "INR")
+        self.assertEqual(ind_cr_dot.unit, "crore")
+
         eur = parse_decimal_safe("1.250,75")
         self.assertEqual(eur.status, "VERIFIED")
         self.assertEqual(eur.normalized_value, Decimal("1250.75"))
         self.assertEqual(eur.locale_format, "european")
 
-    def test_missing_never_zero_and_ambiguous_flagged(self) -> None:
+    def test_missing_never_zero_and_malformed_grouping_flagged(self) -> None:
         for token in ("", "—", "-", "N/A"):
             r = parse_decimal_safe(token)
             self.assertEqual(r.status, "MISSING")
             self.assertIsNone(r.normalized_value)
             self.assertTrue(r.is_missing)
 
-        amb = parse_decimal_safe("125,75")
-        self.assertEqual(amb.status, "NEEDS_REVIEW")
-        self.assertIsNone(amb.normalized_value)
+        for bad in ("125,75", "12,34,56", "1,23,4567", "NaN", "inf"):
+            amb = parse_decimal_safe(bad)
+            self.assertEqual(amb.status, "NEEDS_REVIEW", f"Expected NEEDS_REVIEW for {bad}, got {amb}")
+            self.assertIsNone(amb.normalized_value)
 
     def test_safe_ratio_decimal(self) -> None:
         self.assertIsNone(safe_ratio_decimal(Decimal("100"), Decimal("0")))
+        self.assertIsNone(safe_ratio_decimal(Decimal("NaN"), Decimal("10")))
+        self.assertIsNone(safe_ratio_decimal(Decimal("10"), Decimal("Infinity")))
         self.assertEqual(safe_ratio_decimal(Decimal("50"), Decimal("200"), Decimal("100")), Decimal("25.00"))
 
 
 class TestTableIRAndChunking(unittest.TestCase):
+    def test_period_normalization_and_empty_row_skip(self) -> None:
+        self.assertEqual(normalize_period_label("FY 25"), "FY2025")
+        self.assertEqual(normalize_period_label("FY2024-25"), "FY2025")
+        self.assertEqual(normalize_period_label("Q1 FY25"), "Q1FY2025")
+
+        tbl = StructuredTableIR(
+            table_id="t1",
+            document_id="doc1",
+            page_number=1,
+            title="P&L",
+            headers=["Particulars", "FY 25", "FY2024-25"],
+            rows=[["Revenue", "100", "120"], ["", "999", "888"]],
+            statement_type="consolidated",
+        )
+        tbl.build_cells()
+        obs = tbl.to_observations("acme")
+        self.assertEqual(len(obs), 2)
+        self.assertTrue(all(o["financial_year"] == "FY2025" for o in obs))
+        self.assertTrue(all(o["metric_code"] == "revenue" for o in obs))
+
     def test_one_row_per_observation_and_repeated_headers(self) -> None:
         tbl = StructuredTableIR(
             table_id="tbl_p42_1",
@@ -75,7 +146,6 @@ class TestTableIRAndChunking(unittest.TestCase):
         self.assertTrue(q["passed"])
 
         obs = tbl.to_observations("abc_ltd")
-        # 6 cells minus 1 missing ("—") = 5 separate observations
         self.assertEqual(len(obs), 5)
         fy24_rev = next(o for o in obs if o["metric_code"] == "revenue" and o["financial_year"] == "FY2024")
         self.assertEqual(fy24_rev["value_numeric"], "125.75")
@@ -86,7 +156,6 @@ class TestTableIRAndChunking(unittest.TestCase):
         fy23_loss = next(o for o in obs if o["metric_code"] == "net_loss" and o["financial_year"] == "FY2023")
         self.assertEqual(fy23_loss["value_numeric"], "-10.50")
 
-        # Table split repeats headers, unit, currency, periods on every chunk
         tchunks = build_table_chunks("ar.pdf", "ABC Ltd", tbl, rows_per_chunk=1)
         self.assertEqual(len(tchunks), 2)
         for tc in tchunks:
@@ -102,8 +171,53 @@ class TestTableIRAndChunking(unittest.TestCase):
         self.assertTrue(any(c.chunk_type == "evidence" for c in oe))
 
 
+class TestCloudLLMProviderFallback(unittest.TestCase):
+    def test_provider_status_includes_all_three(self) -> None:
+        statuses = provider_status()
+        self.assertEqual({s["provider"] for s in statuses}, {"groq", "gemini", "openrouter"})
+        self.assertTrue(all(s["supported_in_python"] for s in statuses))
+
+    def test_fallback_skips_retries_on_401_and_falls_back_through_gemini_to_openrouter(self) -> None:
+        class FakeHttpError(Exception):
+            def __init__(self, msg: str, status_code: int) -> None:
+                super().__init__(msg)
+                self.status_code = status_code
+
+        calls: list[str] = []
+
+        async def mock_transport(provider: str, model: str, messages: list[dict[str, str]]) -> str:
+            calls.append(provider)
+            if provider == "groq":
+                raise FakeHttpError("Unauthorized gsk_secret1234567890abcdef", 401)
+            if provider == "gemini":
+                raise FakeHttpError("Rate limit hit", 429)
+            return "Verified answer from openrouter"
+
+        err_type, retryable, code = classify_error(FakeHttpError("Unauthorized", 401))
+        self.assertEqual((err_type, retryable, code), ("permanent_auth", False, 401))
+
+        res = asyncio.run(
+            call_llm(
+                [{"role": "user", "content": "test"}],
+                provider_order=("groq", "gemini", "openrouter"),
+                max_retries=1,
+                transport_invoker=mock_transport,
+            )
+        )
+        self.assertEqual(res["provider"], "openrouter")
+        self.assertTrue(res["fallback_occurred"])
+        self.assertEqual(calls.count("groq"), 1)  # 401 MUST NOT retry
+        self.assertEqual(calls.count("gemini"), 2)  # 429 retries once then falls back
+        self.assertEqual(calls.count("openrouter"), 1)
+
+
 class TestHybridRetrievalAndWorkflow(unittest.TestCase):
-    def test_bm25_rrf_and_metadata_filter(self) -> None:
+    def test_statement_type_detection(self) -> None:
+        self.assertEqual(detect_statement_type("Consolidated Balance Sheet"), "consolidated")
+        self.assertEqual(detect_statement_type("Standalone Statement of Profit"), "standalone")
+        self.assertEqual(detect_statement_type("Consolidated and Standalone notes"), "unknown")
+
+    def test_bm25_rrf_metadata_filter_and_reranker_length_guard(self) -> None:
         chunks = [
             {
                 "chunk_id": "c1",
@@ -140,17 +254,29 @@ class TestHybridRetrievalAndWorkflow(unittest.TestCase):
         self.assertGreater(res[0]["retrieval_scores"]["bm25"], 0)
         self.assertGreater(res[0]["retrieval_scores"]["rrf"], 0)
 
+        # Mismatched reranker output must not drop candidates
+        res_bad_rerank = hybrid_search("revenue", chunks, top_k=5, reranker=lambda q, c: [1.0])
+        self.assertEqual(len(res_bad_rerank), 2)
+
     def test_intent_routing_selective_agents(self) -> None:
         self.assertEqual(classify_research_intent("What was revenue in FY2025?")["required_agents"], ["research"])
         self.assertIn("comparison", classify_research_intent("Compare Apple vs Microsoft")["required_agents"])
         self.assertIn("red_flag", classify_research_intent("Identify auditor material weakness risks")["required_agents"])
         self.assertIn("report", classify_research_intent("Generate PDF research report")["required_agents"])
 
+    def test_missing_file_aborts_cleanly(self) -> None:
+        out = run_upload_pipeline_core(Path("/nonexistent/missing.csv"), "doc-missing", "abc", "ABC Ltd")
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(out["current_node"], "validate_upload")
+
     def test_csv_upload_pipeline_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "abc_consolidated.csv"
-            p.write_text("Metric,FY2023,FY2024,FY2025\nRevenue,100.25,125.75,150.50\nOperating Cash Flow,(25.50),40.00,60.25\n", encoding="utf-8")
-            out = run_upload_pipeline_core(p, "doc-csv-1", "abc", "ABC Ltd")
+            p.write_text(
+                "Metric,FY2023,FY2024,FY2025\nRevenue,100.25,125.75,150.50\nOperating Cash Flow,(25.50),40.00,60.25\n",
+                encoding="utf-8",
+            )
+            out = execute_upload_workflow(p, "doc-csv-1", "abc", "ABC Ltd")
             self.assertEqual(out["status"], "completed")
             self.assertEqual(len(out["validated_observations"]), 6)
             self.assertEqual(len(out["review_queue"]), 0)

@@ -14,6 +14,7 @@ import {
   normalizeRiskClassification,
   UNAVAILABLE_LABEL,
 } from '../lib/format.ts';
+import { AiTrustEvaluationSection } from './AiTrustEvaluationSection.tsx';
 
 interface ReportsPageProps {
   execution: ExecutionResult | null;
@@ -56,8 +57,11 @@ export function ReportsPage({ execution }: ReportsPageProps) {
 
   if (!execution) {
     return (
-      <div className="rounded-lg border border-line bg-surface p-8 text-center text-sm text-ink-muted">
-        Select or upload a financial filing to preview and export reports.
+      <div className="space-y-6">
+        <div className="rounded-lg border border-line bg-surface p-8 text-center text-sm text-ink-muted">
+          Select or upload a financial filing to preview and export reports.
+        </div>
+        <AiTrustEvaluationSection />
       </div>
     );
   }
@@ -402,6 +406,8 @@ export function ReportsPage({ execution }: ReportsPageProps) {
           </footer>
         </article>
       ) : null}
+
+      <AiTrustEvaluationSection />
     </div>
   );
 }

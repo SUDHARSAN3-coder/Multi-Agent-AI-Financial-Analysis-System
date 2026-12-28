@@ -7,7 +7,35 @@ from typing import Optional
 
 from .decimal_parser import DecimalParseResult, parse_decimal_safe
 
-PERIOD_RE = re.compile(r"\b(?:FY\s*'?\s*(?:20)?\d{2}(?:\s*[-–/]\s*(?:20)?\d{2})?|Q[1-4]\s*(?:FY\s*)?20\d{2}|20\d{2}\s*[-–]\s*(?:20)?\d{2})\b", re.IGNORECASE)
+PERIOD_RE = re.compile(
+    r"\b(?:FY\s*'?\s*(?:20)?\d{2}(?:\s*[-–/]\s*(?:20)?\d{2})?|Q[1-4]\s*(?:FY\s*'?\s*)?(?:20)?\d{2}|20\d{2}\s*[-–/]\s*(?:20)?\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_period_label(raw: Optional[str]) -> Optional[str]:
+    """Normalize equivalent fiscal period labels (e.g. 'FY 25' -> 'FY2025', 'FY2024-25' -> 'FY2025')."""
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s+", "", str(raw)).upper().replace("'", "")
+    # FY2024-25 / FY2024/2025 -> FY2025
+    m_range = re.fullmatch(r"(?:FY)?(20\d{2})[-–/](20)?(\d{2})", cleaned)
+    if m_range:
+        end_yy = m_range.group(3)
+        return f"FY20{end_yy}"
+    # FY25 -> FY2025
+    m_fy_short = re.fullmatch(r"FY(\d{2})", cleaned)
+    if m_fy_short:
+        return f"FY20{m_fy_short.group(1)}"
+    # FY2025 -> FY2025
+    m_fy_full = re.fullmatch(r"FY(20\d{2})", cleaned)
+    if m_fy_full:
+        return f"FY{m_fy_full.group(1)}"
+    # Q1FY25 / Q1FY2025 -> Q1FY2025
+    m_q = re.fullmatch(r"(Q[1-4])(?:FY)?(20)?(\d{2})", cleaned)
+    if m_q:
+        return f"{m_q.group(1)}FY20{m_q.group(3)}"
+    return cleaned
 
 
 @dataclass
@@ -54,7 +82,7 @@ class StructuredTableIR:
     quality_warnings: list[str] = field(default_factory=list)
 
     def build_cells(self) -> list[TableCellIR]:
-        """Reconstruct cell-level mappings preserving row label, column header, period, and Decimal value."""
+        """Reconstruct cell-level mappings preserving row label, column header, canonical period, and Decimal value."""
         reconstructed: list[TableCellIR] = []
         for r_idx, row in enumerate(self.rows):
             if not row:
@@ -64,7 +92,7 @@ class StructuredTableIR:
                 col_header = self.headers[c_idx] if c_idx < len(self.headers) else f"col_{c_idx}"
                 raw = str(row[c_idx] if row[c_idx] is not None else "").strip()
                 period_match = PERIOD_RE.search(col_header)
-                period = period_match.group(0).replace(" ", "").upper() if period_match else None
+                period = normalize_period_label(period_match.group(0)) if period_match else None
                 parsed = parse_decimal_safe(raw)
                 reconstructed.append(
                     TableCellIR(
@@ -108,7 +136,10 @@ class StructuredTableIR:
         for cell in self.cells:
             if not cell.parsed or cell.parsed.is_missing:
                 continue
-            metric_code = re.sub(r"[^a-z0-9]+", "_", cell.row_label.lower()).strip("_") or "unknown_metric"
+            metric_code = re.sub(r"[^a-z0-9]+", "_", cell.row_label.lower()).strip("_")
+            if not metric_code:
+                # Never fabricate "unknown_metric" observations from unlabeled rows
+                continue
             observations.append(
                 {
                     "company_id": company_id,

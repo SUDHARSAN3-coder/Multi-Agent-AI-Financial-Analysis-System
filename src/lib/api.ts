@@ -1,11 +1,16 @@
 import type {
+  AiEvaluationRun,
   AuthConfigResponse,
   AuthUserSummary,
+  ChartBotQueryResponse,
   ChatMessage,
   ComparisonResponse,
   EligibleComparisonDocument,
+  EvaluationHistoryItem,
+  EvaluationWeights,
   ExecutionHistoryItem,
   ExecutionResult,
+  PageId,
   ReportPreviewDocument,
   ResearchSession,
 } from '../types/marketpulse.ts';
@@ -277,6 +282,39 @@ export const getReportPreview = (executionId: string, includeEvaluation = true, 
   apiFetch<ReportPreviewDocument>(
     `/api/documents/${encodeURIComponent(executionId)}/reports/preview?agent=${encodeURIComponent(agent)}&include_evaluation=${includeEvaluation ? 'true' : 'false'}`,
   );
+
+// Global Floating ChartBot (LangGraph.js NL-to-SQL + Safe Charts)
+export const queryChartBot = (payload: {
+  question: string;
+  execution_id?: string | null;
+  page_context?: {
+    activePage?: PageId;
+    activeCompanyLabel?: string;
+    activeFilename?: string;
+    scope?: string;
+  };
+}) =>
+  apiFetch<ChartBotQueryResponse>('/api/chartbot/query', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+// Automated AI Trustworthiness & Evaluation
+export const getLatestAiEvaluation = () => apiFetch<AiEvaluationRun>('/api/evaluation/latest');
+export const getAiEvaluationHistory = () =>
+  apiFetch<{ runs: EvaluationHistoryItem[]; config?: { weights: EvaluationWeights; formula: string } }>('/api/evaluation/history');
+export const runAiEvaluation = (trigger: 'manual' | 'scheduled' = 'manual') =>
+  apiFetch<AiEvaluationRun>('/api/evaluation/run', {
+    method: 'POST',
+    body: JSON.stringify({ trigger }),
+  });
+export const updateAiEvaluationWeights = (weights: EvaluationWeights) =>
+  apiFetch<{ status: string; weights: EvaluationWeights; formula: string }>('/api/evaluation/config', {
+    method: 'PUT',
+    body: JSON.stringify({ weights }),
+  });
+
+export const getInfraStatus = () => apiFetch<Record<string, unknown>>('/api/infra/status');
 
 // Keep module import reference unused-free warning clean
 void firebaseAppMod;

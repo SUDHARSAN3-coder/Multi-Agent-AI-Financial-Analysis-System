@@ -2,6 +2,10 @@
 
 Maintains one row per (company, document, metric_code, financial_year, statement_type)
 with idempotency constraints and full source evidence lineage.
+
+NOTE: Targets migrations/001_canonical_financial_schema.sql (financial_observations,
+document_chunks_canonical). Separate from the Node/Drizzle schema (extracted_metrics,
+document_chunks) which uses integer user_id scoping.
 """
 from __future__ import annotations
 
@@ -33,14 +37,18 @@ def check_health() -> dict[str, Any]:
             cur.execute("SELECT version();")
             row = cur.fetchone()
             return {"configured": True, "connected": True, "version": str(row[0]) if row else "unknown"}
-    except Exception as exc:
-        return {"configured": True, "connected": False, "detail": str(exc)}
+    except Exception:
+        return {"configured": True, "connected": False, "detail": "PostgreSQL connection failed."}
 
 
 def persist_observations(observations: list[dict[str, Any]]) -> int:
     """Idempotently persist one-row-per-observation records using exact NUMERIC values."""
     if not observations:
         return 0
+    sanitized = [
+        {**obs, "financial_year": str(obs.get("financial_year") or "")}
+        for obs in observations
+    ]
     sql = """
         INSERT INTO financial_observations (
             company_id, document_id, metric_code, metric_label,
@@ -66,13 +74,14 @@ def persist_observations(observations: list[dict[str, Any]]) -> int:
         WHERE financial_observations.validation_status <> 'VERIFIED';
     """
     with get_conn() as conn, conn.cursor() as cur:
-        cur.executemany(sql, observations)
+        cur.executemany(sql, sanitized)
         conn.commit()
-    return len(observations)
+    return len(sanitized)
 
 
 def search_chunks_fts(query: str, document_id: str | None = None, limit: int = 8) -> list[dict[str, Any]]:
     """PostgreSQL Full-Text Search (tsvector/tsquery) keyword retrieval."""
+    safe_limit = max(1, min(int(limit or 8), 50))
     sql = """
         SELECT chunk_id, document_id, chunk_type, page_start, section, table_id,
                statement_type, currency, unit, text,
@@ -84,6 +93,6 @@ def search_chunks_fts(query: str, document_id: str | None = None, limit: int = 8
         LIMIT %(limit)s;
     """
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(sql, {"q": query, "doc_id": document_id, "limit": limit})
+        cur.execute(sql, {"q": str(query or ""), "doc_id": document_id, "limit": safe_limit})
         cols = [d.name for d in cur.description]
         return [dict(zip(cols, row)) for row in cur.fetchall()]

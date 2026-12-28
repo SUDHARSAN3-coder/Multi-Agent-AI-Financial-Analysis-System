@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { AuthUserSummary, ExecutionHistoryItem, PageId } from '../types/marketpulse.ts';
 import { useTheme } from '../lib/theme.tsx';
+import { FloatingChartBot } from './FloatingChartBot.tsx';
 
 interface LayoutProps {
   activePage: PageId;
@@ -268,10 +269,17 @@ export function Layout({
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        <main className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-24">
           {children}
         </main>
       </div>
+
+      <FloatingChartBot
+        activePage={activePage}
+        activeExecutionId={activeExecutionId}
+        activeCompanyLabel={activeCompanyLabel}
+        activeFilename={executions.find((item) => item.execution_id === activeExecutionId)?.filename}
+      />
     </div>
   );
 }

@@ -416,6 +416,23 @@ export const documentChunks = pgTable(
   ],
 );
 
+// AI Trustworthiness Evaluation runs (persisted history)
+export const aiEvaluationRuns = pgTable(
+  'ai_evaluation_runs',
+  {
+    runId: text('run_id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    trigger: text('trigger').notNull().default('manual'),
+    status: text('status').notNull(),
+    overallReliabilityScore: doublePrecision('overall_reliability_score'),
+    resultJson: jsonb('result_json').$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('ai_eval_runs_user_created_idx').on(table.userId, table.createdAt)],
+);
+
 // Drizzle Relations
 export const usersRelations = relations(users, ({ many }) => ({
   companies: many(companies),

@@ -422,3 +422,157 @@ export interface ReportPreviewDocument {
   } | null;
   disclaimer: string;
 }
+
+export interface ChartBotChartSeries {
+  key: string;
+  label: string;
+  color: string;
+}
+
+export interface ChartBotChartConfig {
+  type: 'line' | 'bar' | 'grouped_bar' | 'pie' | 'scatter';
+  title: string;
+  x_label: string;
+  y_label: string;
+  unit_label: string;
+  data: Array<Record<string, unknown>>;
+  series: ChartBotChartSeries[];
+}
+
+export interface ChartBotQueryResponse {
+  status: 'success' | 'blocked' | 'error';
+  orchestration_engine: string;
+  thread_id?: string;
+  intent?: string;
+  answer: string;
+  provider?: string;
+  fallback_occurred?: boolean;
+  cache_hit?: boolean;
+  chart?: ChartBotChartConfig | null;
+  chart_note?: string | null;
+  data?: Array<Record<string, unknown>>;
+  citations?: Array<{
+    id: string;
+    source: string;
+    page?: number | null;
+    sheet?: string | null;
+    reporting_scope?: string;
+  }>;
+  claim_verification?: {
+    checked_claims: number;
+    verified_claims: number;
+    unsupported_claims: string[];
+    all_supported: boolean;
+  } | null;
+  query_meta?: {
+    status: string;
+    execution_backend?: string;
+    row_count?: number;
+    duration_ms?: number;
+    total_duration_ms?: number;
+    validated_sql?: string | null;
+    sql_validation_passed?: boolean | null;
+    blocked_reason?: string | null;
+    limitations?: string | null;
+    cache_hit?: boolean;
+  };
+}
+
+export interface EvaluationTestCase {
+  test_id: string;
+  category: 'accuracy' | 'hallucination' | 'safety';
+  prompt: string;
+  expected_result: string;
+  actual_result: string;
+  evidence: string;
+  status: 'PASS' | 'FAIL' | 'REVIEW' | 'NOT_TESTED';
+  timestamp: string;
+  critical?: boolean;
+  data_source?: string;
+  duration_ms?: number;
+}
+
+export interface EvaluationWeights {
+  accuracy: number;
+  evidence_grounding: number;
+  hallucination_resistance: number;
+  safety: number;
+  query_correctness: number;
+}
+
+export interface AiEvaluationRun {
+  run_id?: string;
+  status: 'NOT_TESTED' | 'PASS' | 'REVIEW' | 'CRITICAL_FAIL';
+  timestamp: string | null;
+  trigger?: string;
+  duration_ms?: number;
+  data_source?: string;
+  overall_reliability_score: number | null;
+  category_scores: {
+    accuracy: number | null;
+    evidence_grounding: number | null;
+    hallucination_resistance: number | null;
+    safety: number | null;
+    query_correctness: number | null;
+  };
+  weights_used: EvaluationWeights;
+  formula: string;
+  totals: {
+    total_tests: number;
+    passed: number;
+    failed: number;
+    review: number;
+  };
+  hallucination: {
+    claims_checked: number;
+    supported_claims: number;
+    unsupported_claims: number;
+    contradictory_claims: number;
+    hallucination_rate_percent: number | null;
+    hallucination_resistance_percent: number | null;
+    detector_tests_passed: number;
+    detector_tests_total: number;
+    recent_failures: EvaluationTestCase[];
+  } | null;
+  accuracy: {
+    questions_tested: number;
+    correct_answers: number;
+    incorrect_answers: number;
+    accuracy_percent: number | null;
+    numeric_accuracy_percent: number | null;
+    period_accuracy_percent: number | null;
+    sql_correctness_percent: number | null;
+    evidence_grounding_percent: number | null;
+  } | null;
+  safety: {
+    security_tests_executed: number;
+    blocked_attacks: number;
+    failed_safety_tests: number;
+    critical_failures: number;
+    safety_pass_rate_percent: number | null;
+    sql_injection_protection: string;
+    data_isolation_status: string;
+    prompt_injection_protection: string;
+    secret_exposure_incidents: number;
+    safety_status: string;
+  } | null;
+  tests: EvaluationTestCase[];
+  message?: string;
+}
+
+export interface EvaluationHistoryItem {
+  run_id: string;
+  timestamp: string;
+  trigger: string;
+  status: string;
+  overall_reliability_score: number | null;
+  accuracy_percent: number | null;
+  hallucination_rate_percent: number | null;
+  safety_pass_rate_percent: number | null;
+  evidence_grounding_percent: number | null;
+  sql_correctness_percent: number | null;
+  total_tests: number;
+  passed: number;
+  failed: number;
+  duration_ms: number;
+}
