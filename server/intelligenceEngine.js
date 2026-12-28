@@ -306,7 +306,7 @@ export function runNormalizationAgent(validatedExtraction) {
 
     const normalizedVal = Number.isFinite(rawVal) && scaleFactor !== null ? rawVal * scaleFactor : null;
     const origEv = buildEvidenceObject(orig, orig.source || '', orig.document_id || '');
-    const normVerificationStatus = footnoteFlag ? 'NEEDS_REVIEW' : resolveVerificationStatus({ validation_status: normStatus });
+    let normVerificationStatus = footnoteFlag ? 'NEEDS_REVIEW' : resolveVerificationStatus({ validation_status: normStatus });
     const normalized = {
       ...orig,
       input_id: inputId,
@@ -348,39 +348,7 @@ export function runNormalizationAgent(validatedExtraction) {
       const exVal = comparableNumeric(existing);
       const curVal = comparableNumeric(normalized);
       if (exVal !== null && curVal !== null && Math.abs(exVal - curVal) > 1e-6) {
-        const conflictReason = `Conflicting normalized values detected for ${canonicalMetric} (${normalized.period}, ${reportingScope}).`;
-        const conflictDetail = [
-          {
-            value: existing.original_value ?? existing.value,
-            currency: existing.currency || '',
-            unit: existing.unit || '',
-            page: existing.page ?? null,
-            sheet: existing.sheet ?? null,
-            table_id: existing.table_id || null,
-            row: existing.row || existing.original_label || null,
-            source: existing.source || '',
-          },
-          {
-            value: normalized.original_value ?? normalized.value,
-            currency: normalized.currency || '',
-            unit: normalized.unit || '',
-            page: normalized.page ?? null,
-            sheet: normalized.sheet ?? null,
-            table_id: normalized.table_id || null,
-            row: normalized.row || normalized.original_label || null,
-            source: normalized.source || '',
-          },
-        ];
-        // Flag BOTH records so downstream ratios/UI never silently pick the first conflicting value (Requirement #1/#2)
-        existing.has_duplicate_conflict = true;
-        existing.conflicting_values = [...(existing.conflicting_values || []), ...conflictDetail];
-        existing.validation_status = 'needs_review';
-        existing.verification_status = 'NEEDS_REVIEW';
-        normalized.has_duplicate_conflict = true;
-        normalized.conflicting_values = conflictDetail;
-        normalized.validation_status = 'needs_review';
-        normalized.verification_status = 'NEEDS_REVIEW';
-        conflicts.push({
+        const conflictEntry = {
           bucket_key: bucketKey,
           canonical_metric: canonicalMetric,
           period: normalized.period,
@@ -389,8 +357,38 @@ export function runNormalizationAgent(validatedExtraction) {
           conflicting_input_id: inputId,
           existing_value: `${existing.original_value ?? existing.value} ${existing.currency} ${existing.unit}`.trim(),
           conflicting_value: `${normalized.original_value ?? normalized.value} ${normalized.currency} ${normalized.unit}`.trim(),
-          reason: conflictReason,
-        });
+          reason: `Conflicting normalized values detected for ${canonicalMetric} (${normalized.period}, ${reportingScope}).`,
+        };
+        conflicts.push(conflictEntry);
+        const existingSnap = {
+          value: existing.original_value ?? existing.value,
+          currency: existing.currency || '',
+          unit: existing.unit || '',
+          page: existing.page ?? null,
+          sheet: existing.sheet ?? null,
+          source: existing.source || '',
+        };
+        const currentSnap = {
+          value: normalized.original_value ?? normalized.value,
+          currency: normalized.currency || '',
+          unit: normalized.unit || '',
+          page: normalized.page ?? null,
+          sheet: normalized.sheet ?? null,
+          source: normalized.source || '',
+        };
+        existing.has_duplicate_conflict = true;
+        existing.conflicting_values = [
+          ...(Array.isArray(existing.conflicting_values) && existing.conflicting_values.length ? existing.conflicting_values : [existingSnap]),
+          currentSnap,
+        ];
+        existing.validation_status = 'needs_review';
+        existing.verification_status = 'NEEDS_REVIEW';
+        normalized.has_duplicate_conflict = true;
+        normalized.conflicting_values = [...existing.conflicting_values];
+        normalized.validation_status = 'needs_review';
+        normalized.verification_status = 'NEEDS_REVIEW';
+        normStatus = 'needs_review';
+        normVerificationStatus = 'NEEDS_REVIEW';
       } else {
         aliasMerges.push({
           canonical_metric: canonicalMetric,
@@ -661,23 +659,34 @@ export function runFinancialAnalysisAgent(input, options = {}) {
     const periodMap = byScope.get(m.reporting_scope);
     if (!periodMap.has(periodLabel)) periodMap.set(periodLabel, { _periodInfo: pInfo });
     const bucket = periodMap.get(periodLabel);
-    const rankRecord = (r) => {
-      if (!r) return -1;
-      const stmtRank = Number(r.authority?.statementRank ?? 1);
-      const scopeRank = Number(r.authority?.scopeRank ?? (['consolidated', 'standalone'].includes(r.reporting_scope) ? 2 : 0));
-      const cleanPenalty = r.has_duplicate_conflict ? -10 : 0;
-      const verifiedBonus = VERIFIED_STATUSES.has(String(r.validation_status || '').toLowerCase()) ? 2 : 0;
-      return cleanPenalty + stmtRank * 10 + scopeRank * 2 + verifiedBonus + (Number(r.extraction_confidence) || 0);
+    const rankCandidate = (mItem) => {
+      if (!mItem) return -1e9;
+      let score = 0;
+      const st = String(mItem.validation_status || '').toLowerCase();
+      if (VERIFIED_STATUSES.has(st)) score += 100;
+      else if (REJECTED_STATUSES.has(st)) score -= 80;
+      if (mItem.has_duplicate_conflict) score -= 120;
+      if (mItem.footnote_contaminated) score -= 120;
+      if (mItem.unit_ambiguous) score -= 40;
+      if (Number.isFinite(Number(mItem.authority_score))) score += Number(mItem.authority_score);
+      const src = String(mItem.scope_source || '').toLowerCase();
+      if (src === 'column_header') score += 30;
+      else if (src === 'statement_header') score += 24;
+      else if (src === 'group_continuation_backfill' || src === 'statement_footer') score += 18;
+      const stType = String(mItem.statement_type || '').toLowerCase();
+      if (['profit_and_loss', 'balance_sheet', 'cash_flow_statement'].includes(stType)) score += 20;
+      else if (stType === 'notes_to_accounts' || stType === 'auditor_report' || stType === 'table_of_contents') score -= 30;
+      if (mItem.extraction_method === 'deterministic_table_parser') score += 5;
+      score += (Number(mItem.extraction_confidence) || 0) * 10;
+      return score;
     };
-    const existingCanon = bucket[m.canonical_metric];
-    if (!existingCanon || rankRecord(m) > rankRecord(existingCanon)) {
-      bucket[m.canonical_metric] = m;
-    }
+    const shouldReplace = (existing, candidate) => {
+      if (!existing) return true;
+      return rankCandidate(candidate) > rankCandidate(existing);
+    };
+    if (shouldReplace(bucket[m.canonical_metric], m)) bucket[m.canonical_metric] = m;
     // Also retain original name lookup when distinct
-    const existingName = bucket[m.name];
-    if (!existingName || rankRecord(m) > rankRecord(existingName)) {
-      bucket[m.name] = m;
-    }
+    if (shouldReplace(bucket[m.name], m)) bucket[m.name] = m;
   }
 
   const ratios = [];

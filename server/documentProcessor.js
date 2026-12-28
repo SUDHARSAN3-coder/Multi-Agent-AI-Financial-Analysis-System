@@ -66,45 +66,44 @@ export function validateUploadedBuffer(buffer, originalName) {
 // Order matters: more specific labels before generic ones.
 // ============================================================
 const METRIC_PATTERNS = [
+  ['cost_of_sales', /\b(?:cost of sales|cost of revenue|cost of goods sold|cost of services)\b/i, 0.92],
+  ['deferred_revenue', /\b(?:deferred|unearned)\s+revenue\b/i, 0.91],
+  ['unbilled_revenue', /\bunbilled\s+revenue\b/i, 0.91],
   ['other_operating_revenue', /\bother\s+operating\s+revenue\b/i, 0.9],
-  ['cost_of_sales', /\b(?:cost\s+of\s+sales|cost\s+of\s+goods\s+sold|cost\s+of\s+revenue)\b/i, 0.91],
-  ['deferred_revenue', /\b(?:deferred|unearned)\s+revenue\b/i, 0.9],
-  ['unbilled_revenue', /\bunbilled\s+revenue\b/i, 0.9],
-  ['operating_revenue', /(?<!other\s)(?<!deferred\s)(?<!unbilled\s)\b(?:revenue from operations?|operating revenue|income from operations?)\b(?!\s*(?:per\s+employee|growth|margin|mix|share|%|from\s+segments?))/i, 0.95],
+  ['operating_revenue', /\b(?:revenue from operations?|operating revenue|income from operations?)\b/i, 0.95],
   ['total_income', /\btotal income\b/i, 0.92],
-  ['revenue', /(?<!cost\s+of\s)(?<!costs?\s+of\s)(?<!deferred\s)(?<!unearned\s)(?<!unbilled\s)(?<!other\s)(?<!operating\s)(?<!segment\s)(?<!contract\s)(?<!finance\s)(?<!interest\s)(?<!dividend\s)(?<!tax\s)(?<![a-zA-Z-])\b(?:total revenue|revenue|sales|turnover)\b(?!\s*(?:growth|margin|mix|share|per\s+|%|recognition|cost|expense|from\s+segments?|by\s+segments?|by\s+geography|by\s+region|from\s+top\s+\w+\s+customers?|from\s+major\s+customers?|concentration|as\s+(?:a\s+)?%|percentage\s+of|%\s*of))/i, 0.9],
+  ['revenue', /(?<!deferred\s)(?<!unearned\s)(?<!unbilled\s)(?<!other\s+operating\s)(?<!segment\s)(?<!net\s+interest\s)(?<!post[-\s])(?<!pre[-\s])(?<!after[-\s])(?<!cross[-\s])\b(?:total revenue|revenue|sales|turnover)\b(?!\s+(?:from\s+(?:operations?|top\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|major|key)\s+customers?)|growth|mix|share|per\s+employee|by\s+segment|concentration|contribution|breakup|breakdown|recognition|and\s+marketing))/i, 0.9],
   ['ebitda', /\b(?:ebitda|operating profit before depreciation(?: and amorti[sz]ation)?|earnings before interest[,\s]+tax(?:es)?[,\s]+depreciation(?: and amorti[sz]ation)?)\b/i, 0.96],
-  ['ebit', /\b(?:ebit|earnings before interest and tax(?:es)?|profit(?:\s*\/?\s*loss)?\s+before\s+(?:finance\s+costs?|interest)\s+and\s+tax(?:\s+expenses?)?)\b/i, 0.94],
-  ['operating_profit', /\b(?:operating profit|profit from operations?)\b(?!\s+before\s+depreciation)/i, 0.93],
+  ['operating_profit', /\b(?:operating profit|profit from operations?)\b/i, 0.94],
+  ['ebit', /\b(?:ebit|earnings before interest and tax(?:es)?|profit\s*\/?\s*loss\s+before\s+(?:finance\s+costs?|interest)\s+and\s+tax(?:\s+expenses?)?)\b/i, 0.94],
   ['gross_profit', /\bgross profit\b/i, 0.92],
-  ['profit_before_exceptional_items', /\bprofit(?:\s*\/?\s*loss)?\s+before\s+exceptional\s+items(?:\s+and\s+tax(?:es)?)?\b/i, 0.94],
-  ['profit_before_tax', /\b(?:profit before tax(?:es)?|\bpbt\b|income before tax(?:es)?|earnings before tax(?:es)?|\bebt\b)\b/i, 0.96],
-  ['profit_after_tax', /\b(?:profit after tax|\bpat\b|net profit|net income|profit for the (?:year|period)|profit attributable to shareholders)\b/i, 0.95],
+  ['profit_before_exceptional_items', /\bprofit\s*(?:\/?\s*loss\s*)?before\s+exceptional\s+items?(?:\s+and\s+tax(?:es)?)?\b/i, 0.94],
+  ['profit_before_tax', /\b(?:profit\s*(?:\/?\s*loss\s*)?before\s+tax(?:es)?|\bpbt\b|income before tax(?:es)?|earnings before tax(?:es)?|\bebt\b)\b/i, 0.96],
+  ['profit_after_tax', /\b(?:profit after tax|\bpat\b|net profit|net income|profit\s*(?:\/?\s*loss\s*)?for the (?:year|period)|profit attributable to (?:shareholders|owners))\b/i, 0.95],
   ['interest_expenses', /(?<!before\s+)(?<!ex[-\s])\b(?:interest expense(?:s)?|finance costs?|interest and finance charges|borrowing costs?)\b/i, 0.93],
   ['employee_expenses', /\b(?:employee benefits? expense|employee expenses?)\b/i, 0.92],
   ['depreciation', /\bdepreciation(?: and amorti[sz]ation)?(?: expense)?\b/i, 0.92],
   ['other_expenses', /\bother expenses?\b/i, 0.88],
   ['operating_expenses', /\b(?:total )?operating expenses?\b/i, 0.91],
   ['total_expenses', /\b(?:total expenses?|total expenditure)\b/i, 0.91],
-  ['non_current_assets', /(?<!other\s)\b(?:total\s+)?non[-–\s]+current assets?\b/i, 0.93],
-  ['other_current_assets', /\bother\s+current assets?\b/i, 0.9],
-  ['current_assets', /(?<!non[-–\s])(?<!other\s)\b(?:total\s+)?current assets?\b(?!\s+(?:held\s+for\s+sale|ratio|turnover))/i, 0.94],
-  ['total_assets', /(?<!sub[-–\s])\btotal assets?\b(?!\s*(?:of\s+the\s+segment|by\s+segment))/i, 0.95],
-  ['non_current_liabilities', /(?<!other\s)\b(?:total\s+)?non[-–\s]+current liabilities\b/i, 0.93],
-  ['other_current_liabilities', /\bother\s+current liabilities\b/i, 0.9],
-  ['current_liabilities', /(?<!non[-–\s])(?<!other\s)\b(?:total\s+)?current liabilities\b(?!\s+(?:held\s+for\s+sale|directly\s+associated|ratio))/i, 0.94],
-  ['total_liabilities', /(?<!sub[-–\s])\btotal liabilities\b(?!\s*(?:of\s+the\s+segment|by\s+segment))/i, 0.95],
+  ['non_current_assets', /(?<!other\s)\b(?:total\s+)?non[-\s]+current assets?\b/i, 0.94],
+  ['current_assets', /(?<!non[-\s])(?<!other\s)\b(?:total\s+)?current assets?\b/i, 0.94],
+  ['total_assets', /(?<!non[-\s])(?<!current\s)\btotal assets?\b/i, 0.95],
+  ['non_current_liabilities', /(?<!other\s)\b(?:total\s+)?non[-\s]+current liabilities\b/i, 0.94],
+  ['current_liabilities', /(?<!non[-\s])(?<!other\s)\b(?:total\s+)?current liabilities\b/i, 0.94],
+  ['total_liabilities', /(?<!non[-\s])(?<!current\s)\btotal liabilities\b/i, 0.95],
   ['shareholders_equity', /\b(?:shareholders'? equity|total shareholders'? equity|total equity|equity attributable to owners|net worth)\b/i, 0.94],
-  ['cash_and_bank_balances', /\b(?:cash and bank balances?|cash & bank balances?|bank balances?\s+other\s+than\s+cash|other\s+bank\s+balances?|restricted\s+cash)\b/i, 0.93],
-  ['closing_cash_balance', /\b(?:closing cash balance|cash and cash equivalents?\s+at\s+(?:the\s+)?end\s+of\s+(?:the\s+)?(?:year|period))\b/i, 0.92],
-  ['cash_and_cash_equivalents', /(?<!net\s+increase\s+in\s+)(?<!net\s+decrease\s+in\s+)(?<!net\s+change\s+in\s+)(?<!increase\s+in\s+)(?<!decrease\s+in\s+)(?<!foreign\s+currency\s+)(?<!translation\s+of\s+foreign\s+currency\s+)\b(?:cash and cash equivalents?|cash & cash equivalents?)\b(?!\s+at\s+(?:the\s+)?(?:beginning|end)\s+of)/i, 0.94],
-  ['long_term_borrowings', /\b(?:long[-–\s]+term borrowings?|non[-–\s]+current borrowings?)\b/i, 0.91],
-  ['short_term_borrowings', /\b(?:short[-–\s]+term borrowings?|current borrowings?)\b/i, 0.91],
-  ['total_debt', /\b(?:total debt|total borrowings?)\b/i, 0.93],
-  ['cash_generated_from_operations', /\bcash generated from operations?\b/i, 0.94],
-  ['operating_cash_flow', /\b(?:operating cash flow|net cash (?:generated )?(?:from|by|used in) operating activities|cash flow from operating activities)\b/i, 0.95],
-  ['investing_cash_flow', /\b(?:investing cash flow|net cash (?:used in|from) investing activities|cash flow from investing activities)\b/i, 0.95],
-  ['financing_cash_flow', /\b(?:financing cash flow|net cash (?:used in|from) financing activities|cash flow from financing activities)\b/i, 0.95],
+  ['net_change_in_cash', /\b(?:net\s+(?:increase|decrease)(?:\s*\/?\s*\(\s*decrease\s*\))?\s+in\s+cash(?:\s+and\s+cash\s+equivalents?)?|effect of exchange(?:\s+rate)?\s+(?:changes|differences)\s+on\s+cash(?:\s+and\s+cash\s+equivalents?)?)\b/i, 0.93],
+  ['cash_and_bank_balances', /\b(?:cash and bank balances?|restricted cash(?:\s+balance)?|bank balances? other than)\b/i, 0.93],
+  ['closing_cash_balance', /\b(?:closing cash(?:\s+and\s+cash\s+equivalents?)?(?:\s+balance)?|cash and cash equivalents?\s+at\s+(?:the\s+)?end\s+of\s+(?:the\s+)?(?:year|period))\b/i, 0.94],
+  ['cash_and_cash_equivalents', /(?<!in\s)(?<!on\s)\b(?:cash and cash equivalents?|cash & cash equivalents?)\b(?!\s+at\s+(?:the\s+)?(?:beginning|opening|end)\b)/i, 0.94],
+  ['long_term_borrowings', /\b(?:long[- ]term borrowings?|non[- ]current borrowings?)\b/i, 0.92],
+  ['short_term_borrowings', /\b(?:short[- ]term borrowings?|current borrowings?)\b/i, 0.92],
+  ['total_debt', /\b(?:total debt|total borrowings?)\b/i, 0.92],
+  ['cash_generated_from_operations', /\bcash generated (?:from|by) operations?\b/i, 0.94],
+  ['operating_cash_flow', /\b(?:operating cash flow|net cash (?:generated (?:from|by)|from|\(used in\)|used in) operating activities|cash flow from operating activities)\b/i, 0.95],
+  ['investing_cash_flow', /\b(?:investing cash flow|net cash (?:generated (?:from|by)|used in|from) investing activities|cash flow from investing activities)\b/i, 0.95],
+  ['financing_cash_flow', /\b(?:financing cash flow|net cash (?:generated (?:from|by)|used in|from) financing activities|cash flow from financing activities)\b/i, 0.95],
   ['free_cash_flow', /\bfree cash flow\b/i, 0.93],
   ['eps', /\b(?:basic )?(?:earnings per share|\beps\b)\b/i, 0.92],
   ['profit_margin', /\b(?:net )?profit margin\b/i, 0.9],
@@ -151,44 +150,98 @@ const EXPECTED_CATEGORIES = [
 // ============================================================
 // Section Classification & Indian Financial Helpers
 // ============================================================
-function isTableOfContentsOrIndexPage(text) {
-  const rawLines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (rawLines.length < 3) return false;
-  const dottedLeaderMatches = rawLines.filter((l) => /(?:\.{4,}|…+|(?:\.\s*){4,})\s*\d{1,4}\s*$/.test(l)).length;
-  if (dottedLeaderMatches >= 3) return true;
-  const top10 = rawLines.slice(0, 10).join(' ');
-  const hasIndexHeading = /\b(?:table\s+of\s+contents|contents|index)\b/i.test(top10) &&
-    rawLines.slice(0, 10).some((l) => /^(?:table\s+of\s+contents|contents|index)$/i.test(l));
-  if (hasIndexHeading && rawLines.length >= 5) {
-    const noCurrency = (l) => !/[₹$€£]|\b(?:crores?|cr\.?|lakhs?|lacs?|millions?|billions?|thousands?|inr|usd|eur|gbp)\b/i.test(l);
-    const barePageLineCount = rawLines.filter((l) => noCurrency(l) && (/^\d{1,4}\s+[A-Za-z]/.test(l) || /[A-Za-z][^\d]{2,}\s+\d{1,4}$/.test(l))).length;
-    if (barePageLineCount >= 5 && barePageLineCount / rawLines.length >= 0.4) return true;
+function isTocIndexLine(line, onTocPage = false) {
+  const s = String(line || '').trim();
+  if (!s) return false;
+  // Explicit dot-leader rows: "2.18 Revenue from operations ... 268" or ". . . 268"
+  if (/(?:\.{3,}|(?:\.\s){3,}\.?)\s*\d{1,4}\s*$/.test(s)) return true;
+  // On a detected TOC / section-index page, treat numbered note/section rows ending in a bare page number as index lines
+  if (onTocPage) {
+    const hasCurrencyOrDecimalMoney = /[₹$€£]|\b(?:crores?|lakhs?|millions?|billions?|inr|usd|eur|gbp)\b|\d{1,3}(?:,\d{2,3})+/i.test(s);
+    if (!hasCurrencyOrDecimalMoney && /^(?:\d+(?:\.\d+){0,2}\s+)?[A-Za-z][A-Za-z0-9\s,&()'/\-]{2,110}(?:\s+|\t|\s*\|\s*)\d{1,4}\s*$/.test(s)) {
+      return true;
+    }
   }
   return false;
 }
 
-function classifySectionType(text) {
-  const rawText = String(text || '');
-  if (isTableOfContentsOrIndexPage(rawText)) return 'index';
-  const rawLines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const topHeading = rawLines.slice(0, 6).join(' ').toLowerCase();
-  if (/\b(?:cash flow statement|statement of cash flows?)(?:\s*\(\s*contd\.?\s*\)|\s+continued)?\b/.test(topHeading)) return 'cash_flow_statement';
-  if (/\b(?:balance sheet|statement of financial position)(?:\s*\(\s*contd\.?\s*\)|\s+continued)?\b/.test(topHeading)) return 'balance_sheet';
-  if (/\b(?:statement of profit and loss|income statement|profit & loss|p&l)(?:\s*\(\s*contd\.?\s*\)|\s+continued)?\b/.test(topHeading)) return 'profit_and_loss';
-  if (/\b(?:independent auditor|auditor.?s report|key audit matters|emphasis of matter)\b/.test(topHeading)) return 'auditor_report';
+function isTableOfContentsPage(text) {
+  const rawLines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (!rawLines.length) return false;
+  const headText = rawLines.slice(0, 18).join(' ').toLowerCase();
+  const hasTocHeading = /\b(?:table of contents|contents|index to (?:the )?(?:standalone |consolidated )?financial statements|index of notes|section index)\b/i.test(headText);
+  const dotLeaderCount = rawLines.filter((l) => /(?:\.{3,}|(?:\.\s){3,}\.?)\s*\d{1,4}\s*$/.test(l)).length;
+  const numberedIndexCount = rawLines.filter((l) => /^(?:\d+(?:\.\d+){1,2})\s+[A-Za-z][A-Za-z\s,&()'/\-]{3,90}\s+\d{1,4}\s*$/.test(l)).length;
+  const sectionPageListCount = rawLines.filter((l) => /^(?:independent auditor|balance sheet|statement of profit|statement of cash flows?|cash flow statement|statement of changes in equity|notes to (?:the )?(?:standalone |consolidated )?financial statements|financial statements|material accounting policies)\b.{0,80}\s+\d{1,4}\s*$/i.test(l)).length;
 
-  const cleanedBody = rawText
-    .slice(0, 1600)
-    .toLowerCase()
-    .replace(/the accompanying notes form an integral part[^\n.]*/g, ' ')
-    .replace(/integrated annual report[^\n]*/g, ' ');
-  if (/independent auditor|auditor.?s report|key audit matters|emphasis of matter/.test(cleanedBody)) return 'auditor_report';
-  if (/cash flow statement|statement of cash flows?/.test(cleanedBody)) return 'cash_flow_statement';
-  if (/balance sheet|statement of financial position|assets and liabilities/.test(cleanedBody)) return 'balance_sheet';
-  if (/statement of profit and loss|income statement|profit & loss|p&l/.test(cleanedBody)) return 'profit_and_loss';
-  if (/notes to (?:the )?(?:standalone |consolidated )?financial statements|significant accounting policies|note \d+/.test(cleanedBody)) return 'notes_to_accounts';
-  if (/quarterly|three months ended|q[1-4]\s*fy|unaudited financial results/.test(cleanedBody)) return 'quarterly_statement';
-  if (/annual report|board.?s report|management discussion|director.?s report/.test(cleanedBody)) return 'annual_report';
+  if (dotLeaderCount >= 3) return true;
+  if (hasTocHeading && (dotLeaderCount >= 1 || numberedIndexCount >= 2 || sectionPageListCount >= 2)) return true;
+  if (numberedIndexCount >= 4 || (sectionPageListCount >= 3 && numberedIndexCount >= 1)) return true;
+  return false;
+}
+
+function isFootnoteCrossRefLine(line) {
+  const s = String(line || '').trim();
+  if (!s) return false;
+  if (/^(?:note|notes|fn\.?|footnote|see note|refer to|for details|as per note|as disclosed in)\b/i.test(s)) return true;
+  if (/\b(?:refer to (?:note|page|standalone|consolidated)|see (?:standalone|consolidated) financial statements|disclosed in note\s+\d+)\b/i.test(s)) return true;
+  return false;
+}
+
+function classifySectionType(text, prevSectionType = null) {
+  const raw = String(text || '');
+  if (isTableOfContentsPage(raw)) return 'table_of_contents';
+
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const headerSample = lines.slice(0, 12).join(' ').toLowerCase();
+  const sample = raw.slice(0, 1800).toLowerCase();
+  const isPrimaryStatementPrev = ['balance_sheet', 'profit_and_loss', 'cash_flow_statement'].includes(prevSectionType);
+  const hasContinuationCue = /\(\s*cont(?:d\.?|inued)\s*\)|\bcontinued\b|\bfor and on behalf of the board\b|\bas per our report of even date\b/i.test(raw);
+
+  // Strong statement-header checks take precedence over footer/body mentions
+  if (/\b(?:independent auditor|auditor.?s report|key audit matters|emphasis of matter)\b/i.test(headerSample)) {
+    return 'auditor_report';
+  }
+  if (/\b(?:statement of cash flows?|cash flow statement|cash flows? from operating activities|net cash (?:generated (?:from|by)|from|used in) operating activities|cash flows? from investing activities|cash flows? from financing activities)\b/i.test(headerSample)) {
+    return 'cash_flow_statement';
+  }
+  if (/\b(?:balance sheet|statement of financial position)\b/i.test(headerSample)) {
+    return 'balance_sheet';
+  }
+  if (/\b(?:statement of profit and loss|income statement|profit & loss|p&l)\b/i.test(headerSample)) {
+    return 'profit_and_loss';
+  }
+
+  if (/\b(?:notes to (?:the )?(?:standalone |consolidated )?financial statements|significant accounting policies|material accounting policies)\b/i.test(headerSample)) {
+    return 'notes_to_accounts';
+  }
+
+  // Continuation & body-content classification for multi-page statements
+  const hasCashFlowBody = /\b(?:cash flows? from operating activities|operating activities|investing activities|financing activities|cash and cash equivalents at (?:the )?(?:beginning|end) of|net increase\s*\/?\s*\(\s*decrease\s*\)\s+in\s+cash)\b/i.test(sample);
+  const hasBalanceSheetBody = /\b(?:equity and liabilities|total equity and liabilities|total non[-\s]+current liabilities|total current liabilities|total non[-\s]+current assets|total current assets|total assets)\b/i.test(sample);
+  const hasPnlBody = /\b(?:revenue from operations|total income|total expenses|profit before tax|profit for the (?:year|period)|earnings per (?:equity )?share|other comprehensive income)\b/i.test(sample);
+
+  if (hasCashFlowBody && (prevSectionType === 'cash_flow_statement' || (!hasBalanceSheetBody && /\b(?:investing activities|financing activities)\b/i.test(sample)))) {
+    return 'cash_flow_statement';
+  }
+  if (hasBalanceSheetBody && (!hasPnlBody || prevSectionType === 'balance_sheet')) {
+    return 'balance_sheet';
+  }
+  if (hasPnlBody && (!hasBalanceSheetBody || prevSectionType === 'profit_and_loss')) {
+    return 'profit_and_loss';
+  }
+  if (isPrimaryStatementPrev && hasContinuationCue) {
+    return prevSectionType;
+  }
+
+  if (/quarterly|three months ended|q[1-4]\s*fy|unaudited financial results/.test(sample)) return 'quarterly_statement';
+  if (/independent auditor|auditor.?s report/.test(sample)) return 'auditor_report';
+  if (hasCashFlowBody) return 'cash_flow_statement';
+  if (hasBalanceSheetBody) return 'balance_sheet';
+  if (hasPnlBody) return 'profit_and_loss';
+  if (/notes to (?:the )?(?:standalone |consolidated )?financial statements|significant accounting policies/.test(sample)) return 'notes_to_accounts';
+  if (/annual report|board.?s report|management discussion|director.?s report/.test(headerSample)) return 'annual_report';
+  if (/annual report|board.?s report|management discussion|director.?s report/.test(sample)) return 'annual_report';
   return 'general';
 }
 
@@ -231,41 +284,79 @@ function detectScope(text) {
   return null;
 }
 
-const FOOTNOTE_LINE_RE = /^(?:note|notes|fn\.?|footnote|refer(?:\s+to)?|see\s+(?:also|note)|as\s+disclosed\s+in)\b/i;
-const STATEMENT_TITLE_RE = /\b(?:balance sheet|statement of (?:profit|loss|income|financial position|cash flows?)|profit and loss|income statement|cash flow statement|financial statements?|financial results?)\b/i;
-const PRIMARY_STATEMENT_SECTIONS = new Set(['profit_and_loss', 'balance_sheet', 'cash_flow_statement']);
-
-function detectStatementHeaderScope(headLines) {
-  for (const line of headLines) {
-    if (line.length > 160 || FOOTNOTE_LINE_RE.test(line)) continue;
-    if (!STATEMENT_TITLE_RE.test(line)) continue;
-    const explicit = detectScope(line);
-    if (explicit) return explicit;
-  }
-  return null;
-}
-
-function detectContinuationFooterScope(pageText) {
-  const rawLines = String(pageText || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (!rawLines.length) return null;
-  const tail = rawLines.slice(-15).join(' ');
-  const m = tail.match(/integral\s+part\s+of\s+(?:the\s+)?(standalone|consolidated)\s+(?:financial\s+statements|accounts)/i);
-  return m ? m[1].toLowerCase() : null;
-}
-
-// Prefer explicit statement-title lines (top 15 non-empty lines) over footer/body mentions
-// so a standalone statement page that mentions "consolidated" in a footnote is never mislabeled.
-function detectPageScope(pageText, lines = null) {
+function detectStatementHeaderScope(pageText, lines = null) {
   const rawLines = Array.isArray(lines) ? lines : String(pageText || '').split(/\r?\n/);
-  const headLines = rawLines.map((l) => String(l || '').trim()).filter(Boolean).slice(0, 15);
-  const titleScope = detectStatementHeaderScope(headLines);
-  if (titleScope) return titleScope;
-  for (const line of headLines.slice(0, 12)) {
-    if (line.length > 140 || FOOTNOTE_LINE_RE.test(line)) continue;
-    const explicit = detectScope(line);
-    if (explicit) return explicit;
+  const headLines = rawLines.map((l) => String(l || '').trim()).filter(Boolean).slice(0, 18);
+  for (const line of headLines) {
+    if (line.length > 180 || isFootnoteCrossRefLine(line)) continue;
+    const hasStandalone = /\bstandalone\b/i.test(line);
+    const hasConsolidated = /\bconsolidated\b/i.test(line);
+    if (hasStandalone && hasConsolidated) {
+      return { scope: 'mixed', source: 'multi_scope_header' };
+    }
+    if (hasStandalone && !hasConsolidated) {
+      return { scope: 'standalone', source: 'statement_header' };
+    }
+    if (hasConsolidated && !hasStandalone) {
+      return { scope: 'consolidated', source: 'statement_header' };
+    }
   }
-  return detectScope(pageText);
+  return { scope: null, source: null };
+}
+
+function detectFooterOrSignoffScope(pageText, lines = null) {
+  const rawLines = Array.isArray(lines) ? lines : String(pageText || '').split(/\r?\n/);
+  const nonEmpty = rawLines.map((l) => String(l || '').trim()).filter(Boolean);
+  const tailLines = nonEmpty.slice(Math.max(0, nonEmpty.length - 16));
+  const tailText = tailLines.join(' ');
+  const hasSignoffCue = /\b(?:standalone|consolidated)\s+(?:financial\s+statements|balance\s+sheet|statement\s+of\s+profit|cash\s+flow)|for\s+and\s+on\s+behalf\s+of|as\s+per\s+our\s+report\s+of\s+even\s+date|annual\s+report\b/i.test(tailText);
+  if (!hasSignoffCue) return { scope: null, source: null };
+  for (const line of tailLines) {
+    if (line.length > 180 || isFootnoteCrossRefLine(line)) continue;
+    const sc = detectScope(line);
+    if (sc) return { scope: sc, source: 'statement_footer' };
+  }
+  return { scope: null, source: null };
+}
+
+// Prefer statement title/header lines over footer/sign-off and body mentions.
+// Returns null when both standalone and consolidated appear side-by-side so column headers bind each value.
+function detectPageScope(pageText, lines = null) {
+  const header = detectStatementHeaderScope(pageText, lines);
+  if (header.scope === 'mixed') return null;
+  if (header.scope) return header.scope;
+  const footer = detectFooterOrSignoffScope(pageText, lines);
+  if (footer.scope) return footer.scope;
+  // Filter out cross-reference/footnote lines before falling back to body text
+  const rawLines = Array.isArray(lines) ? lines : String(pageText || '').split(/\r?\n/);
+  const cleanBody = rawLines.filter((l) => !isFootnoteCrossRefLine(l)).join('\n');
+  return detectScope(cleanBody);
+}
+
+function resolveColumnScopes(headerCells = [], bannerCells = []) {
+  const colCount = Math.max(headerCells.length, bannerCells.length);
+  const scopes = new Array(colCount).fill(null);
+  let carryBannerScope = null;
+  let hasStandalone = false;
+  let hasConsolidated = false;
+
+  for (let i = 0; i < colCount; i++) {
+    const bCell = String(bannerCells[i] || '').trim();
+    const hCell = String(headerCells[i] || '').trim();
+    const bScope = detectScope(bCell);
+    const hScope = detectScope(hCell);
+    if (bScope) carryBannerScope = bScope;
+    const resolved = hScope || bScope || (i > 0 && bannerCells.length > 0 ? carryBannerScope : null);
+    scopes[i] = resolved || null;
+    if (resolved === 'standalone') hasStandalone = true;
+    if (resolved === 'consolidated') hasConsolidated = true;
+  }
+
+  return {
+    scopes,
+    isMixed: hasStandalone && hasConsolidated,
+    hasExplicitScope: hasStandalone || hasConsolidated,
+  };
 }
 
 function canonicalizePeriodLabel(rawPeriod, evidenceText = '') {
@@ -506,131 +597,27 @@ function normalizeHeaderSig(headers) {
     .join('|');
 }
 
-const DUAL_COL_TOKEN_RE = /(?:FY\s*(?:20)?\d{2}(?:\s*[-–]\s*(?:20)?\d{2})?|\b20[12]\d\b|(?:yoy\s+)?growth\s*\(%?\)|%\s*(?:change|growth)|change\s*\(%?\))/gi;
-
-function detectDualScopeColumnMap(headerRows) {
-  if (!Array.isArray(headerRows) || !headerRows.length) return null;
-  const normalizedRows = headerRows.map((r) => (Array.isArray(r) ? r.map((c) => String(c || '').trim()) : String(r || '').split(/\s{2,}/).map((c) => c.trim())));
-  let superIdx = -1;
-  for (let i = 0; i < Math.min(normalizedRows.length, 4); i++) {
-    const joined = normalizedRows[i].join(' ');
-    if (/\bstandalone\b/i.test(joined) && /\bconsolidated\b/i.test(joined)) {
-      superIdx = i;
-      break;
-    }
-  }
-  if (superIdx < 0) return null;
-
-  const superRow = normalizedRows[superIdx];
-  const superJoined = superRow.join(' ');
-  const standalonePos = superJoined.search(/\bstandalone\b/i);
-  const consolidatedPos = superJoined.search(/\bconsolidated\b/i);
-  if (standalonePos < 0 || consolidatedPos < 0) return null;
-  const scopeOrder = standalonePos < consolidatedPos ? ['standalone', 'consolidated'] : ['consolidated', 'standalone'];
-
-  // Collect sub-header rows immediately following the super-header before numeric data begins
-  const subRows = [];
-  for (let i = superIdx + 1; i < Math.min(normalizedRows.length, superIdx + 4); i++) {
-    const r = normalizedRows[i];
-    const j = r.join(' ');
-    if (/\d{1,3}(?:,\d{2,3})+/.test(j) || METRIC_PATTERNS.some(([, re]) => re.test(j))) break;
-    subRows.push(r);
-  }
-
-  // Case A: delimited sub-header row with explicit columns (e.g. Particulars | 2025 | 2024 | YoY (%) | 2025 | 2024 | YoY (%))
-  const bestSubRow = subRows
-    .map((r) => r.slice(1).filter((c) => c.length > 0))
-    .find((dataCols) => dataCols.length >= 2 && dataCols.every((c) => /\b20[12]\d\b|\bFY\s*\d{2,4}\b|growth|change|%|march|december|june|september/i.test(c)));
-  if (bestSubRow && bestSubRow.length >= 2 && bestSubRow.length % 2 === 0) {
-    // Attempt super-header alignment if column counts match
-    const superData = superRow.slice(1);
-    let scopes = null;
-    if (superData.length === bestSubRow.length) {
-      let running = scopeOrder[0];
-      scopes = superData.map((cell) => {
-        if (/\bstandalone\b/i.test(cell) && !/\bconsolidated\b/i.test(cell)) running = 'standalone';
-        else if (/\bconsolidated\b/i.test(cell) && !/\bstandalone\b/i.test(cell)) running = 'consolidated';
-        return running;
-      });
-    } else {
-      const half = bestSubRow.length / 2;
-      scopes = bestSubRow.map((_, idx) => (idx < half ? scopeOrder[0] : scopeOrder[1]));
-    }
-    const prevDateContext = subRows.map((r) => r.join(' ')).join(' ');
-    const slots = bestSubRow.map((colText, idx) => {
-      const isPercentChange = /(?:yoy|growth|change|%)/i.test(colText);
-      const periodToken = (colText.match(/FY\s*(?:20)?\d{2}(?:\s*[-–]\s*(?:20)?\d{2})?|\b20[12]\d\b/i) || [])[0] || '';
-      const rawPeriod = periodToken || (isPercentChange ? colText : '');
-      const canon = periodToken ? canonicalizePeriodLabel(periodToken, prevDateContext) : { label: rawPeriod };
-      return {
-        colOffset: idx,
-        scope: scopes[idx],
-        period: isPercentChange ? null : (canon.label || rawPeriod),
-        rawPeriod: rawPeriod || null,
-        colHeader: `${scopes[idx]} ${colText}`.trim(),
-        isPercentChange,
-      };
-    });
-    return {
-      slots,
-      expectedDataCount: slots.length,
-      nonPercentCount: slots.filter((s) => !s.isPercentChange).length,
-      scopeOrder,
-      superHeaderRowIndex: superIdx,
-      headerRowsConsumed: superIdx + 1 + subRows.length,
-    };
-  }
-
-  // Case B: single-space collapsed header rows (e.g. "2025 2024 growth (%) 2025 2024 growth (%)")
-  const subJoined = subRows.map((r) => r.join(' ')).join(' ');
-  const tokens = (subJoined.match(DUAL_COL_TOKEN_RE) || []).map((t) => t.trim());
-  if (tokens.length >= 2 && tokens.length % 2 === 0) {
-    const half = tokens.length / 2;
-    const slots = tokens.map((tok, idx) => {
-      const scope = idx < half ? scopeOrder[0] : scopeOrder[1];
-      const isPercentChange = /(?:yoy|growth|change|%)/i.test(tok);
-      const periodToken = (tok.match(/FY\s*(?:20)?\d{2}(?:\s*[-–]\s*(?:20)?\d{2})?|\b20[12]\d\b/i) || [])[0] || '';
-      const canon = periodToken ? canonicalizePeriodLabel(periodToken, subJoined) : { label: '' };
-      return {
-        colOffset: idx,
-        scope,
-        period: isPercentChange ? null : (canon.label || periodToken),
-        rawPeriod: periodToken || tok,
-        colHeader: `${scope} ${tok}`.trim(),
-        isPercentChange,
-      };
-    });
-    return {
-      slots,
-      expectedDataCount: slots.length,
-      nonPercentCount: slots.filter((s) => !s.isPercentChange).length,
-      scopeOrder,
-      superHeaderRowIndex: superIdx,
-      headerRowsConsumed: superIdx + 1 + subRows.length,
-    };
-  }
-
-  // Case C: super-header row itself specifies Standalone/Consolidated with year counts absent — fall back to ambiguous marker
-  return {
-    slots: [],
-    expectedDataCount: 0,
-    nonPercentCount: 0,
-    scopeOrder,
-    superHeaderRowIndex: superIdx,
-    headerRowsConsumed: superIdx + 1 + subRows.length,
-    ambiguous: true,
-  };
-}
-
-function extractTablesFromText(text, pageNum, prevState = null, pageMeta = {}) {
+function extractTablesFromText(text, pageNum, prevState = null) {
   const lines = String(text || '').split(/\r?\n/);
   const tables = [];
   let currentRows = [];
   let pendingTitle = null;
   let lastTable = prevState?.lastTable || null;
+  const pageSectionType = prevState?.sectionType || classifySectionType(text, prevState?.sectionType || null);
+  const pageHeaderScopeInfo = detectStatementHeaderScope(text, lines);
+  const pageExplicitScope = pageHeaderScopeInfo.scope === 'mixed'
+    ? 'mixed'
+    : (pageHeaderScopeInfo.scope || prevState?.pageScope || null);
   let tableSeq = 0;
-  const pageSectionType = pageMeta?.sectionType || null;
-  const pageScope = pageMeta?.pageScope || null;
+
+  const isScopeBannerRow = (row) => {
+    if (!Array.isArray(row) || row.length < 2) return false;
+    const joined = row.join(' ');
+    const hasScope = /\b(?:standalone|consolidated)\b/i.test(joined);
+    const hasBigNum = /\d{3,}|\d+\.\d{2}/.test(joined);
+    const hasPeriods = extractPeriods(joined).length >= 1;
+    return hasScope && !hasBigNum && !hasPeriods;
+  };
 
   const splitRow = (line) => {
     if (line.includes('|')) return line.split('|').map((c) => c.trim());
@@ -650,7 +637,7 @@ function extractTablesFromText(text, pageNum, prevState = null, pageMeta = {}) {
     if (!Array.isArray(row) || row.length < 2) return false;
     const joined = row.join(' ');
     const hasPeriods = extractPeriods(joined).length >= 1;
-    const hasHeaderWord = /\b(particulars|description|metric|item|line\s+item|note|fy|period|year|as\s+at|march)\b/i.test(joined);
+    const hasHeaderWord = /\b(particulars|description|metric|item|line\s+item|note|fy|period|year|as\s+at|march|standalone|consolidated)\b/i.test(joined);
     const hasBigCurrency = /\d{1,3}(?:,\d{2,3})+|\d+\.\d{2}/.test(joined);
     return (hasPeriods || hasHeaderWord) && !hasBigCurrency;
   };
@@ -664,6 +651,23 @@ function extractTablesFromText(text, pageNum, prevState = null, pageMeta = {}) {
     return row.some((c) => /^\d{1,2},$/.test(String(c || '').trim()));
   };
 
+  const detectExplicitStatementHeading = (sample) => {
+    const s = String(sample || '');
+    if (!s.trim()) return null;
+    if (/\b(?:consolidated|standalone)?\s*(?:statement\s+of\s+cash\s+flows?|cash\s+flow\s+statement)\b/i.test(s)) return 'cash_flow_statement';
+    if (/\b(?:consolidated|standalone)?\s*(?:balance\s+sheet|statement\s+of\s+financial\s+position)\b/i.test(s)) return 'balance_sheet';
+    if (/\b(?:consolidated|standalone)?\s*(?:statement\s+of\s+profit\s+and\s+loss|income\s+statement|statement\s+of\s+operations)\b/i.test(s)) return 'profit_and_loss';
+    return null;
+  };
+
+  const isMajorSectionConflict = (prevType, currType) => {
+    if (!prevType || !currType || prevType === currType) return false;
+    if (['table_of_contents', 'auditor_report', 'notes_to_accounts'].includes(currType)) return true;
+    const primary = new Set(['balance_sheet', 'profit_and_loss', 'cash_flow_statement']);
+    if (primary.has(prevType) && primary.has(currType) && prevType !== currType) return true;
+    return false;
+  };
+
   const flush = () => {
     if (currentRows.length >= 2) {
       let workingRows = currentRows;
@@ -671,31 +675,36 @@ function extractTablesFromText(text, pageNum, prevState = null, pageMeta = {}) {
       while (workingRows.length >= 3 && isSubtitleDateRow(workingRows[0]) && looksLikeHeaderRow(workingRows[1])) {
         workingRows = workingRows.slice(1);
       }
+      let scopeBannerRow = null;
+      if (workingRows.length >= 3 && isScopeBannerRow(workingRows[0]) && looksLikeHeaderRow(workingRows[1])) {
+        scopeBannerRow = workingRows[0];
+        workingRows = workingRows.slice(1);
+      }
+
       tableSeq += 1;
       const firstRow = workingRows[0];
       const firstIsHeader = looksLikeHeaderRow(firstRow) && !isSubtitleDateRow(firstRow);
       const colCount = Math.max(...workingRows.map((r) => r.length));
       const samePageAsPrev = Boolean(lastTable && lastTable.page === pageNum - 1);
       const titleIndicatesCont = Boolean(pendingTitle && CONTINUED_RE.test(pendingTitle));
+      const baseTitleCandidate = pendingTitle || '';
+      const rawTitleScope = detectScope(baseTitleCandidate)
+        || (pageExplicitScope && pageExplicitScope !== 'mixed' ? pageExplicitScope : null);
+      const prevScopeKnown = lastTable?.scope && ['standalone', 'consolidated'].includes(lastTable.scope) ? lastTable.scope : null;
+      const scopeConflict = Boolean(rawTitleScope && prevScopeKnown && rawTitleScope !== prevScopeKnown);
+      const isBoundarySection = ['table_of_contents', 'auditor_report', 'notes_to_accounts'].includes(pageSectionType);
+      const explicitCurrSection = detectExplicitStatementHeading(pendingTitle)
+        || detectExplicitStatementHeading(lines.slice(0, 8).join('\n'));
+      const unheadedSameColContinuation = Boolean(
+        !firstIsHeader && !pendingTitle && lastTable && colCount === lastTable.column_count && !isBoundarySection && !explicitCurrSection
+      );
+      const sectionConflict = isBoundarySection || (
+        explicitCurrSection
+          ? isMajorSectionConflict(lastTable?.section_type, explicitCurrSection)
+          : (!unheadedSameColContinuation && isMajorSectionConflict(lastTable?.section_type, pageSectionType))
+      );
       const sameSig = firstIsHeader && lastTable && normalizeHeaderSig(firstRow) === normalizeHeaderSig(lastTable.headers);
-      const prevSection = lastTable?.section_type || 'general';
-      const scopeConflictWithPrev = Boolean(
-        lastTable?.scope &&
-        lastTable.scope !== 'unknown' &&
-        (
-          (pendingTitle && detectScope(pendingTitle) && detectScope(pendingTitle) !== lastTable.scope) ||
-          (pageScope && pageScope !== lastTable.scope)
-        )
-      );
-      const sectionChanged = Boolean(
-        lastTable &&
-        pageSectionType &&
-        pageSectionType !== 'general' &&
-        prevSection !== 'general' &&
-        pageSectionType !== prevSection
-      );
-      const canContinue = samePageAsPrev && !scopeConflictWithPrev && !sectionChanged;
-      const isContinuation = canContinue && (
+      const isContinuation = samePageAsPrev && !scopeConflict && !sectionConflict && (
         titleIndicatesCont ||
         sameSig ||
         (!firstIsHeader && !pendingTitle && colCount === lastTable.column_count)
@@ -710,52 +719,57 @@ function extractTablesFromText(text, pageNum, prevState = null, pageMeta = {}) {
         dataRows = workingRows.slice(1);
       }
 
+      const colScopeInfo = resolveColumnScopes(headers, scopeBannerRow || (isContinuation && lastTable?.scope_banner_row ? lastTable.scope_banner_row : []));
+
       const tableId = `tbl_p${pageNum}_${tableSeq}`;
       const baseTitle = pendingTitle
         || (isContinuation && lastTable?.title ? `${lastTable.title} (contd.)` : null)
         || `Table ${tableSeq} (Page ${pageNum})`;
       const periods = extractPeriods(headers.join(' '));
       const rowHeadings = dataRows.map((r) => String(r[0] || '').trim()).filter(Boolean);
-      const dualMap = detectDualScopeColumnMap(workingRows.slice(0, 5));
-      const nonFootnoteHeadRows = currentRows.slice(0, 4).map((r) => r.join(' ')).filter((l) => !FOOTNOTE_LINE_RE.test(l.trim()));
-      const nonFootnoteAllRows = currentRows.map((r) => r.join(' ')).filter((l) => !FOOTNOTE_LINE_RE.test(l.trim()));
-      const titleScope = detectScope(baseTitle);
-      const headRowScope = detectScope([baseTitle, ...nonFootnoteHeadRows].join(' '));
-      const bodyScope = detectScope([baseTitle, ...nonFootnoteAllRows].join(' '));
+
       let resolvedScope = 'unknown';
       let scopeSource = 'unknown';
-      if (dualMap) {
+      if (colScopeInfo.isMixed) {
         resolvedScope = 'mixed';
-        scopeSource = 'table_header';
-      } else if (titleScope) {
-        resolvedScope = titleScope;
-        scopeSource = 'table_title';
-      } else if (headRowScope) {
-        resolvedScope = headRowScope;
-        scopeSource = 'table_header';
-      } else if (bodyScope) {
-        resolvedScope = bodyScope;
-        scopeSource = 'table_body';
-      } else if (pageScope && ['consolidated', 'standalone'].includes(pageScope)) {
-        resolvedScope = pageScope;
-        scopeSource = 'page_header';
-      } else if (isContinuation && lastTable?.scope && lastTable.scope !== 'unknown' && !lastTable.is_multi_scope) {
+        scopeSource = 'column_header';
+      } else if (detectScope(baseTitle)) {
+        resolvedScope = detectScope(baseTitle);
+        scopeSource = 'statement_header';
+      } else if (pageHeaderScopeInfo.scope === 'mixed') {
+        resolvedScope = 'mixed';
+        scopeSource = 'multi_scope_header';
+      } else if (pageHeaderScopeInfo.scope) {
+        resolvedScope = pageHeaderScopeInfo.scope;
+        scopeSource = pageHeaderScopeInfo.source;
+      } else if (prevState?.pageScope && ['standalone', 'consolidated'].includes(prevState.pageScope)) {
+        resolvedScope = prevState.pageScope;
+        scopeSource = prevState?.pageScopeSource || 'statement_header';
+      } else if (detectScope([baseTitle, ...currentRows.slice(0, 4).map((r) => r.join(' '))].join(' '))) {
+        resolvedScope = detectScope([baseTitle, ...currentRows.slice(0, 4).map((r) => r.join(' '))].join(' '));
+        scopeSource = 'statement_header';
+      } else if (isContinuation && lastTable?.scope && lastTable.scope !== 'unknown') {
         resolvedScope = lastTable.scope;
-        scopeSource = 'inherited_continuation';
+        scopeSource = lastTable.scope_source || 'continuation';
       }
+
+      const resolvedSectionType = unheadedSameColContinuation && isContinuation && lastTable?.section_type
+        ? lastTable.section_type
+        : (pageSectionType !== 'general' ? pageSectionType : (isContinuation ? lastTable?.section_type || 'general' : 'general'));
+
       const tableObj = {
         table_id: tableId,
         table_group_id: isContinuation && lastTable?.table_group_id ? lastTable.table_group_id : tableId,
         title: baseTitle,
         page: pageNum,
         sheet_name: null,
-        section_type: pageSectionType && pageSectionType !== 'general'
-          ? pageSectionType
-          : (isContinuation ? lastTable?.section_type || 'general' : 'general'),
+        section_type: resolvedSectionType,
         continued_from_table_id: isContinuation ? lastTable.table_id : null,
         continued_from_page: isContinuation ? lastTable.page : null,
         headers,
         column_headings: headers,
+        scope_banner_row: scopeBannerRow || (isContinuation && colScopeInfo.isMixed ? lastTable?.scope_banner_row || null : null),
+        column_scopes: colScopeInfo.hasExplicitScope ? colScopeInfo.scopes : (isContinuation && lastTable?.column_scopes ? lastTable.column_scopes : []),
         row_headings: rowHeadings,
         rows: dataRows,
         row_count: dataRows.length,
@@ -765,7 +779,6 @@ function extractTablesFromText(text, pageNum, prevState = null, pageMeta = {}) {
         unit: detectUnit([baseTitle, ...currentRows.slice(0, 6).map((r) => r.join(' '))].join(' '), 'revenue') || (isContinuation ? lastTable?.unit || '' : ''),
         scope: resolvedScope,
         scope_source: scopeSource,
-        ...(dualMap ? { is_multi_scope: true, column_scopes: dualMap } : {}),
       };
       tables.push(tableObj);
       lastTable = tableObj;
@@ -785,7 +798,8 @@ function extractTablesFromText(text, pageNum, prevState = null, pageMeta = {}) {
     }
     const cols = splitRow(trimmed);
     const hasNumeric = cols.some((c) => /\d/.test(c));
-    if (cols.length >= 2 && (hasNumeric || currentRows.length === 0)) {
+    const isBanner = isScopeBannerRow(cols);
+    if (cols.length >= 2 && (hasNumeric || currentRows.length === 0 || isBanner)) {
       if (currentRows.length === 0 && cols.length === 1) {
         pendingTitle = trimmed.slice(0, 140);
       } else {
@@ -823,31 +837,35 @@ export async function parseDocumentBuffer(buffer, originalName) {
     const pageTexts = Array.isArray(text) ? text : [String(text || '')];
     let lowTextPages = 0;
     let prevTableState = null;
+    let prevSectionType = null;
 
     for (let i = 0; i < pageTexts.length; i++) {
       const pageNum = i + 1;
       const pageText = String(pageTexts[i] || '').trim();
       const lines = pageText.split(/\r?\n/);
-      const isTocPage = isTableOfContentsOrIndexPage(pageText);
       const sectionHeading = detectHeading(lines);
-      const sectionType = isTocPage ? 'index' : classifySectionType(pageText);
-      const scope = detectPageScope(pageText, lines);
-      const continuationFooterScope = detectContinuationFooterScope(pageText);
+      const sectionType = classifySectionType(pageText, prevSectionType);
+      const headerScopeInfo = detectStatementHeaderScope(pageText, lines);
+      const footerScopeInfo = !headerScopeInfo.scope ? detectFooterOrSignoffScope(pageText, lines) : { scope: null, source: null };
+      const scope = headerScopeInfo.scope === 'mixed'
+        ? null
+        : (headerScopeInfo.scope || footerScopeInfo.scope || detectPageScope(pageText, lines));
+      const scopeSource = headerScopeInfo.scope === 'mixed'
+        ? 'multi_scope_header'
+        : (headerScopeInfo.source || footerScopeInfo.source || (scope ? 'page_body' : 'unknown'));
       const currency = detectCurrency(pageText);
       const unit = detectUnit(pageText, 'revenue');
       const periods = extractPeriods(pageText);
-      let pageTables = [];
-      if (isTocPage) {
-        prevTableState = null;
-      } else {
-        const tableOut = extractTablesFromText(pageText, pageNum, prevTableState, {
-          sectionType,
-          pageScope: scope,
-        });
-        pageTables = tableOut.tables;
-        prevTableState = { lastTable: tableOut.lastTable };
-        tables.push(...pageTables);
-      }
+      const tableOut = extractTablesFromText(pageText, pageNum, {
+        lastTable: prevTableState?.lastTable || null,
+        sectionType,
+        pageScope: headerScopeInfo.scope === 'mixed' ? null : scope,
+        pageScopeSource: scopeSource,
+      });
+      const pageTables = tableOut.tables;
+      prevTableState = { lastTable: tableOut.lastTable };
+      prevSectionType = sectionType;
+      tables.push(...pageTables);
 
       const currencyHeadings = [];
       if (currency) currencyHeadings.push({ currency, unit });
@@ -859,10 +877,8 @@ export async function parseDocumentBuffer(buffer, originalName) {
         character_count: pageText.length,
         section_heading: sectionHeading,
         section_type: sectionType,
-        is_toc_page: isTocPage,
         reporting_scope: scope,
-        scope_source: scope ? 'page_header' : 'unknown',
-        continuation_footer_scope: continuationFooterScope,
+        scope_source: scopeSource,
         detected_periods: periods,
         currency_headings: currencyHeadings,
         table_count: pageTables.length,
@@ -870,76 +886,67 @@ export async function parseDocumentBuffer(buffer, originalName) {
       });
     }
 
-    // Generic two-pass scope enrichment for multi-page financial statements:
-    // Pass A: forward-propagate explicit section-divider scope ("Standalone/Consolidated Financial Statements").
-    // Pass B: backward-propagate continuation page scope/footer scope to its immediately preceding statement page.
-    const tablesByPage = new Map();
-    for (const tbl of tables) {
-      if (!tablesByPage.has(tbl.page)) tablesByPage.set(tbl.page, []);
-      tablesByPage.get(tbl.page).push(tbl);
-    }
-    const propagateScopeToUnknownTables = (pageNum, scopeVal, srcVal) => {
-      const pTbls = tablesByPage.get(pageNum) || [];
-      for (const tbl of pTbls) {
-        if (tbl.is_multi_scope) continue;
-        if (!tbl.scope || tbl.scope === 'unknown') {
-          tbl.scope = scopeVal;
-          tbl.scope_source = srcVal;
+    // Multi-page statement group scope backfill (Defect #1):
+    // When a primary statement page omits its Standalone/Consolidated heading, inherit
+    // from immediately following continuation/sign-off pages ONLY when the group has a
+    // single unambiguous explicit scope and no section boundary is crossed.
+    const PRIMARY_STATEMENT_TYPES = new Set(['balance_sheet', 'profit_and_loss', 'cash_flow_statement']);
+    const isBoundarySection = (st) => ['table_of_contents', 'auditor_report', 'notes_to_accounts'].includes(st);
+    const applyPageScopeBackfill = (idx, newScope, source) => {
+      pages[idx].reporting_scope = newScope;
+      pages[idx].scope_source = source;
+      const pNum = pages[idx].page;
+      for (const tbl of tables) {
+        if (tbl.page === pNum && (!tbl.scope || tbl.scope === 'unknown')) {
+          tbl.scope = newScope;
+          tbl.scope_source = source;
         }
       }
     };
 
-    // Pass A: Section-divider forward propagation
-    let sectionDividerScope = null;
     for (let i = 0; i < pages.length; i++) {
       const p = pages[i];
-      const nonEmptyLines = String(p.text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const topDividerText = nonEmptyLines.slice(0, 10).join(' ');
-      const isSectionDivider = (p.is_toc_page || nonEmptyLines.length <= 20)
-        && /\b(standalone|consolidated)\s+financial\s+statements?\b/i.test(topDividerText);
-      if (isSectionDivider) {
-        const divScope = detectScope(topDividerText);
-        if (divScope) {
-          sectionDividerScope = divScope;
-          continue;
+      if (!PRIMARY_STATEMENT_TYPES.has(p.section_type)) continue;
+      if (p.reporting_scope || p.scope_source === 'multi_scope_header') continue;
+
+      const candidateScopes = new Set();
+      for (let j = i + 1; j < Math.min(pages.length, i + 4); j++) {
+        const nextP = pages[j];
+        if (isBoundarySection(nextP.section_type)) break;
+        const nextIsCont =
+          nextP.section_type === p.section_type ||
+          tables.some((t) => t.page === nextP.page && t.continued_from_page === nextP.page - 1) ||
+          /\(\s*cont(?:d\.?|inued)\s*\)|\bfor and on behalf of the board\b|\bas per our report of even date\b/i.test(nextP.text);
+        if (!nextIsCont && PRIMARY_STATEMENT_TYPES.has(nextP.section_type) && nextP.section_type !== p.section_type) break;
+        if (!nextIsCont) break;
+        if (nextP.scope_source === 'multi_scope_header') {
+          candidateScopes.clear();
+          break;
+        }
+        if (nextP.reporting_scope === 'standalone' || nextP.reporting_scope === 'consolidated') {
+          candidateScopes.add(nextP.reporting_scope);
+          // Once we hit the sign-off footer page with explicit scope, stop scanning further
+          if (nextP.scope_source === 'statement_footer') break;
         }
       }
-      const pTbls = tablesByPage.get(p.page) || [];
-      const hasMultiScopeTbl = pTbls.some((t) => t.is_multi_scope);
-      if (hasMultiScopeTbl) {
-        sectionDividerScope = null;
-        continue;
-      }
-      if (p.reporting_scope && p.scope_source === 'page_header') {
-        if (sectionDividerScope && p.reporting_scope !== sectionDividerScope) {
-          // Contradictory explicit page header ends inherited section divider scope
-          sectionDividerScope = null;
-        }
-      } else if (!p.reporting_scope && sectionDividerScope) {
-        p.reporting_scope = sectionDividerScope;
-        p.scope_source = 'inherited_section';
-        propagateScopeToUnknownTables(p.page, sectionDividerScope, 'inherited_section');
+      if (candidateScopes.size === 1) {
+        const inferredScope = [...candidateScopes][0];
+        applyPageScopeBackfill(i, inferredScope, 'group_continuation_backfill');
       }
     }
 
-    // Pass B: Continuation footer & pair backward propagation
-    for (let i = 0; i < pages.length; i++) {
+    // Forward propagation within contiguous same-statement continuation pages (no opposing scope crossed)
+    for (let i = 1; i < pages.length; i++) {
+      const prev = pages[i - 1];
       const cur = pages[i];
-      if (!cur.reporting_scope && cur.continuation_footer_scope && PRIMARY_STATEMENT_SECTIONS.has(cur.section_type)) {
-        cur.reporting_scope = cur.continuation_footer_scope;
-        cur.scope_source = 'inherited_continuation';
-        propagateScopeToUnknownTables(cur.page, cur.continuation_footer_scope, 'inherited_continuation');
-      }
-      if (i + 1 >= pages.length) continue;
-      const next = pages[i + 1];
-      if (cur.reporting_scope || !PRIMARY_STATEMENT_SECTIONS.has(cur.section_type)) continue;
-      const nextTop = String(next.text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 6).join(' ');
-      const nextIsContinuation = CONTINUED_RE.test(nextTop) || next.section_type === cur.section_type;
-      const nextScope = next.continuation_footer_scope || (next.scope_source === 'page_header' ? next.reporting_scope : null);
-      if (nextIsContinuation && nextScope && ['standalone', 'consolidated'].includes(nextScope)) {
-        cur.reporting_scope = nextScope;
-        cur.scope_source = 'inherited_continuation';
-        propagateScopeToUnknownTables(cur.page, nextScope, 'inherited_continuation');
+      if (!PRIMARY_STATEMENT_TYPES.has(prev.section_type) || isBoundarySection(cur.section_type)) continue;
+      if (cur.reporting_scope || cur.scope_source === 'multi_scope_header') continue;
+      if (prev.reporting_scope !== 'standalone' && prev.reporting_scope !== 'consolidated') continue;
+      const linked =
+        cur.section_type === prev.section_type ||
+        tables.some((t) => t.page === cur.page && t.continued_from_page === prev.page);
+      if (linked) {
+        applyPageScopeBackfill(i, prev.reporting_scope, 'group_continuation_forward');
       }
     }
 
@@ -962,10 +969,7 @@ export async function parseDocumentBuffer(buffer, originalName) {
           const ocrText = ocrByPage.get(p.page);
           if (ocrText && p.character_count < 40 && ocrText.length > p.character_count) {
             const oLines = ocrText.split(/\r?\n/);
-            const oTables = extractTablesFromText(ocrText, p.page, null, {
-              sectionType: classifySectionType(ocrText),
-              pageScope: detectPageScope(ocrText, oLines),
-            }).tables;
+            const oTables = extractTablesFromText(ocrText, p.page).tables;
             tables.push(...oTables);
             pages[i] = {
               ...p,
@@ -1124,8 +1128,8 @@ const ZERO_ALLOWED_METRICS = new Set([
   'profit_after_tax',
   'profit_before_tax',
   'profit_before_exceptional_items',
-  'net_profit',
   'operating_profit',
+  'net_profit',
   'total_debt',
   'long_term_borrowings',
   'short_term_borrowings',
@@ -1134,6 +1138,7 @@ const ZERO_ALLOWED_METRICS = new Set([
   'operating_cash_flow',
   'investing_cash_flow',
   'financing_cash_flow',
+  'net_change_in_cash',
 ]);
 
 const FOOTNOTE_MARKER_METRICS = new Set([
@@ -1141,7 +1146,10 @@ const FOOTNOTE_MARKER_METRICS = new Set([
   'operating_revenue',
   'total_income',
   'total_assets',
+  'non_current_assets',
   'current_assets',
+  'total_liabilities',
+  'non_current_liabilities',
   'current_liabilities',
   'shareholders_equity',
   'free_cash_flow',
@@ -1154,29 +1162,80 @@ const NON_NEGATIVE_METRICS = new Set([
   'operating_revenue',
   'total_income',
   'total_assets',
+  'non_current_assets',
   'current_assets',
+  'total_liabilities',
+  'non_current_liabilities',
   'current_liabilities',
 ]);
 
-const MULTI_NOTE_REF_RE = /^\d{1,2}(?:\.\d{1,2})*(?:\s*[,;]\s*|\s+and\s+)\d{1,2}(?:\.\d{1,2})*(?:(?:\s*[,;]\s*|\s+and\s+)\d{1,2}(?:\.\d{1,2})*)*$/i;
-const DOTTED_NOTE_REF_RE = /^\d{1,2}(?:\.\d{1,2}){1,3}$/;
+function stripNoteCrossReferences(text) {
+  let out = String(text || '');
+  // Strip explicit "Note(s) 2.1, 2.2.2, and 2.3" / "(refer note 2.18)" references
+  out = out.replace(/\(\s*(?:refer(?:\s+to)?\s+|see\s+)?notes?\s+\d+(?:\.\d+)*(?:\s*[,&]\s*\d+(?:\.\d+)*|\s+and\s+\d+(?:\.\d+)*)*\s*\)/gi, ' ');
+  out = out.replace(/\b(?:refer(?:\s+to)?\s+|see\s+)?notes?\s+\d+(?:\.\d+)*(?:\s*(?:,|&|and)\s*\d+(?:\.\d+)*)*/gi, ' ');
+  // Strip bare multi-part note lists like "2.1, 2.2.2, and 2.3" or "2.1, 2.2.2 and 2.3"
+  out = out.replace(/\b\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\s*(?:,\s*\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\s*)*(?:,?\s+and\s+\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)\b/gi, ' ');
+  // Strip 3-part Ind-AS/IFRS clause tokens like "2.2.2" or "2.18.1"
+  out = out.replace(/\b\d{1,2}\.\d{1,2}\.\d{1,2}\b/g, ' ');
+  // Strip clause tokens like "2.18(a)" or "24(b)"
+  out = out.replace(/\b\d{1,2}(?:\.\d{1,2})?\([a-z0-9]+\)/gi, ' ');
+  return out;
+}
+
+function isExcludedMetricMatch(metricName, rowLabel, line) {
+  const lbl = String(rowLabel || '').toLowerCase().trim();
+  const full = String(line || '').toLowerCase().trim();
+  if (metricName === 'non_current_assets' || metricName === 'non_current_liabilities') {
+    if (/\bother\s+non[-\s]+current\b/i.test(full) || /\bother\s+non[-\s]+current\b/i.test(lbl)) return true;
+  }
+  if (metricName === 'current_assets' || metricName === 'current_liabilities') {
+    if (/\bnon[-\s]+current\b/i.test(full) || /\bother\s+current\b/i.test(full) || /\bheld\s+for\s+sale\b/i.test(full)) return true;
+  }
+  if (metricName === 'total_assets' || metricName === 'total_liabilities') {
+    if (/\b(?:non[-\s]+current|current)\s+(?:assets?|liabilities)\b/i.test(full)) return true;
+  }
+  if (metricName === 'cash_and_cash_equivalents') {
+    if (/\b(?:net\s+(?:increase|decrease)|increase\s*\/?\s*\(\s*decrease\s*\)|effect\s+of\s+exchange|exchange\s+(?:rate|differences)|opening\s+(?:balance|cash)|beginning\s+of|restricted|bank\s+balances?\s+other\s+than)\b/i.test(full)) {
+      return true;
+    }
+  }
+  if (metricName === 'revenue') {
+    if (/(?:^|[\s,(/-])(?:post|pre|after|cross)[-\s]+sales\b/i.test(full)) return true;
+    if (/\b(?:cost\s+of\s+sales|deferred\s+revenue|unearned\s+revenue|unbilled\s+revenue|other\s+operating\s+revenue|segment\s+revenue|sales\s+and\s+marketing|revenue\s+recognition)\b/i.test(full)) return true;
+    if (/\brevenue\s+from\s+top\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|major|key)\s+customers?\b/i.test(full)) return true;
+    if (/%\s*of\s+(?:total\s+)?(?:revenue|sales|income)\b|\b(?:revenue|sales)\s+(?:percentage|share|%)\b/i.test(full)) return true;
+  }
+  if (metricName === 'operating_revenue') {
+    if (/\b(?:other\s+operating\s+revenue|revenue\s+from\s+top\s+(?:\d+|five|ten|major|key)\s+customers?|%\s*of\s+revenue)\b/i.test(full)) return true;
+  }
+  if (metricName === 'depreciation') {
+    if (/\b(?:policy|accounting\s+policy|refer\s+to\s+note|notes?\s+\d)\b/i.test(full) && !/\d{1,3}(?:,\d{2,3})+/.test(full)) {
+      // Allow rows that still contain real numeric data columns (e.g. "Depreciation (Refer Note 2.1) | 2,619 | 2,944")
+      const cleaned = stripNoteCrossReferences(full);
+      if (!/\d/.test(cleaned)) return true;
+    }
+  }
+  return false;
+}
 
 function isLikelyNoteReferenceCell(cellText, headerIsNote = false, metricName = '', isLeadingNoteCandidate = false) {
   const s = String(cellText || '').trim();
   if (!s) return false;
   if (headerIsNote) return true;
   if (/^(?:note|notes|sch\.?|schedule)\s*\d+[a-z0-9().,-]*/i.test(s)) return true;
-  // Sub-clause note references like "24(a)", "2.18(b)" are always note numbers
+  // Sub-clause note references like "24(a)", "2.18(b)" and 3-part Ind-AS refs like "2.2.2" are always note numbers
   if (/^\d{1,2}(?:\.\d{1,2})?\([a-z0-9]+\)$/i.test(s)) return true;
-  // Multi-note list references like "2.1, 2.2.2, and 2.3" or "2.5 and 2.17"
-  if (metricName !== 'eps' && !RATIO_NAMES.has(metricName) && MULTI_NOTE_REF_RE.test(s)) return true;
-  // Ind-AS / IFRS dotted note numbers like "2.18", "2.2.2", "3.4" ONLY when in a leading column before data cells
+  if (/^\d{1,2}\.\d{1,2}\.\d{1,2}$/.test(s)) return true;
+  // Multi-ref list cell like "2.1, 2.2.2, and 2.3"
+  if (/^\d{1,2}(?:\.\d{1,2}){0,2}(?:\s*(?:,|&|and)\s*\d{1,2}(?:\.\d{1,2}){0,2})+$/i.test(s)) return true;
+  // Ind-AS / IFRS dotted note numbers like "2.18", "2.9", "3.4" when in a leading column
   // and NEVER on EPS or ratio metrics where values like "62.75", "1.03", "14.42" are real data!
   if (
     isLeadingNoteCandidate &&
     metricName !== 'eps' &&
     !RATIO_NAMES.has(metricName) &&
-    DOTTED_NOTE_REF_RE.test(s)
+    /^\d{1,2}\.\d{1,2}$/.test(s)
   ) {
     return true;
   }
@@ -1211,12 +1270,14 @@ function mergeWrappedLines(lines) {
 
 function extractMetricsFromLines(lines, contextMeta) {
   const extracted = [];
-  const rejectedOut = Array.isArray(contextMeta.rejectedOut) ? contextMeta.rejectedOut : null;
+  const rowSeen = new Set();
+  const rejectedCandidates = Array.isArray(contextMeta.rejectedCandidates) ? contextMeta.rejectedCandidates : null;
   const pageTables = Array.isArray(contextMeta.pageTables) ? contextMeta.pageTables : [];
+  const onTocPage = contextMeta.sectionType === 'table_of_contents';
+  const sectionType = contextMeta.sectionType || 'general';
   let activeScope = contextMeta.scope || 'unknown';
-  let activeScopeSource = contextMeta.scopeSource || (activeScope !== 'unknown' ? 'page_header' : 'unknown');
+  let activeScopeSource = contextMeta.scopeSource || (activeScope !== 'unknown' ? 'statement_header' : 'unknown');
   let activeHeading = contextMeta.sectionHeading || '';
-  let activeSectionType = contextMeta.sectionType || 'general';
   let activeCurrency = contextMeta.currency || '';
   let activeUnit = contextMeta.unit || '';
   let activeTableTitle = pageTables[0]?.title || contextMeta.tableTitle || null;
@@ -1224,7 +1285,12 @@ function extractMetricsFromLines(lines, contextMeta) {
   let activeHeaders = Array.isArray(pageTables[0]?.headers) && pageTables[0].headers.length
     ? pageTables[0].headers
     : [];
-  let activeDualScopeMap = pageTables[0]?.is_multi_scope && pageTables[0]?.column_scopes ? pageTables[0].column_scopes : null;
+  let activeScopeBanner = Array.isArray(pageTables[0]?.scope_banner_row) && pageTables[0].scope_banner_row.length
+    ? pageTables[0].scope_banner_row
+    : [];
+  let activeColumnScopes = Array.isArray(pageTables[0]?.column_scopes) && pageTables[0].column_scopes.length
+    ? pageTables[0].column_scopes
+    : [];
   let noteColumnIndex = -1;
   let activePeriods = contextMeta.headerPeriods?.length
     ? contextMeta.headerPeriods
@@ -1247,54 +1313,61 @@ function extractMetricsFromLines(lines, contextMeta) {
     return pageTables.find((t) => t.table_id === activeTableId) || null;
   };
 
-  for (let lineIdx = 0; lineIdx < preparedLines.length; lineIdx++) {
-    const line = String(preparedLines[lineIdx] || '').trim();
+  const recordRejected = (metricName, rawVal, line, reason) => {
+    if (!rejectedCandidates) return;
+    rejectedCandidates.push({
+      name: metricName,
+      original_value: rawVal || null,
+      page: contextMeta.page ?? null,
+      sheet: contextMeta.sheet ?? null,
+      statement_type: sectionType,
+      source_text: String(line || '').slice(0, 240),
+      reason,
+    });
+  };
+
+  for (const rawLine of preparedLines) {
+    const line = String(rawLine || '').trim();
     if (!line || line.length < 4) continue;
 
-    // Detect side-by-side multi-scope super-header (e.g. "Particulars | Standalone | Consolidated")
-    if (
-      !FOOTNOTE_LINE_RE.test(line) &&
-      /\bstandalone\b/i.test(line) &&
-      /\bconsolidated\b/i.test(line) &&
-      line.length < 180 &&
-      !/\d{1,3}(?:,\d{2,3})+/.test(line) &&
-      !METRIC_PATTERNS.some(([, re]) => re.test(line))
-    ) {
-      const lookahead = preparedLines.slice(lineIdx, lineIdx + 4).map((l) => (
-        l.includes('|') ? l.split('|').map((c) => c.trim()) : (l.includes('\t') ? l.split(/\t+/).map((c) => c.trim()) : l.split(/\s{2,}/).map((c) => c.trim()))
-      ));
-      const detectedDual = detectDualScopeColumnMap(lookahead);
-      if (detectedDual) {
-        activeDualScopeMap = detectedDual;
-        activeScope = 'mixed';
-        activeScopeSource = 'table_header';
-        continue;
+    // Skip TOC / section-index pages and dot-leader page-number rows (Defect #6)
+    if (onTocPage || isTocIndexLine(line, onTocPage)) {
+      if (METRIC_PATTERNS.some(([, re]) => re.test(line))) {
+        const matchedPat = METRIC_PATTERNS.find(([, re]) => re.test(line));
+        const trailingNum = line.match(/(\d{1,4})\s*$/)?.[1] || null;
+        recordRejected(
+          matchedPat?.[0] || 'unknown',
+          trailingNum,
+          line,
+          onTocPage ? 'Excluded table-of-contents / section-index page row' : 'Excluded dot-leader TOC/index page number',
+        );
       }
+      continue;
     }
 
     // Update running section heading, table title, scope, currency & unit context as we scan top-to-bottom.
-    // Never let footnote/cross-reference lines mutate the active reporting scope.
-    const lineScope = !FOOTNOTE_LINE_RE.test(line) ? detectScope(line) : null;
-    if (lineScope && line.length < 110 && !/\d{3,}/.test(line)) {
-      activeScope = lineScope;
-      activeScopeSource = STATEMENT_TITLE_RE.test(line) ? 'section_heading' : 'inline_line';
-      activeDualScopeMap = null;
+    // Footnote/cross-reference lines MUST NEVER mutate activeScope (P0 fix).
+    const isCrossRef = isFootnoteCrossRefLine(line);
+    if (!isCrossRef) {
+      const lineScope = detectScope(line);
+      const isScopeBannerCandidate = lineScope && (line.includes('|') || line.includes('\t')) && !/\d{3,}/.test(line);
+      if (lineScope && !isScopeBannerCandidate && line.length < 110 && !/\d{3,}/.test(line)) {
+        activeScope = lineScope;
+        activeScopeSource = 'statement_header';
+      }
     }
     if (TABLE_CAPTION_RE.test(line) && line.length <= 160 && !/\d{1,3}(?:,\d{2,3})+/.test(line)) {
       activeTableTitle = line;
       const matchedCaptionTbl = pageTables.find((t) => t.title && t.title.toLowerCase().startsWith(line.slice(0, 24).toLowerCase()));
       if (matchedCaptionTbl) {
         activeTableId = matchedCaptionTbl.table_id;
-        if (matchedCaptionTbl.section_type && matchedCaptionTbl.section_type !== 'general') {
-          activeSectionType = matchedCaptionTbl.section_type;
-        }
-        activeDualScopeMap = matchedCaptionTbl.is_multi_scope && matchedCaptionTbl.column_scopes ? matchedCaptionTbl.column_scopes : null;
+        if (matchedCaptionTbl.headers?.length) activeHeaders = matchedCaptionTbl.headers;
+        if (matchedCaptionTbl.column_scopes?.length) activeColumnScopes = matchedCaptionTbl.column_scopes;
+        if (matchedCaptionTbl.scope_banner_row?.length) activeScopeBanner = matchedCaptionTbl.scope_banner_row;
       }
     }
-    if (/^(?:standalone|consolidated|balance sheet|statement of profit|cash flow|notes to)/i.test(line) && line.length < 110) {
+    if (/^(?:standalone|consolidated|balance sheet|statement of profit|cash flow|notes to)/i.test(line) && line.length < 110 && !isCrossRef) {
       activeHeading = line;
-      const headingSection = classifySectionType(line);
-      if (headingSection !== 'general') activeSectionType = headingSection;
     }
     const lineCur = detectCurrency(line);
     if (lineCur && /(?:in\s+crores?|in\s+cr\.?|in\s+lakhs?|in\s+lacs?|in\s+millions?|in\s+billions?|in\s+thousands?|₹|INR|USD|EUR|GBP)/i.test(line) && line.length < 140) {
@@ -1306,7 +1379,7 @@ function extractMetricsFromLines(lines, contextMeta) {
       if (detectedU) activeUnit = detectedU;
     }
 
-    // Track explicit column header array and "Note" column position in tabular headers
+    // Track explicit column header array, multi-scope column headers (Defect #2), and "Note" column position
     if (line.includes('|') || line.includes('\t')) {
       const headerCells = (line.includes('|') ? line.split('|') : line.split(/\t+/)).map((c) => c.trim());
       const noteIdx = headerCells.findIndex((c) => /^(?:note|notes|note\s*no\.?|sch\.?|schedule)$/i.test(c));
@@ -1314,52 +1387,70 @@ function extractMetricsFromLines(lines, contextMeta) {
       if (noteIdx >= 0 && !/\d{3,}/.test(lineWithoutYears)) {
         noteColumnIndex = noteIdx;
       }
-      const isHdrPeriods = extractPeriods(line).length >= 1 && !METRIC_PATTERNS.some(([, re]) => re.test(line)) && !/\d{1,3}(?:,\d{2,3})+/.test(line);
+      const lineHasScopeWord = /\b(?:standalone|consolidated)\b/i.test(line);
+      const lineHasBigNum = /\d{1,3}(?:,\d{2,3})+|\d+\.\d{2}/.test(line);
+      const linePeriodList = extractPeriods(line);
+      const isBanner = lineHasScopeWord && !lineHasBigNum && linePeriodList.length === 0 && !METRIC_PATTERNS.some(([, re]) => re.test(line));
+      if (isBanner) {
+        activeScopeBanner = headerCells;
+        const colInfo = resolveColumnScopes(activeHeaders, activeScopeBanner);
+        if (colInfo.hasExplicitScope) activeColumnScopes = colInfo.scopes;
+        continue;
+      }
+      const isHdrPeriods = linePeriodList.length >= 1 && !METRIC_PATTERNS.some(([, re]) => re.test(line)) && !lineHasBigNum;
       if (isHdrPeriods) {
         activeHeaders = headerCells;
+        const colInfo = resolveColumnScopes(headerCells, activeScopeBanner);
+        if (colInfo.hasExplicitScope) {
+          activeColumnScopes = colInfo.scopes;
+        } else if (colInfo.isMixed === false && !lineHasScopeWord) {
+          activeColumnScopes = [];
+        }
+        // Reset activePeriods to the actual data column periods (excluding Particulars/Note)
+        activePeriods = linePeriodList;
+        continue;
       }
     }
 
     const matchesMetricLabel = METRIC_PATTERNS.some(([, re]) => re.test(line));
     const rowPeriods = extractPeriods(line);
     if (rowPeriods.length >= 2 && !matchesMetricLabel && !/\d[\d,]*\.\d{2}/.test(line.replace(/20\d{2}/g, ''))) {
-      if (!activeDualScopeMap) activePeriods = rowPeriods;
+      activePeriods = rowPeriods;
+      // Check if inline header also carries Standalone/Consolidated tokens
+      if (/\b(?:standalone|consolidated)\b/i.test(line)) {
+        const spacedCells = line.split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
+        if (spacedCells.length >= 2) {
+          const colInfo = resolveColumnScopes(spacedCells, activeScopeBanner);
+          if (colInfo.hasExplicitScope) activeColumnScopes = colInfo.scopes;
+        }
+      }
       continue;
     }
 
     for (const [metricName, regex, baseConfidence] of METRIC_PATTERNS) {
       if (!regex.test(line)) continue;
 
-      // Line-level guard for cash flow net-change / FX translation lines mistakenly matching cash_and_cash_equivalents
-      if (
-        metricName === 'cash_and_cash_equivalents' &&
-        /\b(?:net\s+(?:increase|decrease|change)\b|effect\s+of\s+exchange|translation\s+of\s+foreign\s+currency|increase\s+in\s+cash|decrease\s+in\s+cash)/i.test(line)
-      ) {
-        continue;
-      }
-
-      const matchedTblPrelim = matchTableForRow(line.match(regex)?.[0] || '', line);
-      const rowDualMap = (matchedTblPrelim?.is_multi_scope && matchedTblPrelim?.column_scopes)
-        ? matchedTblPrelim.column_scopes
-        : activeDualScopeMap;
-
       let pairedEntries = [];
       let parsedTokens = [];
       let rowHeading = null;
-      let columnHeadingsForTokens = [];
-      let isDelimitedRow = false;
+      let matchedTbl = null;
+
       if (line.includes('|') || line.includes('\t')) {
-        isDelimitedRow = true;
         const delim = line.includes('|') ? '|' : /\t+/;
         const cells = line.split(delim).map((c) => c.trim());
         const labelIdx = cells.findIndex((c) => regex.test(c));
         if (labelIdx >= 0) {
           rowHeading = cells[labelIdx];
-          const matchedTbl = matchTableForRow(rowHeading, line);
+          if (isExcludedMetricMatch(metricName, rowHeading, line)) {
+            recordRejected(metricName, null, line, `Excluded colliding/non-headline line for ${metricName}`);
+            break;
+          }
+          matchedTbl = matchTableForRow(rowHeading, line);
           const tblHdrs = matchedTbl?.headers?.length ? matchedTbl.headers : [];
           const tblPeriodCount = extractPeriods(tblHdrs.join(' ')).length;
           const activePeriodCount = extractPeriods(activeHeaders.join(' ')).length;
           const tblHeaders = activePeriodCount >= 2 && tblPeriodCount < 2 ? activeHeaders : (tblHdrs.length ? tblHdrs : activeHeaders);
+          const colScopesForTable = (matchedTbl?.column_scopes?.length ? matchedTbl.column_scopes : activeColumnScopes) || [];
           const isUsableColHeader = (h) => {
             const s = String(h || '').trim();
             if (!s) return false;
@@ -1368,7 +1459,6 @@ function extractMetricsFromLines(lines, contextMeta) {
             return true;
           };
           const dataCells = cells.slice(labelIdx + 1);
-          const expectedPeriodCount = Math.max(activePeriods.length, rowPeriods.length, 2);
           const candidateSlots = [];
           let periodSlot = 0;
           for (let ci = 0; ci < dataCells.length; ci++) {
@@ -1377,179 +1467,148 @@ function extractMetricsFromLines(lines, contextMeta) {
             const rawHdr = isUsableColHeader(tblHeaders[absIdx])
               ? tblHeaders[absIdx]
               : (isUsableColHeader(activeHeaders[absIdx]) ? activeHeaders[absIdx] : null);
+            const cellColScope = colScopesForTable[absIdx] || detectScope(rawHdr || '') || null;
             const headerIsNote =
               noteColumnIndex === absIdx ||
               /^(?:note|notes|note\s*no\.?|sch\.?|schedule)$/i.test(String(rawHdr || '').trim());
-            if (headerIsNote) continue;
-            const trimmedCell = rawCell.trim();
-            const isDottedOrListNote = DOTTED_NOTE_REF_RE.test(trimmedCell) || MULTI_NOTE_REF_RE.test(trimmedCell);
-            const remainingCells = dataCells.slice(ci + 1);
-            const restHasMonetary = remainingCells.some((rc) => /[,]/.test(rc) || Math.abs(parseFinancialNumber(rc)?.value || 0) >= 100);
-            const restHasTwoDataSlots = remainingCells.filter((rc) => parseFinancialNumber(rc) || /^[-–—]+$/.test(rc.trim())).length >= 2;
-            const isLeadingNote = ci === 0 && dataCells.length >= 3 && (
-              restHasMonetary ||
-              (isDottedOrListNote && restHasTwoDataSlots && (noteColumnIndex >= 0 || dataCells.length > expectedPeriodCount))
+            if (headerIsNote) {
+              recordRejected(metricName, rawCell, line, 'Skipped explicit Note column cell');
+              continue;
+            }
+            const trailingValidCount = dataCells.slice(ci + 1).filter((rc) => Boolean(parseFinancialNumber(rc))).length;
+            const restHasMonetary = dataCells.slice(ci + 1).some((rc) => /[,]/.test(rc) || Math.abs(parseFinancialNumber(rc)?.value || 0) >= 100);
+            const isDottedNoteRef = /^\d{1,2}(?:\.\d{1,2}){1,2}$/.test(rawCell.trim());
+            const isLeadingNote = ci === 0 && (
+              (dataCells.length >= 3 && restHasMonetary) ||
+              (isDottedNoteRef && trailingValidCount >= 2 && metricName !== 'eps' && !RATIO_NAMES.has(metricName))
             );
-            if (!rowDualMap && isLikelyNoteReferenceCell(rawCell, false, metricName, isLeadingNote)) {
-              // Preserve slot index so subsequent columns (e.g. FY2024) never shift left into FY2025!
-              if (!isLeadingNote) {
-                candidateSlots.push({ parsed: null, rawCell, absIdx, colHeader: rawHdr, periodSlot });
+            if (isLikelyNoteReferenceCell(rawCell, false, metricName, isLeadingNote)) {
+              if (!isLeadingNote && !isDottedNoteRef) {
+                candidateSlots.push({ parsed: null, rawCell, absIdx, colHeader: rawHdr, colScope: cellColScope, periodSlot });
                 periodSlot += 1;
+              } else {
+                recordRejected(metricName, rawCell, line, 'Skipped note-reference token in leading column');
               }
               continue;
             }
             const parsed = parseFinancialNumber(rawCell);
             if (parsed) {
-              candidateSlots.push({ parsed, rawCell, absIdx, colHeader: rawHdr, periodSlot });
+              candidateSlots.push({ parsed, rawCell, absIdx, colHeader: rawHdr, colScope: cellColScope, periodSlot });
               periodSlot += 1;
-            } else if (/^[-–—]+$/.test(trimmedCell)) {
+            } else if (/^[-–—]+$/.test(rawCell.trim())) {
               // Preserve dash placeholder slot so column alignment stays exact
-              candidateSlots.push({ parsed: null, rawCell, absIdx, colHeader: rawHdr, periodSlot });
+              candidateSlots.push({ parsed: null, rawCell, absIdx, colHeader: rawHdr, colScope: cellColScope, periodSlot });
               periodSlot += 1;
             }
           }
           const validOnly = candidateSlots.filter((c) => c.parsed);
           if (
-            !rowDualMap &&
             validOnly.length >= 3 &&
             metricName !== 'eps' &&
             !RATIO_NAMES.has(metricName) &&
-            (DOTTED_NOTE_REF_RE.test(validOnly[0].rawCell.trim()) || /^\d{1,2}$/.test(validOnly[0].rawCell.trim())) &&
+            /^\d{1,2}(?:\.\d{1,2})?$/.test(validOnly[0].rawCell.trim()) &&
             !validOnly[0].parsed.detected_currency &&
             !validOnly[0].parsed.detected_unit &&
             (
               validOnly.slice(1).every((c) => Math.abs(c.parsed.value) >= 100 || /[,]/.test(c.rawCell)) ||
-              (DOTTED_NOTE_REF_RE.test(validOnly[0].rawCell.trim()) && validOnly.length > expectedPeriodCount)
+              /^\d{1,2}\.\d{1,2}$/.test(validOnly[0].rawCell.trim())
             )
           ) {
             const dropIdx = candidateSlots.indexOf(validOnly[0]);
             if (dropIdx >= 0) {
+              recordRejected(metricName, validOnly[0].rawCell, line, 'Stripped unlabelled leading note reference');
               candidateSlots.splice(dropIdx, 1);
               candidateSlots.forEach((c, idx) => { c.periodSlot = idx; });
             }
           }
           parsedTokens = candidateSlots;
-          columnHeadingsForTokens = candidateSlots.map((c) => c.colHeader);
         }
       } else {
         const match = line.match(regex);
         rowHeading = match ? match[0].trim() : null;
-        const after = match ? line.slice(match.index + match[0].length) : line;
-        pairedEntries = rowDualMap ? [] : parseInlinePeriodValuePairs(after);
+        if (isExcludedMetricMatch(metricName, rowHeading, line)) {
+          recordRejected(metricName, null, line, `Excluded colliding/non-headline line for ${metricName}`);
+          break;
+        }
+        matchedTbl = matchTableForRow(rowHeading, line);
+        const rawAfter = match ? line.slice(match.index + match[0].length) : line;
+        // Strip Ind-AS/IFRS note cross-references like "2.1, 2.2.2, and 2.3" BEFORE parsing numbers (Defect #5)
+        const after = metricName === 'eps' || RATIO_NAMES.has(metricName) ? rawAfter : stripNoteCrossReferences(rawAfter);
+        pairedEntries = parseInlinePeriodValuePairs(after);
         if (!pairedEntries.length) {
-          let cleanedAfter = stripExplicitPeriodTokens(after);
-          // Strip leading Ind-AS/IFRS note references (single dotted or multi-note list) before numeric tokenization
-          if (!rowDualMap && metricName !== 'eps' && !RATIO_NAMES.has(metricName)) {
-            const leadStripped = cleanedAfter.replace(/^\s*(?:\d{1,2}(?:\.\d{1,2})*(?:\s*[,;]\s*|\s+and\s+)\d{1,2}(?:\.\d{1,2})*(?:(?:\s*[,;]\s*|\s+and\s+)\d{1,2}(?:\.\d{1,2})*)*|\d{1,2}(?:\.\d{1,2}){1,3})\s+/i, '');
-            if (leadStripped !== cleanedAfter) {
-              const tailDataMatches = leadStripped.match(/\(\s*[-+]?\s*[₹$€£]?\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?\s*\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|[-+]?[₹$€£]?\s*\d+(?:\.\d+)?|(?<!\w)[-–—](?!\w)/g) || [];
-              if (tailDataMatches.length >= 2) {
-                cleanedAfter = leadStripped;
+          const cleanedAfter = stripExplicitPeriodTokens(after);
+          const numMatches = cleanedAfter.match(/\(\s*[-+]?\s*[₹$€£]?\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?\s*\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|[-+]?[₹$€£]?\s*\d+(?:\.\d+)?/g) || [];
+          const filtered = numMatches
+            .map((tok, idx) => ({ tok: tok.trim(), parsed: parseFinancialNumber(tok), idx }))
+            .filter(({ tok, parsed, idx }) => {
+              if (!parsed) return false;
+              const trailingValid = numMatches.slice(idx + 1).filter((nt) => Boolean(parseFinancialNumber(nt))).length;
+              const restHasMonetary = numMatches.slice(idx + 1).some((nt) => /[,]/.test(nt) || Math.abs(parseFinancialNumber(nt)?.value || 0) >= 100);
+              const isDottedNoteRef = /^\d{1,2}(?:\.\d{1,2}){1,2}$/.test(tok);
+              const isLeadingNote = idx === 0 && (
+                (numMatches.length >= 3 && restHasMonetary) ||
+                (isDottedNoteRef && trailingValid >= 2 && metricName !== 'eps' && !RATIO_NAMES.has(metricName))
+              );
+              if (isLikelyNoteReferenceCell(tok, false, metricName, isLeadingNote) && (numMatches.length >= 2 || /^\(\s*[1-9]\d?\s*\)$/.test(tok) || /^0\d$/.test(tok) || /^\d{1,2}\.\d{1,2}\.\d{1,2}$/.test(tok))) {
+                recordRejected(metricName, tok, line, 'Skipped note-reference token in unstructured row');
+                return false;
               }
-            }
-          }
-          const numMatches = cleanedAfter.match(/\(\s*[-+]?\s*[₹$€£]?\s*[\d,]+(?:\.\d+)?\s*\)|[-+]?[₹$€£]?\s*\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|[-+]?[₹$€£]?\s*\d+(?:\.\d+)?|(?<!\w)[-–—](?!\w)/g) || [];
-          const expectedPeriodCount = Math.max(activePeriods.length, rowPeriods.length, 2);
-          if (rowDualMap) {
-            parsedTokens = numMatches.map((tok, slot) => {
-              const trimmed = tok.trim();
-              if (/^[-–—]+$/.test(trimmed)) return { parsed: null, tok: trimmed, colHeader: null, periodSlot: slot };
-              const parsed = parseFinancialNumber(trimmed);
-              return { parsed, tok: trimmed, colHeader: null, periodSlot: slot };
+              const strVal = String(Math.trunc(Math.abs(parsed.value)));
+              if (rowPeriods.includes(strVal) && !parsed.detected_unit && !parsed.detected_currency) return false;
+              if (parsed.value >= 1990 && parsed.value <= 2039 && numMatches.length > 2 && !parsed.detected_unit && !parsed.detected_currency) return false;
+              return true;
             });
-          } else {
-            const filtered = numMatches
-              .map((tok, idx) => ({ tok: tok.trim(), parsed: /^[-–—]+$/.test(tok.trim()) ? null : parseFinancialNumber(tok), idx }))
-              .filter(({ tok, parsed, idx }) => {
-                if (!parsed) return false;
-                const isLeadingNote = idx === 0 && numMatches.length >= 3 && numMatches.slice(1).some((nt) => /[,]/.test(nt) || Math.abs(parseFinancialNumber(nt)?.value || 0) >= 100);
-                if (isLikelyNoteReferenceCell(tok, false, metricName, isLeadingNote) && (numMatches.length >= 2 || /^\(\s*[1-9]\d?\s*\)$/.test(tok) || /^0\d$/.test(tok))) return false;
-                const strVal = String(Math.trunc(Math.abs(parsed.value)));
-                if (rowPeriods.includes(strVal) && !parsed.detected_unit && !parsed.detected_currency) return false;
-                if (parsed.value >= 1990 && parsed.value <= 2039 && numMatches.length > 2 && !parsed.detected_unit && !parsed.detected_currency) return false;
-                return true;
-              });
-            if (
-              filtered.length >= 3 &&
-              metricName !== 'eps' &&
-              !RATIO_NAMES.has(metricName) &&
-              (DOTTED_NOTE_REF_RE.test(filtered[0].tok) || /^\d{1,2}$/.test(filtered[0].tok)) &&
-              !filtered[0].parsed.detected_currency &&
-              !filtered[0].parsed.detected_unit &&
-              (
-                filtered.slice(1).every((c) => Math.abs(c.parsed.value) >= 100 || /[,]/.test(c.tok)) ||
-                (DOTTED_NOTE_REF_RE.test(filtered[0].tok) && filtered.length > expectedPeriodCount)
-              )
-            ) {
-              filtered.shift();
-            }
-            parsedTokens = filtered.map((f, slot) => ({ parsed: f.parsed, tok: f.tok, colHeader: null, periodSlot: slot }));
+          if (
+            filtered.length >= 3 &&
+            metricName !== 'eps' &&
+            !RATIO_NAMES.has(metricName) &&
+            /^\d{1,2}(?:\.\d{1,2})?$/.test(filtered[0].tok) &&
+            !filtered[0].parsed.detected_currency &&
+            !filtered[0].parsed.detected_unit &&
+            (
+              filtered.slice(1).every((c) => Math.abs(c.parsed.value) >= 100 || /[,]/.test(c.tok)) ||
+              /^\d{1,2}\.\d{1,2}$/.test(filtered[0].tok)
+            )
+          ) {
+            recordRejected(metricName, filtered[0].tok, line, 'Stripped unlabelled leading note reference');
+            filtered.shift();
           }
+          parsedTokens = filtered.map((f, slot) => ({ parsed: f.parsed, colHeader: null, colScope: null, periodSlot: slot }));
         }
       }
 
       const activeHeaderHasMultiPeriods = extractPeriods(activeHeaders.join(' ')).length >= 2;
-      let workItems = [];
-      if (rowDualMap) {
-        const expectedLen = rowDualMap.expectedDataCount;
-        const canAlignExact = !rowDualMap.ambiguous && expectedLen >= 2 && parsedTokens.length === expectedLen;
-        if (!canAlignExact) {
-          if (rejectedOut && parsedTokens.some((t) => t?.parsed)) {
-            rejectedOut.push({
-              name: metricName,
-              original_metric_name: metricName,
-              original_label: rowHeading || null,
-              value: parsedTokens.find((t) => t?.parsed)?.parsed?.value ?? null,
-              original_value: parsedTokens.map((t) => t?.rawCell || t?.tok).filter(Boolean).join(' | '),
-              reporting_scope: 'mixed',
-              scope_source: 'table_header',
-              statement_type: matchedTblPrelim?.section_type || activeSectionType || 'general',
-              page: contextMeta.page ?? null,
-              table_id: matchedTblPrelim?.table_id || activeTableId || null,
-              row: rowHeading,
-              source_text: line.slice(0, 320),
-              rejection_reason: 'ambiguous_multi_scope_column',
+      const hasMultiScopeCols = parsedTokens.some((t) => t?.colScope === 'standalone') && parsedTokens.some((t) => t?.colScope === 'consolidated');
+      const maxSlots = hasMultiScopeCols ? Math.min(parsedTokens.length, 8) : Math.min(parsedTokens.length, Math.max(activePeriods.length, rowPeriods.length, 2), 6);
+      const workItems = pairedEntries.length
+        ? pairedEntries.slice(0, 4).map((item) => ({ ...item, colHeader: item.period || null, colScope: null }))
+        : parsedTokens
+            .slice(0, maxSlots)
+            .filter((slotItem) => slotItem && slotItem.parsed)
+            .map((slotItem) => {
+              const slot = slotItem.periodSlot ?? 0;
+              const colHdrPeriod = slotItem.colHeader ? extractPeriods(slotItem.colHeader)[0] : '';
+              const slotPeriod = rowPeriods[slot] || activePeriods[slot] || '';
+              // Prefer explicit column header period whenever the column header specifies one (critical for multi-scope tables!)
+              const resolvedPeriod = (hasMultiScopeCols || activeHeaderHasMultiPeriods) && colHdrPeriod
+                ? colHdrPeriod
+                : (slotPeriod || colHdrPeriod || 'Unspecified period');
+              return {
+                period: resolvedPeriod,
+                colHeader: slotItem.colHeader || slotPeriod || null,
+                colScope: slotItem.colScope || null,
+                parsed: slotItem.parsed,
+              };
             });
-          }
-          break;
-        }
-        workItems = parsedTokens
-          .map((slotItem, idx) => {
-            const slotMeta = rowDualMap.slots[idx];
-            if (!slotMeta || slotMeta.isPercentChange || !slotItem?.parsed) return null;
-            return {
-              period: slotMeta.period || 'Unspecified period',
-              colHeader: slotMeta.colHeader || slotMeta.rawPeriod || null,
-              parsed: slotItem.parsed,
-              reporting_scope: slotMeta.scope,
-              scope_source: 'table_header',
-            };
-          })
-          .filter(Boolean);
-      } else if (pairedEntries.length) {
-        workItems = pairedEntries.slice(0, 4).map((item) => ({ ...item, colHeader: item.period || null }));
-      } else {
-        workItems = parsedTokens
-          .slice(0, Math.min(parsedTokens.length, Math.max(activePeriods.length, rowPeriods.length, 2), 4))
-          .filter((slotItem) => slotItem && slotItem.parsed)
-          .map((slotItem) => {
-            const slot = slotItem.periodSlot ?? 0;
-            const slotPeriod = rowPeriods[slot] || activePeriods[slot] || '';
-            const hdrPeriod = activeHeaderHasMultiPeriods && slotItem.colHeader ? extractPeriods(slotItem.colHeader)[0] : '';
-            const resolvedPeriod = slotPeriod || hdrPeriod || 'Unspecified period';
-            return {
-              period: resolvedPeriod,
-              colHeader: slotItem.colHeader || slotPeriod || null,
-              parsed: slotItem.parsed,
-            };
-          });
-      }
 
       if (!workItems.length) continue;
 
-      const matchedTbl = matchTableForRow(rowHeading, line);
+      if (!matchedTbl) matchedTbl = matchTableForRow(rowHeading, line);
       const resolvedTableTitle = matchedTbl?.title || activeTableTitle || activeHeading || null;
       const resolvedTableId = matchedTbl?.table_id || activeTableId || null;
+      const resolvedStatementType = matchedTbl?.section_type && matchedTbl.section_type !== 'general'
+        ? matchedTbl.section_type
+        : sectionType;
 
       for (const item of workItems) {
         const parsed = item.parsed;
@@ -1564,59 +1623,24 @@ function extractMetricsFromLines(lines, contextMeta) {
           ? ''
           : (parsed.detected_currency || detectCurrency(line) || matchedTbl?.currency || activeCurrency || contextMeta.currency || '');
 
-        // Skip non-ratio monetary metrics when value/row/table unit is a percentage (e.g. concentration % tables)
-        const isRatioOrPctMetric = RATIO_NAMES.has(metricName) || metricName === 'eps' || /_margin$|_ratio$|_growth$/i.test(metricName);
-        if (!isRatioOrPctMetric) {
-          const pctValue = /%$/.test(String(parsed.original_value || '').trim());
-          const hdrOrTableCtx = [item.colHeader || '', matchedTbl?.title || '', ...(matchedTbl?.headers || [])].join(' ');
-          const pctTableOnly = /\(\s*(?:in\s*)?%\s*\)/i.test(hdrOrTableCtx) && !parsed.detected_currency && !['crore', 'lakh', 'million', 'billion', 'thousand'].includes(parsed.detected_unit || '');
-          const pctRowLabel = /\b(?:as\s+(?:a\s+)?%|percentage\s+of|in\s*%|\(%\)|%\s+of\s+revenue)\b/i.test(line) && !parsed.detected_currency;
-          if (pctValue || pctTableOnly || pctRowLabel) {
-            if (rejectedOut) {
-              rejectedOut.push({
-                name: metricName,
-                original_metric_name: metricName,
-                original_label: rowHeading || null,
-                value: parsed.value,
-                original_value: parsed.original_value,
-                unit: '%',
-                period,
-                reporting_scope: item.reporting_scope || activeScope || 'unknown',
-                scope_source: item.scope_source || activeScopeSource || 'unknown',
-                statement_type: matchedTbl?.section_type || activeSectionType || 'general',
-                page: contextMeta.page ?? null,
-                table_id: resolvedTableId,
-                row: rowHeading,
-                source_text: line.slice(0, 320),
-                rejection_reason: 'percentage_collision_non_ratio_metric',
-              });
-            }
-            continue;
-          }
+        // Scope precedence (P0 + Defect #2): explicit column scope > explicit non-mixed table scope > active statement scope > unknown
+        let scope = 'unknown';
+        let scopeSource = 'unknown';
+        if (item.colScope === 'standalone' || item.colScope === 'consolidated') {
+          scope = item.colScope;
+          scopeSource = 'column_header';
+        } else if (matchedTbl?.scope === 'standalone' || matchedTbl?.scope === 'consolidated') {
+          scope = matchedTbl.scope;
+          scopeSource = matchedTbl.scope_source || 'statement_header';
+        } else if (activeScope === 'standalone' || activeScope === 'consolidated') {
+          scope = activeScope;
+          scopeSource = activeScopeSource || 'statement_header';
         }
 
-        // Prioritize column-level scope (dual-scope tables), then explicit table-header/title scope, then running/page scope
-        const itemHasExplicitScope = Boolean(item.reporting_scope && ['standalone', 'consolidated'].includes(item.reporting_scope));
-        const tblHasExplicitScope = Boolean(
-          !matchedTbl?.is_multi_scope &&
-          matchedTbl &&
-          matchedTbl.scope &&
-          matchedTbl.scope !== 'unknown' &&
-          ['table_title', 'table_header', 'table_body'].includes(matchedTbl.scope_source)
-        );
-        const scope = itemHasExplicitScope
-          ? item.reporting_scope
-          : (tblHasExplicitScope
-            ? matchedTbl.scope
-            : (activeScope !== 'unknown' ? activeScope : (matchedTbl?.is_multi_scope ? 'unknown' : (matchedTbl?.scope || 'unknown'))));
-        const scopeSource = itemHasExplicitScope
-          ? (item.scope_source || 'table_header')
-          : (tblHasExplicitScope
-            ? matchedTbl.scope_source
-            : (activeScope !== 'unknown' ? activeScopeSource : (matchedTbl?.is_multi_scope ? 'unknown' : (matchedTbl?.scope_source || 'unknown'))));
-        const statementType = matchedTbl?.section_type && matchedTbl.section_type !== 'general'
-          ? matchedTbl.section_type
-          : (activeSectionType || 'general');
+        // Only suppress exact duplicates from the exact same table row & column cell (NOT across different tables/rows!)
+        const rowDedupKey = `${resolvedTableId || ''}|${String(rowHeading || '').toLowerCase()}|${item.colHeader || rawPeriod}|${metricName}|${scope}|${contextMeta.page ?? ''}|${contextMeta.sheet ?? ''}`;
+        if (rowSeen.has(rowDedupKey)) continue;
+        rowSeen.add(rowDedupKey);
 
         const norm = RATIO_NAMES.has(metricName)
           ? { normalized_value: parsed.value, normalization_factor: 1, unit_normalized: true, unit_ambiguous: false }
@@ -1639,7 +1663,6 @@ function extractMetricsFromLines(lines, contextMeta) {
 
         const record = {
           name: metricName,
-          original_metric_name: metricName,
           original_label: rowHeading || null,
           ...(metricName === 'profit_after_tax' ? { aliases: ['net_profit'] } : {}),
           value: parsed.value,
@@ -1656,7 +1679,7 @@ function extractMetricsFromLines(lines, contextMeta) {
           canonical_period_id: canonP.canonicalId,
           reporting_scope: scope,
           scope_source: scopeSource,
-          statement_type: statementType,
+          statement_type: resolvedStatementType,
           document_id: contextMeta.documentId,
           source: contextMeta.filename,
           extraction_method: 'deterministic_table_parser',
@@ -1712,11 +1735,11 @@ const LLM_EXTRACTION_SCHEMA = {
 };
 
 const ALLOWED_LLM_METRIC_NAMES = new Set([
-  'operating_revenue',
-  'other_operating_revenue',
   'cost_of_sales',
   'deferred_revenue',
   'unbilled_revenue',
+  'other_operating_revenue',
+  'operating_revenue',
   'total_income',
   'revenue',
   'operating_expenses',
@@ -1725,8 +1748,8 @@ const ALLOWED_LLM_METRIC_NAMES = new Set([
   'other_expenses',
   'depreciation',
   'ebitda',
-  'ebit',
   'operating_profit',
+  'ebit',
   'gross_profit',
   'profit_before_exceptional_items',
   'profit_before_tax',
@@ -1735,11 +1758,9 @@ const ALLOWED_LLM_METRIC_NAMES = new Set([
   'interest_expenses',
   'total_assets',
   'non_current_assets',
-  'other_current_assets',
   'current_assets',
   'total_liabilities',
   'non_current_liabilities',
-  'other_current_liabilities',
   'current_liabilities',
   'shareholders_equity',
   'total_debt',
@@ -1748,6 +1769,7 @@ const ALLOWED_LLM_METRIC_NAMES = new Set([
   'cash_and_cash_equivalents',
   'cash_and_bank_balances',
   'closing_cash_balance',
+  'net_change_in_cash',
   'cash_generated_from_operations',
   'operating_cash_flow',
   'investing_cash_flow',
@@ -1820,9 +1842,6 @@ async function extractMetricsWithLLM(doc, documentId, { userId = null, skipLlmEx
               'Return strict JSON with exact shape: { "metrics": [ { "name": "<canonical>", "value": 1234.5, "original_value": "1,234.5", "currency": "INR", "unit": "crore", "period": "FY2025", "reporting_scope": "consolidated", "page": 1, "sheet": null, "source_text": "exact line from document" } ] }. ' +
               `Allowed canonical names: ${[...ALLOWED_LLM_METRIC_NAMES].join(', ')}. ` +
               'NEVER invent values, NEVER confuse Ind-AS/IFRS note numbers (e.g. "2.18", "Note 24") with financial values, ' +
-              'NEVER merge "cash generated from operations" (cash_generated_from_operations) with "net cash generated from operating activities" (operating_cash_flow), ' +
-              'NEVER merge "cash and bank balances" (cash_and_bank_balances) with "cash and cash equivalents" (cash_and_cash_equivalents), ' +
-              'NEVER map non-current or other current assets/liabilities to current_assets/current_liabilities, ' +
               'preserve exact sign (parentheses = negative), copy original_value verbatim, and include exact reporting_scope ("consolidated" or "standalone"), currency, unit (crore/lakh/million/billion/thousand/rupees/per share/%/ratio), period (e.g. FY2025, FY2024), page/sheet, and verbatim source_text.',
           },
           {
@@ -1911,36 +1930,33 @@ async function extractMetricsWithLLM(doc, documentId, { userId = null, skipLlmEx
   };
 }
 
-const METRIC_HOME_STATEMENT = {
-  operating_revenue: 'profit_and_loss',
-  other_operating_revenue: 'profit_and_loss',
+const METRIC_FAMILY_MAP = {
   cost_of_sales: 'profit_and_loss',
-  deferred_revenue: 'balance_sheet',
-  unbilled_revenue: 'balance_sheet',
-  total_income: 'profit_and_loss',
+  deferred_revenue: 'profit_and_loss',
+  unbilled_revenue: 'profit_and_loss',
+  other_operating_revenue: 'profit_and_loss',
+  operating_revenue: 'profit_and_loss',
   revenue: 'profit_and_loss',
-  ebitda: 'profit_and_loss',
-  ebit: 'profit_and_loss',
-  operating_profit: 'profit_and_loss',
-  gross_profit: 'profit_and_loss',
-  profit_before_exceptional_items: 'profit_and_loss',
-  profit_before_tax: 'profit_and_loss',
-  profit_after_tax: 'profit_and_loss',
-  net_profit: 'profit_and_loss',
-  interest_expenses: 'profit_and_loss',
+  total_income: 'profit_and_loss',
+  operating_expenses: 'profit_and_loss',
+  total_expenses: 'profit_and_loss',
   employee_expenses: 'profit_and_loss',
   depreciation: 'profit_and_loss',
   other_expenses: 'profit_and_loss',
-  operating_expenses: 'profit_and_loss',
-  total_expenses: 'profit_and_loss',
+  gross_profit: 'profit_and_loss',
+  ebitda: 'profit_and_loss',
+  operating_profit: 'profit_and_loss',
+  ebit: 'profit_and_loss',
+  profit_before_exceptional_items: 'profit_and_loss',
+  profit_before_tax: 'profit_and_loss',
+  profit_after_tax: 'profit_and_loss',
+  interest_expenses: 'profit_and_loss',
   eps: 'profit_and_loss',
   total_assets: 'balance_sheet',
   non_current_assets: 'balance_sheet',
-  other_current_assets: 'balance_sheet',
   current_assets: 'balance_sheet',
   total_liabilities: 'balance_sheet',
   non_current_liabilities: 'balance_sheet',
-  other_current_liabilities: 'balance_sheet',
   current_liabilities: 'balance_sheet',
   shareholders_equity: 'balance_sheet',
   total_debt: 'balance_sheet',
@@ -1948,113 +1964,207 @@ const METRIC_HOME_STATEMENT = {
   short_term_borrowings: 'balance_sheet',
   cash_and_cash_equivalents: 'balance_sheet',
   cash_and_bank_balances: 'balance_sheet',
-  cash_generated_from_operations: 'cash_flow_statement',
   operating_cash_flow: 'cash_flow_statement',
+  cash_generated_from_operations: 'cash_flow_statement',
   investing_cash_flow: 'cash_flow_statement',
   financing_cash_flow: 'cash_flow_statement',
+  free_cash_flow: 'cash_flow_statement',
   closing_cash_balance: 'cash_flow_statement',
+  net_change_in_cash: 'cash_flow_statement',
 };
 
-const EXACT_CANONICAL_LABELS = new Set([
-  'total assets',
-  'total current assets',
-  'total non-current assets',
-  'total liabilities',
-  'total current liabilities',
-  'total non-current liabilities',
-  'total equity',
-  "total shareholders' equity",
-  "shareholders' equity",
-  'revenue from operations',
-  'total revenue',
-  'total income',
-  'total expenses',
-  'profit before tax',
-  'profit after tax',
-  'net profit',
-  'cash and cash equivalents',
-  'cash and bank balances',
-  'cash generated from operations',
-  'net cash generated by operating activities',
-  'net cash generated from operating activities',
-  'net cash from operating activities',
-  'operating cash flow',
-  'total debt',
-  'total borrowings',
-]);
-
-const SCOPE_SOURCE_RANK = {
-  table_title: 4,
-  table_header: 4,
-  page_header: 3,
-  table_body: 3,
-  section_heading: 2,
-  inline_line: 2,
-  inherited_continuation: 2,
-  inherited_section: 2,
-  inherited: 1,
-  unknown: 0,
+const EXACT_HEADLINE_LABEL_RES = {
+  operating_revenue: /^(?:revenue from operations|operating revenue)$/i,
+  total_assets: /^total assets$/i,
+  non_current_assets: /^total non[-\s]+current assets$/i,
+  current_assets: /^total current assets$/i,
+  total_liabilities: /^total liabilities$/i,
+  non_current_liabilities: /^total non[-\s]+current liabilities$/i,
+  current_liabilities: /^total current liabilities$/i,
+  shareholders_equity: /^(?:total equity|total shareholders'? equity|shareholders'? equity)$/i,
+  profit_before_tax: /^profit\s*(?:\/?\s*loss\s*)?before tax(?:es)?$/i,
+  profit_after_tax: /^(?:profit\s*(?:\/?\s*loss\s*)?for the (?:year|period)|profit after tax|net profit)$/i,
+  cash_and_cash_equivalents: /^cash and cash equivalents$/i,
+  operating_cash_flow: /^net cash (?:generated (?:from|by)|from|used in) operating activities$/i,
+  cash_generated_from_operations: /^cash generated (?:from|by) operations$/i,
+  ebit: /^(?:ebit|profit\s*\/?\s*loss\s+before\s+(?:finance\s+costs?|interest)\s+and\s+tax(?:\s+expenses?)?)$/i,
+  operating_profit: /^operating profit$/i,
 };
 
-function computeCandidateAuthority(m) {
-  const name = canonicalizeMetricName(m?.name || '');
-  const home = METRIC_HOME_STATEMENT[name] || null;
-  const stmt = String(m?.statement_type || 'general').toLowerCase().trim();
-  let statementRank = 1;
-  if (home && stmt === home) {
-    statementRank = 3;
-  } else if (stmt === 'financial_highlights') {
-    statementRank = 2;
-  } else if (['notes_to_accounts', 'auditor_report', 'annual_report', 'quarterly_statement'].includes(stmt)) {
-    statementRank = 0;
-  } else if (home && PRIMARY_STATEMENT_SECTIONS.has(stmt) && stmt !== home) {
-    // Allow cross-statement disclosures only below the home primary statement (e.g. cash_and_cash_equivalents on Cash Flow vs Balance Sheet)
-    statementRank = 1;
-  }
-
-  const scope = String(m?.reporting_scope || 'unknown').toLowerCase();
-  const scopeSource = String(m?.scope_source || (scope === 'unknown' ? 'unknown' : 'page_header')).toLowerCase();
-  const scopeRank = scope === 'unknown' ? 0 : (SCOPE_SOURCE_RANK[scopeSource] ?? 1);
-
-  const rawLabel = String(m?.original_label || m?.row || '').toLowerCase().replace(/\s+/g, ' ').replace(/[:.;]+$/, '').trim();
-  let labelExactRank = 0;
-  if (EXACT_CANONICAL_LABELS.has(rawLabel)) {
-    labelExactRank = 2;
-  } else if (rawLabel && !/\b(?:other|segment|note|deferred|unbilled|restricted)\b/i.test(rawLabel)) {
-    labelExactRank = 1;
-  }
-
-  const completenessRank =
-    (m?.unit ? 0.1 : 0) +
-    (m?.currency ? 0.05 : 0) +
-    (m?.table_id ? 0.05 : 0) +
-    (m?.extraction_method === 'deterministic_table_parser' ? 0.05 : 0);
-
-  return {
-    statementRank,
-    scopeRank,
-    labelExactRank,
-    completenessRank: Math.round(completenessRank * 100) / 100,
-    confidence: Number(m?.extraction_confidence) || 0,
-  };
-}
-
-function compareCandidateAuthority(a, b) {
-  const aa = a?.authority || computeCandidateAuthority(a);
-  const bb = b?.authority || computeCandidateAuthority(b);
-  if (bb.statementRank !== aa.statementRank) return bb.statementRank - aa.statementRank;
-  if (bb.scopeRank !== aa.scopeRank) return bb.scopeRank - aa.scopeRank;
-  if (bb.labelExactRank !== aa.labelExactRank) return bb.labelExactRank - aa.labelExactRank;
-  if (bb.completenessRank !== aa.completenessRank) return bb.completenessRank - aa.completenessRank;
-  return bb.confidence - aa.confidence;
-}
-
-function comparableCandidateNumeric(m) {
+export function comparableCandidateNumeric(m) {
   if (!m) return null;
-  if (m.unit_normalized && Number.isFinite(Number(m.normalized_value))) return Number(m.normalized_value);
-  const norm = normalizeUnitValue(m.value, m.unit, false);
-  if (norm.unit_normalized && norm.normalized_value !== null) return norm.normalized_value;
+  if (m.unit_normalized && Number.isFinite(Number(m.normalized_value))) {
+    return Number(m.normalized_value);
+  }
+  const n = normalizeUnitValue(m.value, m.unit, false);
+  if (n.unit_normalized && n.normalized_value !== null) return n.normalized_value;
   return Number.isFinite(Number(m.value)) ? Number(m.value) : null;
+}
+
+export function computeCandidateAuthority(m) {
+  const name = canonicalizeMetricName(m?.name);
+  const stType = String(m?.statement_type || '').toLowerCase();
+  const expectedFamily = METRIC_FAMILY_MAP[name] || null;
+
+  let statementRank = 10;
+  if (stType === 'table_of_contents') statementRank = 0;
+  else if (stType === 'auditor_report') statementRank = 3;
+  else if (stType === 'notes_to_accounts') statementRank = 6;
+  else if (expectedFamily && stType === expectedFamily) statementRank = 40;
+  else if (['profit_and_loss', 'balance_sheet', 'cash_flow_statement'].includes(stType)) statementRank = 25;
+  else if (stType === 'quarterly_statement' || stType === 'financial_highlights') statementRank = 18;
+  else statementRank = 10;
+
+  let scopeRank = 0;
+  const scope = String(m?.reporting_scope || 'unknown').toLowerCase();
+  const scopeSrc = String(m?.scope_source || '').toLowerCase();
+  if (scope === 'standalone' || scope === 'consolidated') {
+    if (scopeSrc === 'column_header') scopeRank = 30;
+    else if (scopeSrc === 'statement_header') scopeRank = 26;
+    else if (scopeSrc === 'group_continuation_backfill' || scopeSrc === 'group_continuation_forward' || scopeSrc === 'statement_footer') scopeRank = 22;
+    else scopeRank = 18;
+  }
+
+  let labelExactRank = 6;
+  const rawLbl = String(m?.original_label || m?.row || '').trim();
+  const exactRe = EXACT_HEADLINE_LABEL_RES[name];
+  if (exactRe && exactRe.test(rawLbl)) labelExactRank = 20;
+  else if (/^total\s+/i.test(rawLbl)) labelExactRank = 15;
+  else if (rawLbl) labelExactRank = 12;
+
+  let completenessRank = 0;
+  if (m?.unit) completenessRank += 4;
+  if (m?.currency || RATIO_NAMES.has(name)) completenessRank += 4;
+  if (m?.canonical_period_id || (m?.period && m.period !== 'Unspecified period')) completenessRank += 4;
+  if (m?.table_id) completenessRank += 2;
+  if (!m?.unit_ambiguous) completenessRank += 4;
+  if (m?.extraction_method === 'deterministic_table_parser') completenessRank += 2;
+
+  const confidence = Number(m?.extraction_confidence) || 0;
+  const totalScore = statementRank * 100 + scopeRank * 10 + labelExactRank + completenessRank + confidence;
+  return { statementRank, scopeRank, labelExactRank, completenessRank, confidence, totalScore };
+}
+
+export function compareCandidateAuthority(a, b) {
+  const aa = computeCandidateAuthority(a);
+  const ab = computeCandidateAuthority(b);
+  if (ab.statementRank !== aa.statementRank) return ab.statementRank - aa.statementRank;
+  if (ab.scopeRank !== aa.scopeRank) return ab.scopeRank - aa.scopeRank;
+  if (ab.labelExactRank !== aa.labelExactRank) return ab.labelExactRank - aa.labelExactRank;
+  if (ab.completenessRank !== aa.completenessRank) return ab.completenessRank - aa.completenessRank;
+  return ab.confidence - aa.confidence;
+}
+
+// Defect #9: Derive total_liabilities ONLY when both non_current_liabilities and current_liabilities
+// exist for the exact same (period, reporting_scope, currency, unit), are non-conflicting and valid.
+export function deriveTotalLiabilities(metrics = [], documentId = '', filename = '') {
+  const list = Array.isArray(metrics) ? metrics : [];
+  const existingTotals = new Set();
+  const nonCurrentByKey = new Map();
+  const currentByKey = new Map();
+
+  const isEligible = (m) => {
+    if (!m || typeof m !== 'object') return false;
+    const scope = String(m.reporting_scope || 'unknown').toLowerCase();
+    if (scope !== 'standalone' && scope !== 'consolidated') return false;
+    if (m.has_duplicate_conflict || m.footnote_contaminated || m.unit_ambiguous) return false;
+    const st = String(m.validation_status || '').toLowerCase();
+    if (['rejected', 'review_required', 'needs_review', 'failed', 'error'].includes(st)) return false;
+    const val = Number(m.value);
+    if (!Number.isFinite(val) || val < 0) return false;
+    if (!m.currency || !m.unit) return false;
+    const periodId = m.canonical_period_id || canonicalizePeriodLabel(m.raw_period || m.period || '', m.source_text || '').canonicalId;
+    if (!periodId) return false;
+    return true;
+  };
+
+  for (const m of list) {
+    const name = canonicalizeMetricName(m.name);
+    const periodId = m.canonical_period_id || canonicalizePeriodLabel(m.raw_period || m.period || '', m.source_text || '').canonicalId;
+    const scope = String(m.reporting_scope || 'unknown').toLowerCase();
+    if (name === 'total_liabilities' && periodId && (scope === 'standalone' || scope === 'consolidated') && !m.has_duplicate_conflict) {
+      existingTotals.add(`${periodId}|${scope}`);
+    }
+    if (!isEligible(m)) continue;
+    const key = `${periodId}|${scope}|${String(m.currency).toUpperCase()}|${String(m.unit).toLowerCase()}`;
+    if (name === 'non_current_liabilities') {
+      if (!nonCurrentByKey.has(key) || compareCandidateAuthority(nonCurrentByKey.get(key), m) > 0) {
+        nonCurrentByKey.set(key, m);
+      }
+    } else if (name === 'current_liabilities') {
+      if (!currentByKey.has(key) || compareCandidateAuthority(currentByKey.get(key), m) > 0) {
+        currentByKey.set(key, m);
+      }
+    }
+  }
+
+  const derived = [];
+  for (const [key, nonCur] of nonCurrentByKey.entries()) {
+    const cur = currentByKey.get(key);
+    if (!cur) continue;
+    const [periodId, scope] = key.split('|');
+    if (existingTotals.has(`${periodId}|${scope}`)) continue;
+    const sumVal = round2(Number(nonCur.value) + Number(cur.value));
+    if (!Number.isFinite(sumVal) || sumVal < 0) continue;
+    const norm = normalizeUnitValue(sumVal, cur.unit, false);
+    const srcDocId = documentId || cur.document_id || nonCur.document_id || '';
+    const srcFile = filename || cur.source || nonCur.source || '';
+    const components = [nonCur, cur].map((c) => ({
+      name: canonicalizeMetricName(c.name),
+      value: Number(c.value),
+      original_value: c.original_value ?? String(c.value),
+      currency: c.currency,
+      unit: c.unit,
+      period: c.period,
+      canonical_period_id: periodId,
+      reporting_scope: scope,
+      page: c.page ?? null,
+      sheet: c.sheet ?? null,
+      table: c.table || null,
+      row: c.row || c.original_label || null,
+      source: c.source || srcFile,
+    }));
+    const rec = {
+      name: 'total_liabilities',
+      original_label: 'Derived: Total non-current liabilities + Total current liabilities',
+      value: sumVal,
+      original_value: String(sumVal),
+      currency: cur.currency,
+      unit: cur.unit,
+      normalized_value: norm.normalized_value,
+      normalization_factor: norm.normalization_factor,
+      unit_normalized: norm.unit_normalized,
+      unit_ambiguous: false,
+      raw_period: cur.raw_period || cur.period,
+      reporting_period: cur.period,
+      period: cur.period,
+      canonical_period_id: periodId,
+      reporting_scope: scope,
+      scope_source: cur.scope_source || nonCur.scope_source || 'derived_components',
+      statement_type: 'balance_sheet',
+      derived: true,
+      derivation_formula: 'non_current_liabilities + current_liabilities',
+      source_components: components,
+      document_id: srcDocId,
+      source: srcFile,
+      extraction_method: 'derived_balance_sheet_identity',
+      page: cur.page ?? nonCur.page ?? null,
+      sheet: cur.sheet ?? nonCur.sheet ?? null,
+      table: cur.table || nonCur.table || null,
+      table_id: cur.table_id || nonCur.table_id || null,
+      row: 'Derived: Total non-current liabilities + Total current liabilities',
+      column: cur.column || cur.period,
+      section_heading: cur.section_heading || nonCur.section_heading || 'Balance Sheet',
+      source_text: `Derived total_liabilities = non_current_liabilities (${nonCur.original_value ?? nonCur.value}${nonCur.page ? ` p.${nonCur.page}` : ''}) + current_liabilities (${cur.original_value ?? cur.value}${cur.page ? ` p.${cur.page}` : ''}) = ${sumVal} ${cur.currency} ${cur.unit} (${scope}, ${cur.period}).`,
+      extraction_confidence: Math.min(Number(nonCur.extraction_confidence) || 0.9, Number(cur.extraction_confidence) || 0.9),
+      validation_status: 'pending',
+      validation_notes: ['Derived from verified non_current_liabilities + current_liabilities in identical period, scope, currency, and unit.'],
+    };
+    rec.evidence = buildEvidenceObject(rec, srcFile, srcDocId);
+    rec.authority_score = computeCandidateAuthority(rec).totalScore;
+    derived.push(rec);
+  }
+  return derived;
 }
 
 async function runExtraction(doc, documentId, options = {}) {
@@ -2063,7 +2173,7 @@ async function runExtraction(doc, documentId, options = {}) {
   const docCurrency = detectCurrency(doc.content) || '';
   const docUnit = detectUnit(doc.content, 'revenue') || '';
   const detMetrics = [];
-  const parserRejected = [];
+  const rejectedCandidates = [];
 
   if (doc.sheets && doc.sheets.length) {
     for (const sheet of doc.sheets) {
@@ -2079,8 +2189,6 @@ async function runExtraction(doc, documentId, options = {}) {
       }
       const lines = sheet.rows.map((r) => r.join(' | '));
       const sheetTables = (doc.tables || []).filter((t) => t.sheet_name === sheet.sheet_name);
-      const sheetScope = sheet.reporting_scope || docScope;
-      const sheetScopeSource = sheet.reporting_scope ? 'page_header' : (docScope !== 'unknown' ? 'inherited' : 'unknown');
       detMetrics.push(
         ...extractMetricsFromLines(lines, {
           documentId,
@@ -2091,58 +2199,72 @@ async function runExtraction(doc, documentId, options = {}) {
           sectionType: sheet.section_type || 'general',
           headerPeriods: headerPeriods.length ? headerPeriods : docPeriods,
           docPeriods,
-          scope: sheetScope,
-          scopeSource: sheetScopeSource,
+          scope: sheet.reporting_scope || docScope,
+          scopeSource: sheet.reporting_scope ? 'statement_header' : 'unknown',
           currency: detectCurrency(lines.join('\n')) || docCurrency,
           unit: detectUnit(lines.join('\n'), 'revenue') || docUnit,
           pageTables: sheetTables,
-          rejectedOut: parserRejected,
+          rejectedCandidates,
         })
       );
     }
   } else if (doc.pages && doc.pages.length) {
-    let carriedScope = docScope;
-    let carriedSectionType = null;
+    let carriedScope = 'unknown';
+    let carriedScopeSource = 'unknown';
     let carriedCurrency = docCurrency;
     let carriedUnit = docUnit;
     let carriedPeriods = docPeriods;
+    let carriedSectionType = null;
+    const PRIMARY_STATEMENTS = new Set(['profit_and_loss', 'balance_sheet', 'cash_flow_statement']);
+    const RESET_SECTIONS = new Set(['table_of_contents', 'auditor_report', 'notes_to_accounts']);
+
     for (const page of doc.pages) {
       const pageText = String(page.text || '');
-      if (page.is_toc_page || isTableOfContentsOrIndexPage(pageText)) continue;
       const lines = pageText.split(/\r?\n/);
       const pageSectionType = page.section_type || 'general';
-      const isPrimaryStmt = PRIMARY_STATEMENT_SECTIONS.has(pageSectionType);
-      const isBoundarySection = ['auditor_report', 'notes_to_accounts', 'annual_report', 'quarterly_statement'].includes(pageSectionType);
+      const isResetSection = RESET_SECTIONS.has(pageSectionType);
+      const explicitScope = page.reporting_scope === 'standalone' || page.reporting_scope === 'consolidated'
+        ? page.reporting_scope
+        : null;
+      const isMultiScopePage = page.scope_source === 'multi_scope_header';
 
-      // Reset carried context on major section transitions so scope/periods never bleed across statements/notes
-      if (isBoundarySection) {
-        carriedScope = docScope;
-        carriedSectionType = pageSectionType;
-        carriedPeriods = docPeriods;
-      } else if (isPrimaryStmt && carriedSectionType && pageSectionType !== carriedSectionType) {
+      // Reset sticky carried context on major section transitions or opposing scope changes (P0 fix)
+      if (isResetSection || isMultiScopePage || (explicitScope && carriedScope !== 'unknown' && explicitScope !== carriedScope)) {
+        carriedScope = explicitScope || 'unknown';
+        carriedScopeSource = page.scope_source || (explicitScope ? 'statement_header' : 'unknown');
+        if (isResetSection) {
+          carriedPeriods = [];
+          carriedCurrency = docCurrency;
+          carriedUnit = docUnit;
+        }
+      } else if (PRIMARY_STATEMENTS.has(pageSectionType) && carriedSectionType && PRIMARY_STATEMENTS.has(carriedSectionType) && pageSectionType !== carriedSectionType && !explicitScope) {
+        // Switching statement type without an explicit header does NOT blindly inherit stale periods
         carriedPeriods = page.detected_periods?.length ? page.detected_periods : [];
-        carriedCurrency = detectCurrency(pageText) || docCurrency;
-        carriedUnit = detectUnit(pageText, 'revenue') || docUnit;
       }
 
-      if (page.reporting_scope && carriedScope && carriedScope !== 'unknown' && page.reporting_scope !== carriedScope) {
-        carriedPeriods = page.detected_periods?.length ? page.detected_periods : [];
-      }
-
-      const pageScope = page.reporting_scope || carriedScope || docScope;
-      const pageScopeSource = page.reporting_scope
-        ? (page.scope_source || 'page_header')
-        : (carriedScope && carriedScope !== 'unknown' ? 'inherited' : 'unknown');
+      const pageScope = isMultiScopePage
+        ? 'unknown'
+        : (explicitScope || (PRIMARY_STATEMENTS.has(pageSectionType) && pageSectionType === carriedSectionType ? carriedScope : 'unknown'));
+      const pageScopeSource = isMultiScopePage
+        ? 'multi_scope_header'
+        : (explicitScope ? (page.scope_source || 'statement_header') : (pageScope !== 'unknown' ? carriedScopeSource : 'unknown'));
       const pageCur = detectCurrency(pageText) || carriedCurrency || docCurrency;
       const pageUnit = detectUnit(pageText, 'revenue') || carriedUnit || docUnit;
-      const pagePeriods = page.detected_periods?.length ? page.detected_periods : carriedPeriods;
-      if (isPrimaryStmt) {
-        if (page.reporting_scope) carriedScope = page.reporting_scope;
-        carriedSectionType = pageSectionType;
+      const pagePeriods = page.detected_periods?.length ? page.detected_periods : (pageSectionType === carriedSectionType ? carriedPeriods : []);
+
+      if (PRIMARY_STATEMENTS.has(pageSectionType)) {
+        if (explicitScope && !isMultiScopePage) {
+          carriedScope = explicitScope;
+          carriedScopeSource = page.scope_source || 'statement_header';
+        }
         if (detectCurrency(pageText)) carriedCurrency = detectCurrency(pageText);
         if (detectUnit(pageText, 'revenue')) carriedUnit = detectUnit(pageText, 'revenue');
         if (page.detected_periods?.length >= 2) carriedPeriods = page.detected_periods;
+        carriedSectionType = pageSectionType;
+      } else if (isResetSection) {
+        carriedSectionType = null;
       }
+
       const pageTables = (doc.tables || []).filter((t) => t.page === page.page);
       detMetrics.push(
         ...extractMetricsFromLines(lines, {
@@ -2159,7 +2281,7 @@ async function runExtraction(doc, documentId, options = {}) {
           currency: pageCur,
           unit: pageUnit,
           pageTables,
-          rejectedOut: parserRejected,
+          rejectedCandidates,
         })
       );
     }
@@ -2175,10 +2297,10 @@ async function runExtraction(doc, documentId, options = {}) {
         headerPeriods: docPeriods,
         docPeriods,
         scope: docScope,
-        scopeSource: docScope !== 'unknown' ? 'page_header' : 'unknown',
+        scopeSource: docScope !== 'unknown' ? 'statement_header' : 'unknown',
         currency: docCurrency,
         unit: docUnit,
-        rejectedOut: parserRejected,
+        rejectedCandidates,
       })
     );
   }
@@ -2187,110 +2309,128 @@ async function runExtraction(doc, documentId, options = {}) {
   const llmResult = await extractMetricsWithLLM(doc, documentId, options);
   const allCandidates = [...detMetrics, ...(llmResult.metrics || [])].map((m) => ({
     ...m,
-    authority: computeCandidateAuthority(m),
+    authority_score: computeCandidateAuthority(m).totalScore,
   }));
 
-  // Authority-ranked deduplication preserving ALL extracted, superseded, rejected, and conflicting candidates.
-  // Never allows a high-confidence candidate to override reporting scope or financial statement authority.
-  const groups = new Map();
+  // Authority-ranked deduplication & explicit conflict propagation (P0 fix)
+  const bucketMap = new Map();
   for (const m of allCandidates) {
     const canonName = canonicalizeMetricName(m.name);
     const canonP = canonicalizePeriodLabel(m.raw_period || m.period || '', m.source_text || '');
     const key = `${canonName}|${canonP.canonicalId || m.period}|${m.reporting_scope}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(m);
+    if (!bucketMap.has(key)) bucketMap.set(key, []);
+    bucketMap.get(key).push(m);
   }
 
   const uniqueMap = new Map();
   const reviewMetrics = [];
-  const rejectedCandidates = [...parserRejected];
   const supersededCandidates = [];
-  const snapshotCandidate = (m, extra = {}) => ({
-    name: m.name,
-    original_metric_name: m.original_metric_name || m.name,
-    original_label: m.original_label || m.row || null,
-    value: m.value,
-    original_value: m.original_value ?? m.value,
-    currency: m.currency || '',
-    unit: m.unit || '',
-    period: m.period,
-    raw_period: m.raw_period || m.period,
-    reporting_scope: m.reporting_scope || 'unknown',
-    scope_source: m.scope_source || 'unknown',
-    statement_type: m.statement_type || 'general',
-    page: m.page ?? null,
-    sheet: m.sheet ?? null,
-    table_id: m.table_id || null,
-    table: m.table || null,
-    row: m.row || null,
-    column: m.column || null,
-    source_text: m.source_text || '',
-    extraction_method: m.extraction_method || 'unknown',
-    extraction_confidence: m.extraction_confidence ?? null,
-    authority: m.authority || computeCandidateAuthority(m),
-    ...extra,
-  });
 
-  for (const [key, list] of groups.entries()) {
-    const sorted = [...list].sort(compareCandidateAuthority);
+  for (const [key, candidates] of bucketMap.entries()) {
+    const sorted = [...candidates].sort(compareCandidateAuthority);
     const winner = { ...sorted[0] };
-    const topAuth = winner.authority;
-    const winnerNorm = comparableCandidateNumeric(winner);
-    const conflictingValues = [];
+    const winnerAuth = computeCandidateAuthority(winner);
+    const winnerNum = comparableCandidateNumeric(winner);
+    const superseded = [];
+    const equalAuthorityConflicts = [];
 
     for (let i = 1; i < sorted.length; i++) {
       const cand = sorted[i];
-      const candNorm = comparableCandidateNumeric(cand);
-      const isDiff =
-        winnerNorm !== null && candNorm !== null
-          ? Math.abs(winnerNorm - candNorm) > 1e-6
+      const candAuth = computeCandidateAuthority(cand);
+      const candNum = comparableCandidateNumeric(cand);
+      const materiallyDifferent =
+        winnerNum !== null && candNum !== null
+          ? Math.abs(winnerNum - candNum) > Math.max(1e-4, Math.abs(winnerNum) * 1e-6)
           : winner.value !== cand.value;
 
-      if (isDiff) {
-        const sameAuthorityTier =
-          cand.authority.statementRank === topAuth.statementRank &&
-          cand.authority.scopeRank === topAuth.scopeRank;
-        const reason = sameAuthorityTier
-          ? `Conflicting value found for ${cand.name} (${cand.period}, ${cand.reporting_scope}): ${winner.original_value} (${winner.extraction_method || 'parser'}, p.${winner.page ?? '?'}) vs ${cand.original_value} (${cand.extraction_method || 'parser'}, p.${cand.page ?? '?'})`
-          : `Superseded lower-authority candidate for ${cand.name} (${cand.period}, ${cand.reporting_scope}): ${cand.original_value} (stmt=${cand.statement_type}, scope_src=${cand.scope_source}) replaced by ${winner.original_value} (stmt=${winner.statement_type}, scope_src=${winner.scope_source})`;
-
-        const conflictEntry = snapshotCandidate(cand, {
-          validation_status: 'review_required',
-          conflict_tier: sameAuthorityTier ? 'same_authority_conflict' : 'lower_authority_superseded',
-          reason,
-          rejection_reason: reason,
-          superseded_by_value: winner.original_value ?? winner.value,
-          superseded_by_page: winner.page ?? null,
-          superseded_by_table_id: winner.table_id || null,
+      if (!materiallyDifferent) {
+        superseded.push({
+          ...cand,
+          disposition: 'superseded_duplicate',
+          reason: 'Duplicate equal-value candidate superseded by higher-authority source.',
         });
-        reviewMetrics.push(conflictEntry);
-        rejectedCandidates.push(conflictEntry);
-        if (sameAuthorityTier) {
-          conflictingValues.push(snapshotCandidate(cand, { rejection_reason: reason }));
-        }
+        continue;
+      }
+
+      const sameTopTier =
+        candAuth.statementRank === winnerAuth.statementRank &&
+        candAuth.scopeRank === winnerAuth.scopeRank;
+
+      if (sameTopTier) {
+        equalAuthorityConflicts.push(cand);
+        reviewMetrics.push({
+          ...cand,
+          validation_status: 'review_required',
+          reason: `Conflicting value found for ${cand.name} (${cand.period}, ${cand.reporting_scope}): ${winner.original_value} (p.${winner.page ?? '?'}, ${winner.extraction_method || 'parser'}) vs ${cand.original_value} (p.${cand.page ?? '?'}, ${cand.extraction_method || 'parser'})`,
+        });
       } else {
-        supersededCandidates.push(
-          snapshotCandidate(cand, {
-            rejection_reason: 'duplicate_identical_value',
-            superseded_by_page: winner.page ?? null,
-            superseded_by_table_id: winner.table_id || null,
-          })
-        );
+        superseded.push({
+          ...cand,
+          disposition: 'superseded_lower_authority',
+          reason: `Lower-authority candidate (stmt=${candAuth.statementRank}, scope=${candAuth.scopeRank}, lbl=${candAuth.labelExactRank}) superseded by higher-authority source (stmt=${winnerAuth.statementRank}, scope=${winnerAuth.scopeRank}, lbl=${winnerAuth.labelExactRank}).`,
+        });
+        rejectedCandidates.push({
+          name: cand.name,
+          value: cand.value,
+          original_value: cand.original_value,
+          period: cand.period,
+          reporting_scope: cand.reporting_scope,
+          page: cand.page ?? null,
+          sheet: cand.sheet ?? null,
+          statement_type: cand.statement_type || 'general',
+          source_text: cand.source_text || '',
+          reason: `Superseded by higher-authority statement candidate (${winner.original_value} @ p.${winner.page ?? '?'})`,
+        });
       }
     }
 
-    if (conflictingValues.length > 0) {
+    if (equalAuthorityConflicts.length > 0) {
       winner.has_duplicate_conflict = true;
       winner.validation_status = 'review_required';
-      winner.conflicting_values = [snapshotCandidate(winner), ...conflictingValues];
+      winner.conflicting_values = [
+        {
+          value: winner.original_value ?? winner.value,
+          currency: winner.currency || '',
+          unit: winner.unit || '',
+          page: winner.page ?? null,
+          sheet: winner.sheet ?? null,
+          source: winner.source || '',
+          statement_type: winner.statement_type || 'general',
+          extraction_method: winner.extraction_method || '',
+        },
+        ...equalAuthorityConflicts.map((c) => ({
+          value: c.original_value ?? c.value,
+          currency: c.currency || '',
+          unit: c.unit || '',
+          page: c.page ?? null,
+          sheet: c.sheet ?? null,
+          source: c.source || '',
+          statement_type: c.statement_type || 'general',
+          extraction_method: c.extraction_method || '',
+        })),
+      ];
       winner.validation_notes = [
         ...(winner.validation_notes || []),
-        `Multiple equal-authority candidates disagreed for ${winner.name} (${winner.period}, ${winner.reporting_scope}); flagged for review.`,
+        `Equal-authority conflicting values detected (${winner.conflicting_values.map((c) => c.value).join(' vs ')}). Marked review_required.`,
       ];
+    }
+
+    if (superseded.length > 0) {
+      winner.superseded_candidates = superseded.map((s) => ({
+        value: s.value,
+        original_value: s.original_value,
+        page: s.page ?? null,
+        statement_type: s.statement_type || 'general',
+        scope_source: s.scope_source || 'unknown',
+        disposition: s.disposition,
+        reason: s.reason,
+      }));
+      supersededCandidates.push(...superseded);
     }
 
     uniqueMap.set(key, winner);
   }
+
   const dedupedMetrics = [...uniqueMap.values()];
   const foundNamesBeforeRetry = new Set(dedupedMetrics.map((m) => m.name));
   const coreTargets = ['revenue', 'operating_revenue', 'net_profit', 'profit_after_tax', 'total_assets', 'total_liabilities', 'shareholders_equity', 'operating_cash_flow'];
@@ -2402,7 +2542,10 @@ async function runExtraction(doc, documentId, options = {}) {
     }
   }
 
-  const finalMetrics = [...uniqueMap.values()];
+  // Safely derive total_liabilities when Ind-AS Balance Sheets report non-current + current separately (Defect #9)
+  const mergedBeforeDerived = [...uniqueMap.values()];
+  const derivedTotalLiabilities = deriveTotalLiabilities(mergedBeforeDerived, documentId, doc.filename);
+  const finalMetrics = [...mergedBeforeDerived, ...derivedTotalLiabilities];
   const calculations = computeCalculations(finalMetrics);
   const foundNames = new Set(finalMetrics.map((m) => m.name));
   const missingMetrics = EXPECTED_CATEGORIES.filter((c) => !foundNames.has(c));
@@ -2417,15 +2560,12 @@ async function runExtraction(doc, documentId, options = {}) {
       .filter((p) => p.low_text_warning)
       .map((p) => ({ source: doc.filename, page: p.page, error: 'Low selectable text (< 40 characters); may be scanned image.' })),
     review_metrics: reviewMetrics,
-    all_candidates: allCandidates.map((m) => snapshotCandidate(m)),
+    all_candidates: allCandidates,
     rejected_candidates: rejectedCandidates,
     superseded_candidates: supersededCandidates,
     extraction_meta: {
       deterministic_candidates: detMetrics.length,
       llm_candidates: (llmResult.metrics || []).length,
-      all_candidates_count: allCandidates.length,
-      rejected_candidates_count: rejectedCandidates.length,
-      superseded_candidates_count: supersededCandidates.length,
       llm_extraction_status: llmResult.status,
       llm_provider_used: llmResult.provider,
       llm_model_used: llmResult.model,
@@ -2436,7 +2576,10 @@ async function runExtraction(doc, documentId, options = {}) {
       targeted_reextraction_recovered: targetedRecovered,
       targeted_reextraction_status: targetedStatus,
       merged_unique_metrics: finalMetrics.length,
+      derived_metrics_count: derivedTotalLiabilities.length,
       conflicts_detected: reviewMetrics.length,
+      rejected_candidates_count: rejectedCandidates.length,
+      superseded_candidates_count: supersededCandidates.length,
     },
   };
 }
@@ -2467,14 +2610,12 @@ function comparableValuePair(a, b) {
 function computeCalculations(metrics) {
   const byBucket = new Map();
   for (const m of metrics) {
-    if (m.has_duplicate_conflict || m.validation_status === 'review_required') continue;
+    const st = String(m.validation_status || '').toLowerCase();
+    if (m.has_duplicate_conflict || ['rejected', 'review_required', 'needs_review'].includes(st)) continue;
     const key = `${m.period}|${m.reporting_scope}`;
     if (!byBucket.has(key)) byBucket.set(key, {});
     const bucket = byBucket.get(key);
-    const existing = bucket[m.name];
-    if (!existing || compareCandidateAuthority(m, existing) < 0) {
-      bucket[m.name] = m;
-    }
+    if (!bucket[m.name] || compareCandidateAuthority(bucket[m.name], m) > 0) bucket[m.name] = m;
   }
 
   const calcs = [];
@@ -2555,50 +2696,6 @@ function computeCalculations(metrics) {
         sources: [ebit, bucket.interest_expenses],
       });
     }
-    if (!bucket.total_liabilities && bucket.non_current_liabilities && bucket.current_liabilities) {
-      const ncl = bucket.non_current_liabilities;
-      const cl = bucket.current_liabilities;
-      if ((pair = comparableValuePair(ncl, cl)) && Number.isFinite(pair[0]) && Number.isFinite(pair[1]) && pair[0] >= 0 && pair[1] >= 0) {
-        const sameExplicitUnit = Boolean(ncl.unit && cl.unit && ncl.unit === cl.unit);
-        const derivedVal = sameExplicitUnit
-          ? round2(Number(ncl.value) + Number(cl.value))
-          : round2(pair[0] + pair[1]);
-        const derivedUnit = sameExplicitUnit ? ncl.unit : 'base';
-        const unitNormalized = sameExplicitUnit ? Boolean(ncl.unit_normalized && cl.unit_normalized) : true;
-        const derivedBase = pair[0] + pair[1];
-        let accountingCheckPassed = null;
-        let accountingCheckDiff = null;
-        const aePair = comparableValuePair(bucket.total_assets, bucket.shareholders_equity);
-        if (aePair && Number.isFinite(aePair[0]) && Number.isFinite(aePair[1])) {
-          const expectedBase = aePair[0] - aePair[1];
-          const diffBase = derivedBase - expectedBase;
-          accountingCheckPassed = Math.abs(diffBase) <= Math.max(1, Math.abs(expectedBase) * 0.005);
-          const scaleFactor = sameExplicitUnit && ncl.normalization_factor ? Number(ncl.normalization_factor) : 1;
-          accountingCheckDiff = round2(scaleFactor > 0 ? diffBase / scaleFactor : diffBase);
-        }
-        calcs.push({
-          name: 'total_liabilities',
-          value: derivedVal,
-          period: ncl.period,
-          unit: derivedUnit,
-          currency: ncl.currency || cl.currency || '',
-          reporting_scope: ncl.reporting_scope,
-          scope_source: ncl.scope_source || 'inherited',
-          is_derived: true,
-          derivation_method: 'component_sum',
-          formula: 'non_current_liabilities + current_liabilities',
-          extraction_method: 'derived_from_validated',
-          unit_normalized: unitNormalized,
-          accounting_check_passed: accountingCheckPassed,
-          accounting_check_diff: accountingCheckDiff,
-          source_components: [
-            { name: 'non_current_liabilities', value: ncl.value, unit: ncl.unit, period: ncl.period, reporting_scope: ncl.reporting_scope, page: ncl.page ?? null, original_label: ncl.original_label || ncl.row || null },
-            { name: 'current_liabilities', value: cl.value, unit: cl.unit, period: cl.period, reporting_scope: cl.reporting_scope, page: cl.page ?? null, original_label: cl.original_label || cl.row || null },
-          ],
-          sources: [ncl, cl],
-        });
-      }
-    }
   }
   return calcs;
 }
@@ -2662,6 +2759,30 @@ function runValidation(doc, extraction, documentId = '') {
       }
     }
 
+    if (m.derived === true && Array.isArray(m.source_components) && m.source_components.length === 2) {
+      const [c1, c2] = m.source_components;
+      const expectedSum = round2(Number(c1.value) + Number(c2.value));
+      const samePeriod = c1.canonical_period_id === c2.canonical_period_id;
+      const sameScope = c1.reporting_scope === c2.reporting_scope && (c1.reporting_scope === 'standalone' || c1.reporting_scope === 'consolidated');
+      const sameUnit = String(c1.currency || '').toUpperCase() === String(c2.currency || '').toUpperCase() && String(c1.unit || '').toLowerCase() === String(c2.unit || '').toLowerCase();
+      if (!samePeriod || !sameScope || !sameUnit || Math.abs(expectedSum - Number(m.value)) > 1e-4) {
+        rejected.push({ ...m, evidence: evBase, verification_status: 'REJECTED', validation_status: 'rejected', validation_notes: ['Derived balance sheet identity failed component consistency check.'], reason: 'Derived total_liabilities components do not match or are incompatible.' });
+        continue;
+      }
+      notes.push(`Derived balance sheet identity verified: ${c1.name} (${c1.value}) + ${c2.name} (${c2.value}) = ${m.value}`);
+      const enrichedDerived = {
+        ...m,
+        document_id: docId || m.document_id || null,
+        validation_status: 'validated',
+        verification_status: 'VERIFIED',
+        validation_notes: notes,
+      };
+      enrichedDerived.evidence = buildEvidenceObject(enrichedDerived, doc.filename, docId);
+      enrichedDerived.schema_record = toStructuredFinancialRecord(enrichedDerived, doc.filename, docId);
+      validated.push(enrichedDerived);
+      continue;
+    }
+
     if (rawSnippet && sourceBody && !exactHit && !normalizedHit && !tableCellVerified) {
       if (m.extraction_method === 'llm_structured') {
         rejected.push({
@@ -2686,14 +2807,14 @@ function runValidation(doc, extraction, documentId = '') {
       notes.push(exactHit ? 'Original value verified verbatim' : 'Original value verified after whitespace/comma normalization');
     }
 
-    const status = m.extraction_confidence >= 0.65 && !m.unit_ambiguous && !m.has_duplicate_conflict ? 'validated' : 'review_required';
+    const status = !m.has_duplicate_conflict && m.extraction_confidence >= 0.65 && !m.unit_ambiguous ? 'validated' : 'review_required';
     const verificationStatus = resolveVerificationStatus({ validation_status: status });
     const enriched = {
       ...m,
       document_id: docId || m.document_id || null,
       validation_status: status,
       verification_status: verificationStatus,
-      validation_notes: [...(m.validation_notes || []), ...notes],
+      validation_notes: notes,
     };
     enriched.evidence = buildEvidenceObject(enriched, doc.filename, docId);
     enriched.schema_record = toStructuredFinancialRecord(enriched, doc.filename, docId);
