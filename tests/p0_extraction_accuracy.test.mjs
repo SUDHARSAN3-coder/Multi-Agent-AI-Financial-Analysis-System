@@ -7,6 +7,7 @@ import {
   deriveTotalLiabilities,
   computeCandidateAuthority,
   compareCandidateAuthority,
+  extractPeriods,
 } from '../server/documentProcessor.js';
 import {
   runNormalizationAgent,
@@ -647,3 +648,141 @@ test('Defect-9: deriveTotalLiabilities emits derived total_liabilities only on m
   ], 'doc-x', 'x.pdf');
   assert.equal(conflicted.length, 0, 'Conflicted component must block derivation');
 });
+
+// =========================================================================
+// PHASE A TARGETED REGRESSION TESTS
+// =========================================================================
+
+test('PhaseA-1: Basic EPS and Diluted EPS stay separate and exclude par value / share counts', async () => {
+  const pages = [[
+    'Consolidated Statement of Profit and Loss',
+    'All amounts in INR crore',
+    'Particulars | FY2025 | FY2024',
+    'Basic earnings per equity share | 62.75 | 58.10',
+    'Diluted earnings per equity share | 62.40 | 57.85',
+    'Weighted average number of equity shares for basic EPS | 4,150 | 4,140',
+    'Par value per equity share for EPS | 5 | 5',
+  ]];
+
+  const { out } = await runPipeline(pages, 'eps_basic_diluted.pdf', 'phasea-eps');
+  const metrics = out.extraction.metrics;
+
+  const basic25 = findMetrics(metrics, 'eps', (m) => isPeriod(m, 'FY2025'));
+  const diluted25 = findMetrics(metrics, 'diluted_eps', (m) => isPeriod(m, 'FY2025'));
+
+  assert.equal(basic25.length, 1);
+  assert.equal(basic25[0].value, 62.75);
+  assert.equal(basic25[0].unit, 'per share');
+  assert.equal(basic25[0].has_duplicate_conflict, undefined);
+
+  assert.equal(diluted25.length, 1);
+  assert.equal(diluted25[0].value, 62.4);
+  assert.equal(diluted25[0].unit, 'per share');
+  assert.equal(canonicalizeMetricName('diluted_eps'), 'diluted_eps');
+  assert.notEqual(canonicalizeMetricName('diluted_eps'), canonicalizeMetricName('eps'));
+});
+
+test('PhaseA-2: depreciation and interest_expenses exclude accumulated depreciation, interest income, and coverage lines', async () => {
+  const pages = [[
+    'Consolidated Statement of Profit and Loss',
+    'All amounts in INR crore',
+    'Particulars | FY2025 | FY2024',
+    'Depreciation and amortisation expense | 4,812 | 4,678',
+    'Accumulated depreciation | 18,900 | 16,400',
+    'Rate of depreciation | 12.5 | 12.5',
+    'Finance costs | 416 | 470',
+    'Interest income | 2,850 | 2,410',
+    'Interest received | 2,710 | 2,290',
+    'Interest coverage ratio | 94.2 | 82.1',
+  ]];
+
+  const { out } = await runPipeline(pages, 'dep_int_exclusions.pdf', 'phasea-dep-int');
+  const metrics = out.extraction.metrics;
+
+  const dep25 = findMetrics(metrics, 'depreciation', (m) => isPeriod(m, 'FY2025'));
+  assert.equal(dep25.length, 1);
+  assert.equal(dep25[0].value, 4812);
+
+  const int25 = findMetrics(metrics, 'interest_expenses', (m) => isPeriod(m, 'FY2025'));
+  assert.equal(int25.length, 1);
+  assert.equal(int25[0].value, 416);
+});
+
+test('PhaseA-3: deferred_revenue uses balance_sheet statement family and excludes deferred tax lines', async () => {
+  const bsCandidate = { name: 'deferred_revenue', statement_type: 'balance_sheet', reporting_scope: 'consolidated', scope_source: 'statement_header', extraction_confidence: 0.91, validation_status: 'validated' };
+  const pnlCandidate = { name: 'deferred_revenue', statement_type: 'profit_and_loss', reporting_scope: 'consolidated', scope_source: 'statement_header', extraction_confidence: 0.91, validation_status: 'validated' };
+  assert.ok(computeCandidateAuthority(bsCandidate).statementRank > computeCandidateAuthority(pnlCandidate).statementRank);
+
+  const pages = [[
+    'Consolidated Balance Sheet',
+    'All amounts in INR crore',
+    'Particulars | FY2025 | FY2024',
+    'Deferred revenue | 8,450 | 7,310',
+    'Deferred tax assets (deferred revenue timing) | 1,240 | 1,100',
+  ]];
+
+  const { out } = await runPipeline(pages, 'deferred_rev_bs.pdf', 'phasea-deferred-rev');
+  const def25 = findMetrics(out.extraction.metrics, 'deferred_revenue', (m) => isPeriod(m, 'FY2025'));
+  assert.equal(def25.length, 1);
+  assert.equal(def25[0].value, 8450);
+  assert.equal(def25[0].statement_type, 'balance_sheet');
+});
+
+test('PhaseA-4: investing_cash_flow and financing_cash_flow parse parenthetical (used in) negative outflows accurately', async () => {
+  const pages = [[
+    'Consolidated Statement of Cash Flows',
+    'All amounts in INR crore',
+    'Particulars | FY2025 | FY2024',
+    'Net cash (used in) / generated from investing activities | (3,240) | (5,110)',
+    'Net cash (used in) financing activities | (24,160) | (17,504)',
+  ]];
+
+  const { out } = await runPipeline(pages, 'cf_used_in.pdf', 'phasea-icf-fcf');
+  const metrics = out.extraction.metrics;
+
+  assert.equal(findMetrics(metrics, 'investing_cash_flow', (m) => isPeriod(m, 'FY2025'))[0]?.value, -3240);
+  assert.equal(findMetrics(metrics, 'investing_cash_flow', (m) => isPeriod(m, 'FY2024'))[0]?.value, -5110);
+  assert.equal(findMetrics(metrics, 'financing_cash_flow', (m) => isPeriod(m, 'FY2025'))[0]?.value, -24160);
+  assert.equal(findMetrics(metrics, 'financing_cash_flow', (m) => isPeriod(m, 'FY2024'))[0]?.value, -17504);
+});
+
+test('PhaseA-5: BRSR sustainability section is isolated and turnover intensity rows never collide with revenue', async () => {
+  const pages = [
+    [
+      'Business Responsibility and Sustainability Report',
+      'Section A: General Disclosures',
+      'Principle 6: Energy intensity per rupee of turnover | 0.0000119 | 0.0000130',
+      'Revenue from operations | 1,234 | 1,100',
+      'Water withdrawal intensity per crore of turnover adjusted for PPP | 4.2 | 3.9',
+    ],
+    [
+      'Consolidated Statement of Profit and Loss',
+      'All amounts in INR crore',
+      'Particulars | FY2025 | FY2024',
+      'Revenue from operations | 1,62,990 | 1,53,670',
+      'Energy intensity per rupee of turnover | 0.0000119 | 0.0000130',
+    ],
+  ];
+
+  const { parsed, out } = await runPipeline(pages, 'brsr_isolation.pdf', 'phasea-brsr');
+  assert.equal(parsed.pages[0]?.section_type, 'brsr_report');
+  const revVals = findMetrics(out.extraction.metrics, 'operating_revenue').map((m) => m.value);
+  assert.equal(revVals.includes(1234), false, 'BRSR page row must never enter operating_revenue');
+  assert.equal(revVals.includes(0.0000119), false, 'Intensity row must never enter operating_revenue');
+  assert.equal(findMetrics(out.extraction.metrics, 'operating_revenue', (m) => isPeriod(m, 'FY2025'))[0]?.value, 162990);
+  assert.ok(
+    out.extraction.rejected_candidates.some((c) => /BRSR/i.test(String(c.reason || ''))),
+    'BRSR skipped rows should be logged in rejected_candidates'
+  );
+});
+
+test('PhaseA-6: fiscal-year parsing extracts FY formats and explicit dates while ignoring monetary values', () => {
+  const periods = extractPeriods('FY2024-25 comparative FY2025 and March 31, 2025 (31st March 2024) | Revenue | 2025 crore | 2024 |');
+  assert.equal(periods.some((p) => /FY\s*2024-25/i.test(p)), true);
+  assert.equal(periods.some((p) => /FY\s*2025/i.test(p)), true);
+  assert.equal(periods.some((p) => /March 31, 2025/i.test(p)), true);
+  assert.equal(periods.some((p) => /31st March 2024/i.test(p)), true);
+  const monetaryOnly = extractPeriods('Total assets | 2025 | 2024 | 2025 crore');
+  assert.deepEqual(monetaryOnly, [], 'Bare 4-digit monetary figures inside metric rows must not become periods');
+});
+

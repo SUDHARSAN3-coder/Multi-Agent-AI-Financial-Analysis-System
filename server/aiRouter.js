@@ -35,29 +35,88 @@ function ensureHealth(provider) {
   return providerHealthMap.get(provider);
 }
 
+const SECRET_PATTERNS = [
+  /\bAIza[0-9A-Za-z_-]{10,}\b/g,
+  /\bgsk_[0-9A-Za-z_-]{8,}\b/g,
+  /\bsk-[0-9A-Za-z_-]{8,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  /([?&]?(?:api[_-]?key|access[_-]?token|auth[_-]?token|x-goog-api-key|token|secret|password))=([^\s&"'`,;}]+)/gi,
+  /("?(?:api[_-]?key|authorization|token|secret)"?\s*:\s*"?)([^"\s,}]+)/gi,
+];
+
+export function redactSecrets(input) {
+  let out = String(input || '');
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, (match, g1) => {
+      if (/^Bearer\s+/i.test(match)) return 'Bearer [REDACTED]';
+      if (typeof g1 === 'string' && (match.includes('=') || match.includes(':'))) {
+        return match.includes('=') ? `${g1}=[REDACTED]` : `${g1}[REDACTED]`;
+      }
+      return '[REDACTED]';
+    });
+  }
+  return out;
+}
+
+export function sanitizeProviderErrorMessage(err, cls = null) {
+  const resolved = cls || classifyProviderError(err);
+  const statusTag = resolved.status ? ` (HTTP ${resolved.status})` : '';
+  switch (resolved.type) {
+    case 'timeout':
+      return `Provider request timed out${statusTag}.`;
+    case 'permanent_auth':
+      return `Provider authentication failed${statusTag}.`;
+    case 'model_not_found':
+      return `Provider model or endpoint unavailable${statusTag}.`;
+    case 'invalid_request':
+      return `Provider rejected the request${statusTag}.`;
+    case 'rate_limited':
+      return `Provider rate limit exceeded${statusTag}.`;
+    case 'empty_response':
+      return 'Provider returned an empty response.';
+    case 'transient_server':
+      return `Provider temporarily unavailable${statusTag}.`;
+    case 'network':
+      return 'Provider network error.';
+    default:
+      return `Provider request failed${statusTag}.`;
+  }
+}
+
 export function classifyProviderError(err) {
-  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status) || null;
+  const rawStatus = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
+  const status = Number.isInteger(rawStatus) && rawStatus >= 100 ? rawStatus : null;
   const msg = String(err?.message || '');
-  if (err?.name === 'AbortError' || /timeout|timed out|aborted/i.test(msg)) {
+  if (
+    err?.name === 'AbortError' ||
+    status === 408 ||
+    ((status === null || status >= 500) && /timeout|timed out|aborted/i.test(msg))
+  ) {
     return { type: 'timeout', status: status || 504, retryable: true, triggerCooldown: false };
   }
   if (status === 401 || status === 403 || /\b(401|403|invalid api key|unauthorized|forbidden)\b/i.test(msg)) {
     return { type: 'permanent_auth', status: status || 401, retryable: false, triggerCooldown: true };
   }
-  if (status === 400 || status === 404 || status === 422) {
+  if (
+    status === 404 ||
+    (status === null && (/\b404\b/i.test(msg) || /model\b.*not[\s_-]?found/i.test(msg)))
+  ) {
+    return { type: 'model_not_found', status: 404, retryable: false, triggerCooldown: true };
+  }
+  if (status === 400 || status === 422) {
     return { type: 'invalid_request', status, retryable: false, triggerCooldown: false };
   }
   if (status === 429 || /\b429\b|rate.?limit|quota/i.test(msg)) {
     return { type: 'rate_limited', status: 429, retryable: false, triggerCooldown: true };
   }
-  if (status !== null && status >= 500 && status <= 504) {
+  if (/empty response/i.test(msg)) {
+    return { type: 'empty_response', status: 502, retryable: true, triggerCooldown: false };
+  }
+  if (status !== null && status >= 500 && status <= 599) {
     return { type: 'transient_server', status, retryable: true, triggerCooldown: false };
   }
   if (/econnreset|enotfound|fetch failed|network/i.test(msg)) {
     return { type: 'network', status: status || 503, retryable: true, triggerCooldown: false };
-  }
-  if (/empty response/i.test(msg)) {
-    return { type: 'empty_response', status: 502, retryable: true, triggerCooldown: false };
   }
   return { type: 'unknown', status, retryable: false, triggerCooldown: false };
 }
@@ -347,8 +406,7 @@ export async function complete(
 
   const ordered = getProviderOrder();
   const route = ordered.filter((p) => {
-    if (providerInvoker) return true;
-    if (!getProviderKey(p)) return false;
+    if (!providerInvoker && !getProviderKey(p)) return false;
     return now >= (cooldownUntil.get(p) || 0);
   });
 
@@ -358,7 +416,7 @@ export async function complete(
       attempts: ordered.map((p) => ({
         provider: p,
         skipped: true,
-        reason: getProviderKey(p) ? 'cooling_down' : 'unconfigured',
+        reason: providerInvoker || getProviderKey(p) ? 'cooling_down' : 'unconfigured',
       })),
       classification: 'no_provider_available',
     });
@@ -366,7 +424,7 @@ export async function complete(
 
   const maxRetries = getMaxRetriesPerProvider();
   const attempts = [];
-  let lastError = null;
+  let lastSafeErrorMessage = null;
   let lastClassification = 'all_providers_failed';
 
   for (let pIdx = 0; pIdx < route.length; pIdx++) {
@@ -474,20 +532,24 @@ export async function complete(
         }
         return payload;
       } catch (err) {
-        lastError = err;
         const latencyMs = Math.max(0, Date.now() - attemptStart);
         const cls = classifyProviderError(err);
+        const safeErrorMessage = sanitizeProviderErrorMessage(err, cls);
+        lastSafeErrorMessage = safeErrorMessage;
         lastClassification = cls.type;
 
         health.failures += 1;
         health.consecutiveFailures += 1;
         health.lastLatencyMs = latencyMs;
-        health.lastError = String(err?.message || 'Provider error').slice(0, 200);
+        health.lastError = safeErrorMessage;
         health.lastErrorType = cls.type;
         health.lastFailureAt = new Date().toISOString();
 
         if (cls.triggerCooldown) {
-          const cdMs = cls.type === 'permanent_auth' ? Math.max(getCooldownMs(), 5 * 60 * 1000) : getCooldownMs();
+          const cdMs =
+            cls.type === 'permanent_auth' || cls.type === 'model_not_found'
+              ? Math.max(getCooldownMs(), 5 * 60 * 1000)
+              : getCooldownMs();
           cooldownUntil.set(provider, Date.now() + cdMs);
         }
 
@@ -499,7 +561,7 @@ export async function complete(
           latency_ms: latencyMs,
           error_type: cls.type,
           status: cls.status,
-          error: String(err?.message || 'Provider error').slice(0, 160),
+          error: safeErrorMessage,
         });
 
         await recordProviderCallEvent({
@@ -529,7 +591,7 @@ export async function complete(
     }
   }
 
-  throw new AIRoutingError(lastError?.message || 'All configured AI providers failed.', {
+  throw new AIRoutingError(lastSafeErrorMessage || 'All configured AI providers failed.', {
     attempts,
     classification: lastClassification,
   });

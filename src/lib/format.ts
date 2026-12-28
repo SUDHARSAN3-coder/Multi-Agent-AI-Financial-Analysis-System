@@ -92,13 +92,28 @@ export function humanizeMetricName(name: string | undefined | null): string {
   if (!raw) return 'Metric';
   const overrides: Record<string, string> = {
     eps: 'EPS',
+    diluted_eps: 'Diluted EPS',
     ebit: 'EBIT',
     ebitda: 'EBITDA',
     roe: 'Return on Equity (ROE)',
     roa: 'Return on Assets (ROA)',
     roce: 'Return on Capital Employed (ROCE)',
+    operating_revenue: 'Operating Revenue',
+    other_operating_revenue: 'Other Operating Revenue',
+    unbilled_revenue: 'Unbilled Revenue',
+    deferred_revenue: 'Deferred Revenue',
+    cost_of_sales: 'Cost of Sales',
+    profit_before_exceptional_items: 'Profit Before Exceptional Items',
+    non_current_assets: 'Non-Current Assets',
+    non_current_liabilities: 'Non-Current Liabilities',
+    long_term_borrowings: 'Long-Term Borrowings',
+    short_term_borrowings: 'Short-Term Borrowings',
     cash_and_equivalents: 'Cash & Equivalents',
     cash_and_cash_equivalents: 'Cash & Equivalents',
+    cash_and_bank_balances: 'Cash & Bank Balances',
+    cash_generated_from_operations: 'Cash Generated from Operations',
+    closing_cash_balance: 'Closing Cash Balance',
+    net_change_in_cash: 'Net Change in Cash',
     shareholders_equity: "Shareholders' Equity",
     operating_cash_flow: 'Operating Cash Flow',
     investing_cash_flow: 'Investing Cash Flow',
@@ -246,11 +261,96 @@ export function formatRiskClassificationLabel(code: 'CONFIRMED_RISK' | 'AMBIGUOU
   return 'Confirmed Risk';
 }
 
+export const REVENUE_PRIORITY = ['operating_revenue', 'revenue', 'total_revenue'] as const;
+export const NET_PROFIT_PRIORITY = ['net_profit', 'profit_after_tax'] as const;
+
+export function selectMetricByPriority(
+  metrics: FinancialMetric[],
+  priorityKeys: readonly string[],
+): FinancialMetric | null {
+  for (const key of priorityKeys) {
+    const target = key.toLowerCase();
+    const match = metrics.find((m) => String(m.name || '').toLowerCase() === target);
+    if (match) return match;
+  }
+  return null;
+}
+
+export function selectPreferredRevenueMetric(metrics: FinancialMetric[]): FinancialMetric | null {
+  return selectMetricByPriority(metrics, REVENUE_PRIORITY);
+}
+
+export interface HeadlineKpiSpec {
+  key: string;
+  altKeys?: readonly string[];
+  label: string;
+  unavailableLabel?: string;
+}
+
+export function resolveHeadlineKpi(
+  spec: HeadlineKpiSpec,
+  byName: Record<string, FinancialMetric>,
+): { label: string; metric: FinancialMetric | null; unavailableText: string } {
+  const keys = spec.key === 'ebitda' ? ['ebitda'] : [spec.key, ...(spec.altKeys || [])];
+  for (const k of keys) {
+    const found = byName[k.toLowerCase()];
+    if (found) {
+      return {
+        label: spec.label,
+        metric: found,
+        unavailableText: spec.unavailableLabel || UNAVAILABLE_LABEL,
+      };
+    }
+  }
+  return {
+    label: spec.label,
+    metric: null,
+    unavailableText: spec.unavailableLabel || (spec.key === 'ebitda' ? 'EBITDA unavailable' : UNAVAILABLE_LABEL),
+  };
+}
+
+export interface OverviewTrendPoint {
+  period: string;
+  Revenue: number | null;
+  'Net Profit': number | null;
+  unit: string;
+  currency: string;
+}
+
+export function buildOverviewTrendData(scopedMetrics: FinancialMetric[]): OverviewTrendPoint[] {
+  const periods = [...new Set(scopedMetrics.map((m) => String(m.period || m.reporting_period || '').trim()).filter(Boolean))].sort(
+    (a, b) => periodSortKey(a) - periodSortKey(b),
+  );
+  return periods
+    .map((period) => {
+      const pRows = scopedMetrics.filter((m) => String(m.period || m.reporting_period || '').trim() === period);
+      const rev = selectPreferredRevenueMetric(pRows);
+      const pat = selectMetricByPriority(pRows, NET_PROFIT_PRIORITY);
+      const revVal = parseNumericValue(rev?.original_value ?? rev?.value);
+      const patVal = parseNumericValue(pat?.original_value ?? pat?.value);
+      if (revVal === null && patVal === null) return null;
+      return {
+        period,
+        Revenue: revVal,
+        'Net Profit': patVal,
+        unit: rev?.unit || pat?.unit || '',
+        currency: rev?.currency || pat?.currency || '',
+      };
+    })
+    .filter(Boolean) as OverviewTrendPoint[];
+}
+
 const CANONICAL_ALIAS_GROUP: Record<string, string> = {
   operating_revenue: 'revenue',
   total_revenue: 'revenue',
   profit_after_tax: 'net_profit',
   cash_and_cash_equivalents: 'cash_and_equivalents',
+};
+
+const CANONICAL_GROUP_PRIORITY: Record<string, readonly string[]> = {
+  revenue: REVENUE_PRIORITY,
+  net_profit: NET_PROFIT_PRIORITY,
+  cash_and_equivalents: ['cash_and_equivalents', 'cash_and_cash_equivalents'],
 };
 
 export function dedupeDisplayMetrics(metrics: FinancialMetric[]): FinancialMetric[] {
@@ -262,9 +362,17 @@ export function dedupeDisplayMetrics(metrics: FinancialMetric[]): FinancialMetri
     const val = parseNumericValue(m.original_value ?? m.value);
     const key = `${canonical}|${String(m.period || m.reporting_period || '').trim().toLowerCase()}|${String(m.reporting_scope || '').toLowerCase()}|${String(m.currency || '').toUpperCase()}|${String(m.unit || '').toLowerCase()}|${val}`;
     if (seen.has(key)) {
-      // Prefer canonical short key (e.g., net_profit over profit_after_tax)
-      if (rawName === canonical) {
-        out[seen.get(key)!] = m;
+      const idx = seen.get(key)!;
+      const existingName = String(out[idx].name || '').toLowerCase();
+      const prio = CANONICAL_GROUP_PRIORITY[canonical];
+      if (prio) {
+        const curRank = prio.indexOf(existingName);
+        const newRank = prio.indexOf(rawName);
+        if (newRank !== -1 && (curRank === -1 || newRank < curRank)) {
+          out[idx] = m;
+        }
+      } else if (rawName === canonical) {
+        out[idx] = m;
       }
       continue;
     }

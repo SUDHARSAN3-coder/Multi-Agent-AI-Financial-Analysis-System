@@ -89,7 +89,9 @@ function scrubSecret(message, secret) {
   if (secret && secret.length >= 4) {
     out = out.split(secret).join('[REDACTED]');
   }
-  return out.replace(/(AIza[0-9A-Za-z\-_]{12,}|gsk_[0-9A-Za-z\-_]{12,}|sk-(?:or-)?[0-9A-Za-z\-_]{12,})/g, '[REDACTED]');
+  return out
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(AIza[0-9A-Za-z\-_]{10,}|gsk_[0-9A-Za-z\-_]{8,}|sk-(?:or-)?[0-9A-Za-z\-_]{8,})/g, '[REDACTED]');
 }
 
 function buildInternalHeaders(apiKey, extraHeaders = {}) {
@@ -158,9 +160,50 @@ export async function requestPython(path, options = {}) {
 
   const apiKey = cfg._getApiKey();
   const method = (options.method || 'GET').toUpperCase();
-  const url = `${cfg.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
-  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : cfg.timeoutMs;
-  const maxRetries = Number.isFinite(options.maxRetries) ? options.maxRetries : cfg.maxRetries;
+  const safePath = String(path || '/').trim();
+  let url = '';
+  if (!safePath.startsWith('/') || safePath.startsWith('//') || safePath.includes('\\') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(safePath)) {
+    return {
+      ok: false,
+      skipped: true,
+      status: null,
+      error: 'Blocked Python backend request path escaping allowlisted origin.',
+      errorType: 'invalid_config',
+      latencyMs: 0,
+      attempts: 0,
+    };
+  }
+  try {
+    const resolved = new URL(safePath, cfg.baseUrl);
+    if (resolved.origin !== cfg.baseUrl) {
+      return {
+        ok: false,
+        skipped: true,
+        status: null,
+        error: 'Blocked Python backend request path escaping allowlisted origin.',
+        errorType: 'invalid_config',
+        latencyMs: 0,
+        attempts: 0,
+      };
+    }
+    url = resolved.toString();
+  } catch {
+    return {
+      ok: false,
+      skipped: true,
+      status: null,
+      error: 'Invalid Python backend request path.',
+      errorType: 'invalid_config',
+      latencyMs: 0,
+      attempts: 0,
+    };
+  }
+  const timeoutMs = Number.isFinite(options.timeoutMs)
+    ? Math.max(10, Math.min(120000, Math.floor(options.timeoutMs)))
+    : cfg.timeoutMs;
+  const maxRetries = Number.isFinite(options.maxRetries)
+    ? Math.max(0, Math.min(4, Math.floor(options.maxRetries)))
+    : cfg.maxRetries;
   const headers = buildInternalHeaders(apiKey, options.headers || {});
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 
@@ -183,7 +226,6 @@ export async function requestPython(path, options = {}) {
         body: options.body,
         signal: controller.signal,
       });
-      clearTimeout(timer);
       const latencyMs = Date.now() - attemptStart;
       lastStatus = resp.status;
 
@@ -263,7 +305,6 @@ export async function requestPython(path, options = {}) {
         : Math.min(250 * (2 ** attempt), 2000);
       await sleep(delayMs);
     } catch (err) {
-      clearTimeout(timer);
       const isTimeout = err?.name === 'AbortError';
       lastErrorType = isTimeout ? 'timeout' : 'network_error';
       lastError = isTimeout
@@ -287,6 +328,8 @@ export async function requestPython(path, options = {}) {
         };
       }
       await sleep(Math.min(250 * (2 ** attempt), 1500));
+    } finally {
+      clearTimeout(timer);
     }
   }
 

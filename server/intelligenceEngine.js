@@ -452,9 +452,94 @@ const PLAUSIBILITY_RULES = {
   cash_conversion_ratio: { min: -20, max: 20, label: 'Cash conversion outside [-20x, 20x]' },
 };
 
-function detectRatioAnomaly(name, value, inputs = []) {
+// Documented rationale behind current-ratio anomaly tiers (avoiding arbitrary silent cutoffs).
+// Typical operating businesses operate around ~1.0x–3.0x. Cash-rich, debt-free, IP/software, or
+// pre-revenue biotech companies can legitimately hold 10x–20x+ liquidity, so high values are NEVER
+// discarded or rejected. Only impossible signs, extreme outliers (>50x), or elevated ratios (>10x)
+// accompanied by corroborating extraction-risk signals are flagged NEEDS_REVIEW.
+export const PLAUSIBILITY_RULE_RATIONALE = {
+  current_ratio: {
+    typical_operating_range: '1.0x–3.0x',
+    min_valid: 0,
+    elevated_watch_threshold: 10,
+    extreme_review_threshold: 50,
+    min_cl_share_of_total_assets: 0.03,
+    min_cl_share_of_revenue: 0.02,
+    min_input_confidence: 0.85,
+    rationale:
+      'Current assets and current liabilities are non-negative balance-sheet totals, so <0x is impossible. Ratios >50x are rare outside shell or minimal-payable holding entities and strongly correlate with partial-row, footnote, or scale-mismatched denominators. Ratios in (10x, 50x] are retained as valid for clean, high-confidence liquidity-rich companies, and flagged NEEDS_REVIEW only when corroborated by a disproportionately small current_liabilities denominator (<3% of total_assets or <2% of revenue), unit ambiguity, or extraction confidence below 0.85.',
+  },
+};
+
+export function detectRatioAnomaly(name, value, inputs = [], context = {}) {
   const rule = PLAUSIBILITY_RULES[name];
   const reasons = [];
+
+  if (name === 'current_ratio') {
+    const crRule = PLAUSIBILITY_RULE_RATIONALE.current_ratio;
+    const ca = inputs[0];
+    const cl = inputs[1];
+    if (value < crRule.min_valid) {
+      reasons.push(
+        `Current ratio cannot be negative (computed ${value}x). Balance-sheet current assets and current liabilities are normally non-negative; original values and source provenance are preserved for manual verification.`
+      );
+      return reasons;
+    }
+    if (value > crRule.extreme_review_threshold) {
+      reasons.push(
+        `Current ratio (${value}x) exceeds the ${crRule.extreme_review_threshold}x extreme-review threshold (typical operating range ${crRule.typical_operating_range}). Values this high are uncommon outside minimal-payable holding entities and frequently indicate a mis-mapped footnote, truncated row, or unit-scale mismatch in current_liabilities. The computed value and original extracted inputs are preserved and NOT rejected — verify numerator and denominator against source pages.`
+      );
+      return reasons;
+    }
+    if (value > crRule.elevated_watch_threshold) {
+      const caVal = ca ? comparableNumeric(ca) : null;
+      const clVal = cl ? comparableNumeric(cl) : null;
+      const riskSignals = [];
+      const totalAssets = context.totalAssets || null;
+      if (totalAssets && Number.isFinite(clVal) && clVal > 0 && unitsAreCompatible(cl, totalAssets)) {
+        const taVal = comparableNumeric(totalAssets);
+        if (Number.isFinite(taVal) && taVal > 0) {
+          const share = clVal / taVal;
+          if (share < crRule.min_cl_share_of_total_assets) {
+            riskSignals.push(
+              `current_liabilities is only ${round2(share * 100)}% of total_assets (${cl.original_value ?? cl.value} ${cl.unit || ''} vs ${totalAssets.original_value ?? totalAssets.value} ${totalAssets.unit || ''}), below the ${round2(crRule.min_cl_share_of_total_assets * 100)}% denominator sanity threshold`
+            );
+          }
+        }
+      }
+      const revenue = context.revenue || null;
+      if (revenue && Number.isFinite(clVal) && clVal > 0 && unitsAreCompatible(cl, revenue)) {
+        const revVal = comparableNumeric(revenue);
+        if (Number.isFinite(revVal) && revVal > 0) {
+          const share = clVal / revVal;
+          if (share < crRule.min_cl_share_of_revenue) {
+            riskSignals.push(
+              `current_liabilities is only ${round2(share * 100)}% of revenue (${cl.original_value ?? cl.value} ${cl.unit || ''} vs ${revenue.original_value ?? revenue.value} ${revenue.unit || ''}), below the ${round2(crRule.min_cl_share_of_revenue * 100)}% denominator sanity threshold`
+            );
+          }
+        }
+      }
+      for (const inp of [ca, cl].filter(Boolean)) {
+        if (inp.unit_ambiguous) {
+          riskSignals.push(`${inp.name} has an ambiguous or unverified unit scale`);
+        }
+        const conf = Number(inp.extraction_confidence);
+        if (Number.isFinite(conf) && conf > 0 && conf < crRule.min_input_confidence) {
+          riskSignals.push(`${inp.name} has low extraction confidence (${Math.round(conf * 100)}% < ${Math.round(crRule.min_input_confidence * 100)}%)`);
+        }
+      }
+      if (Number.isFinite(caVal) && Number.isFinite(clVal) && ca && cl && !unitsAreCompatible(ca, cl)) {
+        riskSignals.push(`unit or currency mismatch between ${ca.name} and ${cl.name}`);
+      }
+      if (riskSignals.length > 0) {
+        reasons.push(
+          `Elevated current ratio (${value}x, typical range ${crRule.typical_operating_range}) flagged NEEDS_REVIEW due to corroborating extraction risk: ${riskSignals.join('; ')}. Original values and source provenance are preserved — confirm current_liabilities is the full balance-sheet total rather than a sub-line or footnote.`
+        );
+      }
+    }
+    return reasons;
+  }
+
   if (rule && (value < rule.min || value > rule.max)) {
     reasons.push(`${rule.label} (computed ${value}). Verify numerator, denominator, unit scale, reporting scope, period, and source page evidence.`);
   }
@@ -769,9 +854,16 @@ export function runFinancialAnalysisAgent(input, options = {}) {
         return vals.length ? vals.reduce((s, v) => s + v, 0) / vals.length : 0.75;
       };
 
-      const pushRatio = ({ name, value, unit, formula, inputs, interpretation, industryNote, severity = 'informational', action, monitoring }) => {
-        const anomalyReasons = detectRatioAnomaly(name, value, inputs);
+      const pushRatio = ({ name, value, unit, formula, inputs, interpretation, industryNote, severity = 'informational', action, monitoring, anomalyContext = {} }) => {
+        const anomalyReasons = detectRatioAnomaly(name, value, inputs, anomalyContext);
         const isAnomaly = anomalyReasons.length > 0;
+        const isHighLiquidity =
+          name === 'current_ratio' &&
+          !isAnomaly &&
+          value > PLAUSIBILITY_RULE_RATIONALE.current_ratio.elevated_watch_threshold;
+        const liquidityNote = isHighLiquidity
+          ? `Elevated liquidity (${value}x) above typical operating range (${PLAUSIBILITY_RULE_RATIONALE.current_ratio.typical_operating_range}) with no corroborating extraction-risk signals; retained as valid (common for cash-rich, debt-free, IP, or pre-revenue companies).`
+          : null;
         const calcStatus = isAnomaly ? 'NEEDS_REVIEW' : 'CALCULATED';
         const valStatus = isAnomaly ? 'NEEDS_REVIEW' : 'calculated_from_validated';
         const conf = isAnomaly ? Math.min(avgConf(inputs), 0.45) : avgConf(inputs);
@@ -789,7 +881,7 @@ export function runFinancialAnalysisAgent(input, options = {}) {
           evidence_refs: citedInputs.map((i) => i.evidence).filter(Boolean),
           interpretation: isAnomaly
             ? `ANOMALY DETECTED — ${anomalyReasons[0]}`
-            : interpretation,
+            : (liquidityNote ? `${interpretation} ${liquidityNote}` : interpretation),
           industry_note: industryNote,
           confidence: Math.round(conf * 100),
           calculation_status: calcStatus,
@@ -797,6 +889,7 @@ export function runFinancialAnalysisAgent(input, options = {}) {
           verification_status: isAnomaly ? 'NEEDS_REVIEW' : 'VERIFIED',
           anomaly_detected: isAnomaly,
           anomaly_reasons: anomalyReasons,
+          ...(isHighLiquidity ? { high_liquidity_flagged: true, liquidity_note: liquidityNote } : {}),
         };
         ratios.push(ratioObj);
         if (isAnomaly) {
@@ -1003,10 +1096,11 @@ export function runFinancialAnalysisAgent(input, options = {}) {
         if (val !== null) {
           pushRatio({
             name: 'current_ratio', value: val, unit: 'x', formula: 'current_assets / current_liabilities', inputs: [ca, cl],
+            anomalyContext: { totalAssets: ta, revenue: rev },
             interpretation: val < 1
               ? `Short-term obligations exceed current assets (${val}x coverage).`
               : `Current assets cover short-term liabilities ${val}x.`,
-            industryNote: 'Grocery/negative-WC retail can operate below 1.0x safely, while manufacturing often holds higher buffers.',
+            industryNote: 'Grocery/negative-WC retail can operate below 1.0x safely, while cash-rich or debt-free companies can legitimately exceed 10x.',
             severity: val < 1 ? 'medium' : 'informational',
             action: val < 1 ? 'Inspect credit facilities, cash reserves, and receivable aging.' : 'Monitor inventory & receivable quality within current assets.',
             monitoring: 'Track current ratio and cash conversion cycle quarterly.',

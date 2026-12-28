@@ -42,7 +42,7 @@ import { complete, hasConfiguredProvider, providerConfiguration, getProviderHeal
 import { appCache } from './server/cache.js';
 import { createRateLimiter, getRateLimitStatus } from './server/rateLimit.js';
 import { runChartBotLangGraphWorkflow } from './server/nlSqlAgent.js';
-import { getSchemaSummary } from './server/sqlSecurity.js';
+import { getSchemaSummary, redactSecrets } from './server/sqlSecurity.js';
 import {
   getEvaluationConfig,
   updateEvaluationWeights,
@@ -340,7 +340,7 @@ app.get('/api/evaluation/config', requireAuth, (_req, res) => {
   res.json(getEvaluationConfig());
 });
 
-app.put('/api/evaluation/config', requireAuth, (req, res) => {
+app.put('/api/evaluation/config', requireAuth, createRateLimiter('mutation'), (req, res) => {
   try {
     const weights = updateEvaluationWeights(req.body?.weights || {});
     res.json({ status: 'updated', weights, formula: getEvaluationConfig().formula });
@@ -403,7 +403,7 @@ app.get('/api/ai/queue', requireAuth, async (req, res) => {
 // ============================================================
 // Research Sessions CRUD (Authenticated, PostgreSQL-backed)
 // ============================================================
-app.post('/api/sessions', requireAuth, async (req, res) => {
+app.post('/api/sessions', requireAuth, createRateLimiter('mutation'), async (req, res) => {
   const name = String(req.body?.name || '').trim();
   if (!name) return res.status(422).json({ detail: 'Session name is required.' });
   try {
@@ -433,7 +433,7 @@ app.get('/api/sessions/:sessionId', requireAuth, async (req, res) => {
   }
 });
 
-app.patch('/api/sessions/:sessionId', requireAuth, async (req, res) => {
+app.patch('/api/sessions/:sessionId', requireAuth, createRateLimiter('mutation'), async (req, res) => {
   try {
     const item = await updateSessionRecord(req.dbUser.id, req.params.sessionId, {
       name: typeof req.body?.name === 'string' ? req.body.name : undefined,
@@ -447,7 +447,7 @@ app.patch('/api/sessions/:sessionId', requireAuth, async (req, res) => {
   }
 });
 
-app.delete('/api/sessions/:sessionId', requireAuth, async (req, res) => {
+app.delete('/api/sessions/:sessionId', requireAuth, createRateLimiter('mutation'), async (req, res) => {
   try {
     const deleted = await deleteSessionRecord(req.dbUser.id, req.params.sessionId);
     if (!deleted) return res.status(404).json({ detail: 'Research session not found' });
@@ -460,7 +460,7 @@ app.delete('/api/sessions/:sessionId', requireAuth, async (req, res) => {
 // ============================================================
 // Documents Metadata & Upload Pipeline
 // ============================================================
-app.post('/api/sessions/:sessionId/documents', requireAuth, async (req, res) => {
+app.post('/api/sessions/:sessionId/documents', requireAuth, createRateLimiter('mutation'), async (req, res) => {
   const { sessionId } = req.params;
   const body = req.body || {};
   const fileName = String(body.file_name || body.title || '').trim();
@@ -484,7 +484,7 @@ app.get('/api/sessions/:sessionId/documents', requireAuth, async (req, res) => {
   }
 });
 
-app.delete('/api/documents/:documentId', requireAuth, async (req, res) => {
+app.delete('/api/documents/:documentId', requireAuth, createRateLimiter('mutation'), async (req, res) => {
   try {
     const deleted = await deleteDocumentRecord(req.dbUser.id, req.params.documentId);
     if (!deleted) return res.status(404).json({ detail: 'Document metadata not found' });
@@ -536,7 +536,7 @@ app.get('/api/documents/:documentId/results', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/documents/:executionId/workflow/resume', requireAuth, async (req, res) => {
+app.post('/api/documents/:executionId/workflow/resume', requireAuth, createRateLimiter('upload', { timeoutMs: 120000 }), async (req, res) => {
   const { executionId } = req.params;
   const rawRetryStage = req.body?.retry_from_stage;
   let retryFromStage = null;
@@ -611,7 +611,7 @@ app.post('/api/documents/:executionId/workflow/resume', requireAuth, async (req,
   }
 });
 
-app.post('/api/documents/:executionId/disagreements/review', requireAuth, async (req, res) => {
+app.post('/api/documents/:executionId/disagreements/review', requireAuth, createRateLimiter('mutation'), async (req, res) => {
   const { executionId } = req.params;
   const disagreementId = String(req.body?.disagreement_id || '').trim();
   const itemId = req.body?.item_id ? String(req.body.item_id).trim() : null;
@@ -654,7 +654,7 @@ app.post('/api/documents/:executionId/disagreements/review', requireAuth, async 
   }
 });
 
-app.post('/api/documents/:executionId/retrieval-evaluation/run', requireAuth, async (req, res) => {
+app.post('/api/documents/:executionId/retrieval-evaluation/run', requireAuth, createRateLimiter('evaluation', { timeoutMs: 60000 }), async (req, res) => {
   const { executionId } = req.params;
   const topK = Math.max(1, Math.min(Number(req.body?.top_k) || 5, 20));
   const mode = ['hybrid', 'vector', 'bm25'].includes(req.body?.mode) ? req.body.mode : 'hybrid';
@@ -743,7 +743,7 @@ app.get('/api/documents/:executionId/reports/:agent', requireAuth, createRateLim
   }
 });
 
-app.get('/api/documents/:executionId/exports/:agent.json', requireAuth, async (req, res) => {
+app.get('/api/documents/:executionId/exports/:agent.json', requireAuth, createRateLimiter('report', { timeoutMs: 30000 }), async (req, res) => {
   const { executionId, agent } = req.params;
   if (!AGENTS.has(agent)) return res.status(404).json({ detail: 'Report section not found' });
   const includeEvaluation = parseBoolFlag(req.query.include_evaluation, true);
@@ -765,7 +765,7 @@ app.get('/api/documents/:executionId/exports/:agent.json', requireAuth, async (r
   }
 });
 
-app.get('/api/documents/:executionId/exports/extraction.csv', requireAuth, async (req, res) => {
+app.get('/api/documents/:executionId/exports/extraction.csv', requireAuth, createRateLimiter('report', { timeoutMs: 30000 }), async (req, res) => {
   try {
     const result = await getExecutionRecord(req.dbUser.id, req.params.executionId);
     if (!result) return res.status(404).json({ detail: 'Execution was not found.' });
@@ -930,7 +930,7 @@ app.post('/api/documents/upload', requireAuth, createRateLimiter('upload', { tim
     res.status(isDbErr ? 500 : 422).json({
       detail: isDbErr
         ? 'Database operation failed while saving this document analysis.'
-        : `Could not process this document: ${err.message}`,
+        : `Could not process this document: ${redactSecrets(err.message)}`,
     });
   }
 });
@@ -980,7 +980,7 @@ app.get('/api/comparison/documents', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/comparison/year-over-year/:executionId', requireAuth, async (req, res) => {
+app.get('/api/comparison/year-over-year/:executionId', requireAuth, createRateLimiter('query', { timeoutMs: 30000 }), async (req, res) => {
   try {
     const execution = await getExecutionRecord(req.dbUser.id, req.params.executionId);
     if (!execution) return res.status(404).json({ detail: 'This analysis execution is not available.' });
@@ -1009,7 +1009,7 @@ app.get('/api/comparison/year-over-year/:executionId', requireAuth, async (req, 
   }
 });
 
-app.post('/api/comparison/compare', requireAuth, async (req, res) => {
+app.post('/api/comparison/compare', requireAuth, createRateLimiter('query', { timeoutMs: 30000 }), async (req, res) => {
   const p = req.body || {};
   const mode = p.mode === 'periods' ? 'periods' : 'companies';
   if (!p.left_document_id) return res.status(422).json({ detail: 'left_document_id is required.' });
@@ -1449,7 +1449,7 @@ app.post('/api/research/search', requireAuth, createRateLimiter('query', { timeo
   }
 });
 
-app.post('/api/research/evaluate', requireAuth, async (req, res) => {
+app.post('/api/research/evaluate', requireAuth, createRateLimiter('evaluation', { timeoutMs: 60000 }), async (req, res) => {
   const testCases = req.body?.test_cases;
   if (!Array.isArray(testCases) || !testCases.length) {
     return res.status(422).json({ detail: 'test_cases must be a non-empty array.' });
@@ -1502,7 +1502,7 @@ app.get('/api/research/chat/history/:executionId', requireAuth, async (req, res)
   }
 });
 
-app.delete('/api/research/chat/history/:executionId', requireAuth, async (req, res) => {
+app.delete('/api/research/chat/history/:executionId', requireAuth, createRateLimiter('mutation'), async (req, res) => {
   try {
     await clearChatHistoryMessages(req.dbUser.id, req.params.executionId);
     res.json({ status: 'success', execution_id: req.params.executionId, messages: [] });
@@ -1577,13 +1577,16 @@ app.get('/api/reports/:executionId', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/reports/generate', requireAuth, async (req, res) => {
+app.post('/api/reports/generate', requireAuth, createRateLimiter('report', { timeoutMs: 60000 }), async (req, res) => {
   const { execution_id, sections: requested = ['extraction', 'validation', 'red_flag', 'evaluation'] } = req.body || {};
+  const sectionList = Array.isArray(requested)
+    ? requested.map((s) => String(s)).slice(0, 12)
+    : ['extraction', 'validation', 'red_flag', 'evaluation'];
   try {
     const execution = await getExecutionRecord(req.dbUser.id, String(execution_id || ''));
     if (!execution) return res.status(404).json({ detail: 'Report execution was not found.' });
     const out = {};
-    for (const name of requested) {
+    for (const name of sectionList) {
       if (name === 'analysis') out[name] = { content: execution.analysis || 'No narrative analysis is stored.' };
       else if (name === 'evaluation') out[name] = execution.evaluation || null;
       else {
@@ -1734,7 +1737,9 @@ async function startServer() {
     if (req.originalUrl?.startsWith('/api/') || req.path?.startsWith('/api/')) {
       const status = Number(err?.status || err?.statusCode) || 500;
       return res.status(status).json({
-        detail: err?.message || 'Unexpected server error',
+        detail: status >= 500
+          ? 'Unexpected server error.'
+          : redactSecrets(err?.message || 'Request failed.'),
       });
     }
     return next(err);

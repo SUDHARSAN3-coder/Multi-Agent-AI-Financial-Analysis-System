@@ -102,10 +102,11 @@ const METRIC_PATTERNS = [
   ['total_debt', /\b(?:total debt|total borrowings?)\b/i, 0.92],
   ['cash_generated_from_operations', /\bcash generated (?:from|by) operations?\b/i, 0.94],
   ['operating_cash_flow', /\b(?:operating cash flow|net cash (?:generated (?:from|by)|from|\(used in\)|used in) operating activities|cash flow from operating activities)\b/i, 0.95],
-  ['investing_cash_flow', /\b(?:investing cash flow|net cash (?:generated (?:from|by)|used in|from) investing activities|cash flow from investing activities)\b/i, 0.95],
-  ['financing_cash_flow', /\b(?:financing cash flow|net cash (?:generated (?:from|by)|used in|from) financing activities|cash flow from financing activities)\b/i, 0.95],
+  ['investing_cash_flow', /\b(?:investing cash flow|net cash (?:generated (?:from|by)|from|\(used in\)|used in)(?:\s*\/\s*\(?(?:generated (?:from|by)|used in)\)?)?\s+investing activities|cash flow from investing activities)\b/i, 0.95],
+  ['financing_cash_flow', /\b(?:financing cash flow|net cash (?:generated (?:from|by)|from|\(used in\)|used in)(?:\s*\/\s*\(?(?:generated (?:from|by)|used in)\)?)?\s+financing activities|cash flow from financing activities)\b/i, 0.95],
   ['free_cash_flow', /\bfree cash flow\b/i, 0.93],
-  ['eps', /\b(?:basic )?(?:earnings per share|\beps\b)\b/i, 0.92],
+  ['diluted_eps', /\bdiluted\s+(?:earnings per(?: equity)? share|\beps\b)\b/i, 0.92],
+  ['eps', /(?<!diluted\s)\b(?:basic\s+)?(?:earnings per(?: equity)? share|\beps\b)\b/i, 0.92],
   ['profit_margin', /\b(?:net )?profit margin\b/i, 0.9],
   ['operating_margin', /\boperating margin\b/i, 0.9],
   ['current_ratio', /\bcurrent ratio\b/i, 0.9],
@@ -188,12 +189,32 @@ function isFootnoteCrossRefLine(line) {
   return false;
 }
 
+function isBrsrPage(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return false;
+  const head = raw.slice(0, 1200).toLowerCase();
+  if (/\bbusiness responsibility\s+(?:and|&)\s+sustainability\s+report\b|\bbrsr\b/i.test(head)) return true;
+  const body = raw.slice(0, 2600).toLowerCase();
+  const cueMatches = [
+    /\bsection\s+[abc]\s*:\s*(?:general disclosures|management and process disclosures|principle\s+wise)/i,
+    /\bprinciple\s+[1-9]\s*[:\-]/i,
+    /\bper\s+rupee\s+of\s+turnover\b/i,
+    /\badjusted\s+for\s+purchasing\s+power\s+parity\b/i,
+    /\b(?:scope\s+1|scope\s+2|scope\s+3)\s+emissions?\b/i,
+    /\bwater\s+withdrawal\b|\benergy\s+intensity\b|\bemission\s+intensity\b/i,
+  ].filter((re) => re.test(body)).length;
+  return cueMatches >= 2;
+}
+
 function classifySectionType(text, prevSectionType = null) {
   const raw = String(text || '');
   if (isTableOfContentsPage(raw)) return 'table_of_contents';
 
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const headerSample = lines.slice(0, 12).join(' ').toLowerCase();
+  if (/\bbusiness responsibility\s+(?:and|&)\s+sustainability\s+report\b|\bbrsr\b/i.test(headerSample)) {
+    return 'brsr_report';
+  }
   const sample = raw.slice(0, 1800).toLowerCase();
   const isPrimaryStatementPrev = ['balance_sheet', 'profit_and_loss', 'cash_flow_statement'].includes(prevSectionType);
   const hasContinuationCue = /\(\s*cont(?:d\.?|inued)\s*\)|\bcontinued\b|\bfor and on behalf of the board\b|\bas per our report of even date\b/i.test(raw);
@@ -211,6 +232,7 @@ function classifySectionType(text, prevSectionType = null) {
   if (/\b(?:statement of profit and loss|income statement|profit & loss|p&l)\b/i.test(headerSample)) {
     return 'profit_and_loss';
   }
+  if (isBrsrPage(raw)) return 'brsr_report';
 
   if (/\b(?:notes to (?:the )?(?:standalone |consolidated )?financial statements|significant accounting policies|material accounting policies)\b/i.test(headerSample)) {
     return 'notes_to_accounts';
@@ -264,7 +286,7 @@ function detectCurrency(text) {
 }
 
 function detectUnit(text, metricName) {
-  if (metricName === 'eps') return 'per share';
+  if (metricName === 'eps' || metricName === 'diluted_eps') return 'per share';
   if (['profit_margin', 'operating_margin'].includes(metricName)) return '%';
   if (['current_ratio', 'debt_to_equity_ratio'].includes(metricName)) return 'ratio';
   if (/\b(?:crores?|in\s+cr\.?|cr\.?)\b/i.test(text)) return 'crore';
@@ -662,7 +684,7 @@ function extractTablesFromText(text, pageNum, prevState = null) {
 
   const isMajorSectionConflict = (prevType, currType) => {
     if (!prevType || !currType || prevType === currType) return false;
-    if (['table_of_contents', 'auditor_report', 'notes_to_accounts'].includes(currType)) return true;
+    if (['table_of_contents', 'brsr_report', 'auditor_report', 'notes_to_accounts'].includes(currType)) return true;
     const primary = new Set(['balance_sheet', 'profit_and_loss', 'cash_flow_statement']);
     if (primary.has(prevType) && primary.has(currType) && prevType !== currType) return true;
     return false;
@@ -692,7 +714,7 @@ function extractTablesFromText(text, pageNum, prevState = null) {
         || (pageExplicitScope && pageExplicitScope !== 'mixed' ? pageExplicitScope : null);
       const prevScopeKnown = lastTable?.scope && ['standalone', 'consolidated'].includes(lastTable.scope) ? lastTable.scope : null;
       const scopeConflict = Boolean(rawTitleScope && prevScopeKnown && rawTitleScope !== prevScopeKnown);
-      const isBoundarySection = ['table_of_contents', 'auditor_report', 'notes_to_accounts'].includes(pageSectionType);
+      const isBoundarySection = ['table_of_contents', 'brsr_report', 'auditor_report', 'notes_to_accounts'].includes(pageSectionType);
       const explicitCurrSection = detectExplicitStatementHeading(pendingTitle)
         || detectExplicitStatementHeading(lines.slice(0, 8).join('\n'));
       const unheadedSameColContinuation = Boolean(
@@ -891,7 +913,7 @@ export async function parseDocumentBuffer(buffer, originalName) {
     // from immediately following continuation/sign-off pages ONLY when the group has a
     // single unambiguous explicit scope and no section boundary is crossed.
     const PRIMARY_STATEMENT_TYPES = new Set(['balance_sheet', 'profit_and_loss', 'cash_flow_statement']);
-    const isBoundarySection = (st) => ['table_of_contents', 'auditor_report', 'notes_to_accounts'].includes(st);
+    const isBoundarySection = (st) => ['table_of_contents', 'brsr_report', 'auditor_report', 'notes_to_accounts'].includes(st);
     const applyPageScopeBackfill = (idx, newScope, source) => {
       pages[idx].reporting_scope = newScope;
       pages[idx].scope_source = source;
@@ -1154,6 +1176,7 @@ const FOOTNOTE_MARKER_METRICS = new Set([
   'shareholders_equity',
   'free_cash_flow',
   'eps',
+  'diluted_eps',
   'debt_to_equity_ratio',
 ]);
 
@@ -1205,11 +1228,22 @@ function isExcludedMetricMatch(metricName, rowLabel, line) {
     if (/\b(?:cost\s+of\s+sales|deferred\s+revenue|unearned\s+revenue|unbilled\s+revenue|other\s+operating\s+revenue|segment\s+revenue|sales\s+and\s+marketing|revenue\s+recognition)\b/i.test(full)) return true;
     if (/\brevenue\s+from\s+top\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|major|key)\s+customers?\b/i.test(full)) return true;
     if (/%\s*of\s+(?:total\s+)?(?:revenue|sales|income)\b|\b(?:revenue|sales)\s+(?:percentage|share|%)\b/i.test(full)) return true;
+    if (/\b(?:per\s+(?:rupee|crore|million|dollar|usd|inr)\s+of\s+turnover|intensity|purchasing\s+power\s+parity|\bppp\b|scope\s+[123]\s+emission|tco2|water\s+withdrawal|waste\s+intensity|energy\s+intensity)\b/i.test(full)) return true;
   }
   if (metricName === 'operating_revenue') {
-    if (/\b(?:other\s+operating\s+revenue|revenue\s+from\s+top\s+(?:\d+|five|ten|major|key)\s+customers?|%\s*of\s+revenue)\b/i.test(full)) return true;
+    if (/\b(?:other\s+operating\s+revenue|revenue\s+from\s+top\s+(?:\d+|five|ten|major|key)\s+customers?|%\s*of\s+revenue|per\s+(?:rupee|crore|million)\s+of\s+turnover|intensity|purchasing\s+power\s+parity|\bppp\b)\b/i.test(full)) return true;
+  }
+  if (metricName === 'deferred_revenue') {
+    if (/\b(?:deferred\s+tax|deferred\s+revenue\s+policy|recognition\s+of\s+deferred)\b/i.test(full)) return true;
+  }
+  if (metricName === 'interest_expenses') {
+    if (/\b(?:interest\s+income|interest\s+received|interest\s+earned|net\s+interest\s+income|interest\s+coverage|accrued\s+interest)\b/i.test(full)) return true;
+  }
+  if (metricName === 'eps' || metricName === 'diluted_eps') {
+    if (/\b(?:face\s+value|par\s+value|weighted\s+average\s+(?:number\s+of\s+)?shares|number\s+of\s+(?:equity\s+)?shares|nominal\s+value)\b/i.test(full)) return true;
   }
   if (metricName === 'depreciation') {
+    if (/\b(?:accumulated\s+depreciation|depreciation\s+rate|rate\s+of\s+depreciation|depreciation\s+on\s+disposals?)\b/i.test(full)) return true;
     if (/\b(?:policy|accounting\s+policy|refer\s+to\s+note|notes?\s+\d)\b/i.test(full) && !/\d{1,3}(?:,\d{2,3})+/.test(full)) {
       // Allow rows that still contain real numeric data columns (e.g. "Depreciation (Refer Note 2.1) | 2,619 | 2,944")
       const cleaned = stripNoteCrossReferences(full);
@@ -1234,6 +1268,7 @@ function isLikelyNoteReferenceCell(cellText, headerIsNote = false, metricName = 
   if (
     isLeadingNoteCandidate &&
     metricName !== 'eps' &&
+    metricName !== 'diluted_eps' &&
     !RATIO_NAMES.has(metricName) &&
     /^\d{1,2}\.\d{1,2}$/.test(s)
   ) {
@@ -1274,6 +1309,7 @@ function extractMetricsFromLines(lines, contextMeta) {
   const rejectedCandidates = Array.isArray(contextMeta.rejectedCandidates) ? contextMeta.rejectedCandidates : null;
   const pageTables = Array.isArray(contextMeta.pageTables) ? contextMeta.pageTables : [];
   const onTocPage = contextMeta.sectionType === 'table_of_contents';
+  const onBrsrPage = contextMeta.sectionType === 'brsr_report';
   const sectionType = contextMeta.sectionType || 'general';
   let activeScope = contextMeta.scope || 'unknown';
   let activeScopeSource = contextMeta.scopeSource || (activeScope !== 'unknown' ? 'statement_header' : 'unknown');
@@ -1329,6 +1365,20 @@ function extractMetricsFromLines(lines, contextMeta) {
   for (const rawLine of preparedLines) {
     const line = String(rawLine || '').trim();
     if (!line || line.length < 4) continue;
+
+    // Skip BRSR sustainability/disclosure sections so intensity/turnover ratios never collide with headline revenue
+    if (onBrsrPage) {
+      if (METRIC_PATTERNS.some(([, re]) => re.test(line))) {
+        const matchedPat = METRIC_PATTERNS.find(([, re]) => re.test(line));
+        recordRejected(
+          matchedPat?.[0] || 'unknown',
+          null,
+          line,
+          'Excluded BRSR sustainability/disclosure section row',
+        );
+      }
+      continue;
+    }
 
     // Skip TOC / section-index pages and dot-leader page-number rows (Defect #6)
     if (onTocPage || isTocIndexLine(line, onTocPage)) {
@@ -1480,7 +1530,7 @@ function extractMetricsFromLines(lines, contextMeta) {
             const isDottedNoteRef = /^\d{1,2}(?:\.\d{1,2}){1,2}$/.test(rawCell.trim());
             const isLeadingNote = ci === 0 && (
               (dataCells.length >= 3 && restHasMonetary) ||
-              (isDottedNoteRef && trailingValidCount >= 2 && metricName !== 'eps' && !RATIO_NAMES.has(metricName))
+              (isDottedNoteRef && trailingValidCount >= 2 && metricName !== 'eps' && metricName !== 'diluted_eps' && !RATIO_NAMES.has(metricName))
             );
             if (isLikelyNoteReferenceCell(rawCell, false, metricName, isLeadingNote)) {
               if (!isLeadingNote && !isDottedNoteRef) {
@@ -1505,6 +1555,7 @@ function extractMetricsFromLines(lines, contextMeta) {
           if (
             validOnly.length >= 3 &&
             metricName !== 'eps' &&
+            metricName !== 'diluted_eps' &&
             !RATIO_NAMES.has(metricName) &&
             /^\d{1,2}(?:\.\d{1,2})?$/.test(validOnly[0].rawCell.trim()) &&
             !validOnly[0].parsed.detected_currency &&
@@ -1533,7 +1584,7 @@ function extractMetricsFromLines(lines, contextMeta) {
         matchedTbl = matchTableForRow(rowHeading, line);
         const rawAfter = match ? line.slice(match.index + match[0].length) : line;
         // Strip Ind-AS/IFRS note cross-references like "2.1, 2.2.2, and 2.3" BEFORE parsing numbers (Defect #5)
-        const after = metricName === 'eps' || RATIO_NAMES.has(metricName) ? rawAfter : stripNoteCrossReferences(rawAfter);
+        const after = metricName === 'eps' || metricName === 'diluted_eps' || RATIO_NAMES.has(metricName) ? rawAfter : stripNoteCrossReferences(rawAfter);
         pairedEntries = parseInlinePeriodValuePairs(after);
         if (!pairedEntries.length) {
           const cleanedAfter = stripExplicitPeriodTokens(after);
@@ -1547,7 +1598,7 @@ function extractMetricsFromLines(lines, contextMeta) {
               const isDottedNoteRef = /^\d{1,2}(?:\.\d{1,2}){1,2}$/.test(tok);
               const isLeadingNote = idx === 0 && (
                 (numMatches.length >= 3 && restHasMonetary) ||
-                (isDottedNoteRef && trailingValid >= 2 && metricName !== 'eps' && !RATIO_NAMES.has(metricName))
+                (isDottedNoteRef && trailingValid >= 2 && metricName !== 'eps' && metricName !== 'diluted_eps' && !RATIO_NAMES.has(metricName))
               );
               if (isLikelyNoteReferenceCell(tok, false, metricName, isLeadingNote) && (numMatches.length >= 2 || /^\(\s*[1-9]\d?\s*\)$/.test(tok) || /^0\d$/.test(tok) || /^\d{1,2}\.\d{1,2}\.\d{1,2}$/.test(tok))) {
                 recordRejected(metricName, tok, line, 'Skipped note-reference token in unstructured row');
@@ -1561,6 +1612,7 @@ function extractMetricsFromLines(lines, contextMeta) {
           if (
             filtered.length >= 3 &&
             metricName !== 'eps' &&
+            metricName !== 'diluted_eps' &&
             !RATIO_NAMES.has(metricName) &&
             /^\d{1,2}(?:\.\d{1,2})?$/.test(filtered[0].tok) &&
             !filtered[0].parsed.detected_currency &&
@@ -1618,7 +1670,7 @@ function extractMetricsFromLines(lines, contextMeta) {
         const rawPeriod = item.period || 'Unspecified period';
         const canonP = canonicalizePeriodLabel(rawPeriod, line);
         const period = canonP.label;
-        const resolvedUnit = parsed.detected_unit || detectUnit(line, metricName) || matchedTbl?.unit || activeUnit || (metricName === 'eps' ? 'per share' : '');
+        const resolvedUnit = parsed.detected_unit || detectUnit(line, metricName) || matchedTbl?.unit || activeUnit || (metricName === 'eps' || metricName === 'diluted_eps' ? 'per share' : '');
         const resolvedCurrency = RATIO_NAMES.has(metricName)
           ? ''
           : (parsed.detected_currency || detectCurrency(line) || matchedTbl?.currency || activeCurrency || contextMeta.currency || '');
@@ -1776,6 +1828,7 @@ const ALLOWED_LLM_METRIC_NAMES = new Set([
   'financing_cash_flow',
   'free_cash_flow',
   'eps',
+  'diluted_eps',
   'profit_margin',
   'operating_margin',
   'current_ratio',
@@ -1932,7 +1985,7 @@ async function extractMetricsWithLLM(doc, documentId, { userId = null, skipLlmEx
 
 const METRIC_FAMILY_MAP = {
   cost_of_sales: 'profit_and_loss',
-  deferred_revenue: 'profit_and_loss',
+  deferred_revenue: 'balance_sheet',
   unbilled_revenue: 'profit_and_loss',
   other_operating_revenue: 'profit_and_loss',
   operating_revenue: 'profit_and_loss',
@@ -1952,6 +2005,7 @@ const METRIC_FAMILY_MAP = {
   profit_after_tax: 'profit_and_loss',
   interest_expenses: 'profit_and_loss',
   eps: 'profit_and_loss',
+  diluted_eps: 'profit_and_loss',
   total_assets: 'balance_sheet',
   non_current_assets: 'balance_sheet',
   current_assets: 'balance_sheet',
@@ -2008,6 +2062,7 @@ export function computeCandidateAuthority(m) {
 
   let statementRank = 10;
   if (stType === 'table_of_contents') statementRank = 0;
+  else if (stType === 'brsr_report') statementRank = 1;
   else if (stType === 'auditor_report') statementRank = 3;
   else if (stType === 'notes_to_accounts') statementRank = 6;
   else if (expectedFamily && stType === expectedFamily) statementRank = 40;
@@ -2216,7 +2271,7 @@ async function runExtraction(doc, documentId, options = {}) {
     let carriedPeriods = docPeriods;
     let carriedSectionType = null;
     const PRIMARY_STATEMENTS = new Set(['profit_and_loss', 'balance_sheet', 'cash_flow_statement']);
-    const RESET_SECTIONS = new Set(['table_of_contents', 'auditor_report', 'notes_to_accounts']);
+    const RESET_SECTIONS = new Set(['table_of_contents', 'brsr_report', 'auditor_report', 'notes_to_accounts']);
 
     for (const page of doc.pages) {
       const pageText = String(page.text || '');
@@ -3340,7 +3395,7 @@ export function runEvaluation(extraction, validation, redFlags) {
 // ============================================================
 // Section-Aware Semantic Chunk Builder
 // ============================================================
-export function buildSemanticChunks(doc, executionId = '') {
+export function buildSemanticChunks(doc, executionId = '', options = {}) {
   const chunks = [];
   const docId = executionId || doc.document_id || '';
   const company = doc.document_metadata?.company_name || null;
@@ -3470,9 +3525,14 @@ export function buildSemanticChunks(doc, executionId = '') {
 
   // Multi-block financial table chunking: ALWAYS repeat table title, header row, currency, unit, scope, and periods.
   // Prioritize primary financial statement tables (P&L, Balance Sheet, Cash Flow) ahead of non-financial tables when capped.
-  const maxTableChunks = Math.max(10, Math.min(Number(process.env.MAX_TABLE_CHUNKS) || 200, 400));
+  const hasExplicitMaxOverride =
+    options && options.maxTableChunks !== undefined && options.maxTableChunks !== null && Number.isFinite(Number(options.maxTableChunks));
+  const maxTableChunks = hasExplicitMaxOverride
+    ? Math.max(1, Math.min(Math.trunc(Number(options.maxTableChunks)), 400))
+    : Math.max(10, Math.min(Number(process.env.MAX_TABLE_CHUNKS) || 200, 400));
   const rowsPerTableChunk = Math.max(10, Math.min(Number(process.env.MAX_TABLE_ROWS_PER_CHUNK) || 35, 100));
   const tableRowOverlap = 2;
+  const MAX_TRUNCATION_DETAILS = 25;
   const scoreTablePriority = (t) => {
     const title = String(t?.title || '').toLowerCase();
     const rowBlob = (t?.row_headings || []).slice(0, 20).join(' ').toLowerCase();
@@ -3487,18 +3547,34 @@ export function buildSemanticChunks(doc, executionId = '') {
   let indexedTableChunks = 0;
   let excludedTables = 0;
   let excludedRows = 0;
+  const excludedTableDetails = [];
+  const partiallyTruncatedTables = [];
 
   for (const tbl of allTables) {
-    if (indexedTableChunks >= maxTableChunks) {
-      excludedTables += 1;
-      continue;
-    }
     const allRows = Array.isArray(tbl.rows) ? tbl.rows : [];
     const hasExplicitHeaders = Array.isArray(tbl.headers) && tbl.headers.length > 0;
     const headerRow = hasExplicitHeaders
       ? tbl.headers.join(' | ')
       : (allRows.length > 0 ? allRows[0].join(' | ') : '');
     const rawRows = hasExplicitHeaders ? allRows : allRows.slice(1);
+    const tblTitlePreview = tbl.title || tbl.section_heading || tbl.sheet_name || (tbl.page ? `Financial Table (Page ${tbl.page})` : 'Financial Table');
+    const tblIdPreview = tbl.table_id || `tbl_${tbl.page ? `p${tbl.page}` : 's'}_${indexedTableChunks + excludedTables + 1}`;
+    if (indexedTableChunks >= maxTableChunks) {
+      excludedTables += 1;
+      excludedRows += rawRows.length;
+      if (excludedTableDetails.length < MAX_TRUNCATION_DETAILS) {
+        excludedTableDetails.push({
+          table_id: tblIdPreview,
+          title: tblTitlePreview,
+          page: tbl.page ?? null,
+          sheet: tbl.sheet_name ?? null,
+          row_count: rawRows.length,
+          priority_score: scoreTablePriority(tbl),
+          reason: 'max_table_chunks_limit',
+        });
+      }
+      continue;
+    }
     const tblPeriods = (Array.isArray(tbl.detected_periods) && tbl.detected_periods.length)
       ? tbl.detected_periods
       : (Array.isArray(tbl.periods) && tbl.periods.length
@@ -3560,7 +3636,21 @@ export function buildSemanticChunks(doc, executionId = '') {
     let rStart = 0;
     while (rStart < rawRows.length) {
       if (indexedTableChunks >= maxTableChunks) {
-        excludedRows += rawRows.length - rStart;
+        const skippedRows = rawRows.length - rStart;
+        excludedRows += skippedRows;
+        if (partiallyTruncatedTables.length < MAX_TRUNCATION_DETAILS) {
+          partiallyTruncatedTables.push({
+            table_id: tblId,
+            title: tblTitle,
+            page: tbl.page ?? null,
+            sheet: tbl.sheet_name ?? null,
+            indexed_rows: rStart,
+            excluded_rows: skippedRows,
+            total_rows: rawRows.length,
+            priority_score: scoreTablePriority(tbl),
+            reason: 'max_table_chunks_limit_mid_table',
+          });
+        }
         break;
       }
       const rEnd = Math.min(rStart + rowsPerTableChunk, rawRows.length);
@@ -3598,10 +3688,14 @@ export function buildSemanticChunks(doc, executionId = '') {
     }
   }
 
-  if (excludedTables > 0 || excludedRows > 0) {
+  const isTruncated = excludedTables > 0 || excludedRows > 0;
+  if (isTruncated) {
     doc.warnings = doc.warnings || [];
+    const partialSuffix = partiallyTruncatedTables.length > 0
+      ? ` (${partiallyTruncatedTables.length} table(s) partially truncated mid-table)`
+      : '';
     doc.warnings.push(
-      `Dedicated table chunk indexing reached limit (MAX_TABLE_CHUNKS=${maxTableChunks}): excluded ${excludedTables} table(s) and ${excludedRows} row(s). Full page/sheet text chunks remain indexed.`,
+      `Dedicated table chunk indexing reached limit (MAX_TABLE_CHUNKS=${maxTableChunks}): excluded ${excludedTables} table(s) and ${excludedRows} row(s)${partialSuffix}. Full page/sheet text chunks remain indexed.`,
     );
   }
   doc.table_extraction_meta = {
@@ -3610,8 +3704,11 @@ export function buildSemanticChunks(doc, executionId = '') {
     indexed_table_chunks: indexedTableChunks,
     excluded_tables: excludedTables,
     excluded_rows: excludedRows,
+    truncated: isTruncated,
     max_table_chunks: maxTableChunks,
     rows_per_table_chunk: rowsPerTableChunk,
+    excluded_table_details: excludedTableDetails,
+    partially_truncated_tables: partiallyTruncatedTables,
   };
 
   return chunks;

@@ -93,7 +93,6 @@ const INCOME_STATEMENT_METRICS = new Set([
   'operating_revenue',
   'revenue',
   'other_operating_revenue',
-  'deferred_revenue',
   'unbilled_revenue',
   'total_income',
   'cost_of_sales',
@@ -112,12 +111,14 @@ const INCOME_STATEMENT_METRICS = new Set([
   'other_expenses',
   'interest_expenses',
   'eps',
+  'diluted_eps',
 ]);
 
 const BALANCE_SHEET_METRICS = new Set([
   'total_assets',
   'non_current_assets',
   'current_assets',
+  'deferred_revenue',
   'total_liabilities',
   'non_current_liabilities',
   'current_liabilities',
@@ -601,9 +602,11 @@ function gatherMetrics(execution) {
     if (!calc || !calc.name) continue;
     const mappedName = canonicalizeMetricName(calc.name);
     const firstSource = (calc.sources || [])[0] || {};
+    const calcStatus = calc.validation_status || calc.calculation_status || 'calculated_from_validated';
     list.push({
       name: mappedName,
       original_metric_name: calc.name,
+      original_label: calc.label || calc.name,
       value: calc.value,
       period: calc.period,
       currency: '',
@@ -615,6 +618,15 @@ function gatherMetrics(execution) {
       sheet: firstSource.sheet ?? null,
       evidence: calc.formula || 'Calculated indicator',
       source_text: calc.formula || 'Calculated indicator',
+      derived: true,
+      source_kind: 'derived',
+      derivation_formula: calc.formula || null,
+      source_components: Array.isArray(calc.sources)
+        ? calc.sources.map((s) => s?.name || s?.canonical_metric).filter(Boolean)
+        : null,
+      validation_status: calcStatus,
+      anomaly_reasons: Array.isArray(calc.anomaly_reasons) ? calc.anomaly_reasons : [],
+      extraction_confidence: Number.isFinite(Number(calc.confidence)) ? Number(calc.confidence) / 100 : undefined,
     });
   }
 
@@ -629,19 +641,27 @@ function gatherMetrics(execution) {
     const currency = String(m.currency || '').trim().toUpperCase();
     const unit = String(m.unit || '').trim();
     const statementType = inferStatementType({ ...m, name: canonicalMetric });
+    const isDerived = Boolean(m.derived);
 
     return {
       ...m,
       name: canonicalMetric,
       canonical_metric: canonicalMetric,
       original_metric_name: rawName,
+      original_label: m.original_label || null,
       raw_period: String(rawPeriod || '').trim(),
       period: periodInfo.valid ? periodInfo.display_label : String(rawPeriod || '').trim(),
       period_info: periodInfo,
       reporting_scope: reportingScope,
+      scope_source: m.scope_source || null,
       currency,
       unit,
       statement_type: statementType,
+      derived: isDerived,
+      source_kind: isDerived ? 'derived' : (m.source_kind || 'extracted'),
+      derivation_formula: m.derivation_formula || null,
+      source_components: m.source_components || null,
+      authority_score: Number.isFinite(Number(m.authority_score)) ? Number(m.authority_score) : null,
       source: m.source || execution?.filename || 'Uploaded document',
       page: m.page ?? null,
       sheet: m.sheet ?? null,
@@ -649,8 +669,48 @@ function gatherMetrics(execution) {
   });
 }
 
-// Pick the highest-quality representative when duplicate aliases or date-labelled duplicates map
-// to the same (canonical_metric, canonical_period_id, reporting_scope). Preserves all original names & source refs!
+const PRIMARY_STATEMENT_TYPES = new Set([
+  'profit_and_loss',
+  'income_statement',
+  'balance_sheet',
+  'cash_flow_statement',
+]);
+const SECONDARY_STATEMENT_TYPES = new Set([
+  'notes_to_accounts',
+  'auditor_report',
+  'brsr_report',
+  'table_of_contents',
+]);
+
+function rankComparisonCandidate(m) {
+  let score = 0;
+  const st = String(m.validation_status || '').toLowerCase().trim();
+  if (['validated', 'verified', 'normalized', 'calculated_from_validated'].includes(st)) score += 100;
+  else if (EXPLICIT_REJECTED_STATUSES.has(st)) score -= 80;
+  if (m.has_duplicate_conflict) score -= 120;
+  if (m.footnote_contaminated) score -= 120;
+  if (m.unit_ambiguous) score -= 40;
+  // Prefer directly extracted figures over derived approximations when authority/status match
+  if (!m.derived) score += 25;
+  if (Number.isFinite(Number(m.authority_score))) score += Number(m.authority_score);
+  const stType = String(m.statement_type || '').toLowerCase().trim();
+  if (PRIMARY_STATEMENT_TYPES.has(stType)) score += 40;
+  else if (stType === 'ratio') score += 10;
+  else if (SECONDARY_STATEMENT_TYPES.has(stType)) score -= 30;
+  const src = String(m.scope_source || '').toLowerCase().trim();
+  if (src === 'column_header') score += 20;
+  else if (src === 'statement_header') score += 16;
+  else if (src === 'group_continuation_backfill' || src === 'statement_footer') score += 10;
+  score += (Number(m.period_info?.specificity) || 0) * 3;
+  if (m.page !== null && m.page !== undefined) score += 2;
+  score += (Number(m.extraction_confidence) || 0) * 5;
+  return score;
+}
+
+// Pick the highest-authority representative when duplicate aliases or date-labelled duplicates map
+// to the same (canonical_metric, canonical_period_id, reporting_scope). Preserves all original names,
+// superseded candidate details & source refs! Differing values are STILL flagged has_duplicate_conflict
+// so comparisons never silently average or discard conflicting figures.
 function deduplicateMetrics(metrics) {
   const groups = new Map();
   const invalidPeriodMetrics = [];
@@ -668,24 +728,27 @@ function deduplicateMetrics(metrics) {
 
   const deduped = [];
   for (const list of groups.values()) {
-    // Score candidates: prefer explicit FY labels, validated status, page citations, higher confidence
-    const scored = [...list].sort((a, b) => {
-      const valA = a.validation_status === 'validated' ? 1 : 0;
-      const valB = b.validation_status === 'validated' ? 1 : 0;
-      if (valB !== valA) return valB - valA;
-      if (b.period_info.specificity !== a.period_info.specificity) {
-        return b.period_info.specificity - a.period_info.specificity;
-      }
-      const pageA = a.page !== null && a.page !== undefined ? 1 : 0;
-      const pageB = b.page !== null && b.page !== undefined ? 1 : 0;
-      if (pageB !== pageA) return pageB - pageA;
-      return (Number(b.extraction_confidence) || 0) - (Number(a.extraction_confidence) || 0);
-    });
+    const scored = [...list].sort((a, b) => rankComparisonCandidate(b) - rankComparisonCandidate(a));
 
     const primary = scored[0];
     const distinctOriginalNames = [...new Set(list.map((item) => item.original_metric_name))];
     const distinctRawPeriods = [...new Set(list.map((item) => item.raw_period).filter(Boolean))];
     const sourceRefs = list.map(buildSourceRef);
+    const supersededCandidates = scored.slice(1).map((item) => ({
+      original_metric_name: item.original_metric_name,
+      value: item.original_value ?? item.value,
+      currency: item.currency || '',
+      unit: item.unit || '',
+      page: item.page ?? null,
+      sheet: item.sheet ?? null,
+      statement_type: item.statement_type || 'unspecified',
+      source_kind: item.source_kind || (item.derived ? 'derived' : 'extracted'),
+      derived: Boolean(item.derived),
+      authority_score: item.authority_score ?? null,
+      validation_status: item.validation_status || null,
+      scope_source: item.scope_source || null,
+      rank_score: round2(rankComparisonCandidate(item)),
+    }));
 
     if (list.length > 1) {
       mergedAliases.push({
@@ -713,14 +776,18 @@ function deduplicateMetrics(metrics) {
           page: item.page ?? null,
           sheet: item.sheet ?? null,
           source: item.source || '',
+          statement_type: item.statement_type || 'unspecified',
+          source_kind: item.source_kind || (item.derived ? 'derived' : 'extracted'),
         }))
       : null;
 
     deduped.push({
       ...primary,
+      authority_rank_score: round2(rankComparisonCandidate(primary)),
       original_metric_names: distinctOriginalNames,
       raw_period_labels: distinctRawPeriods,
       source_references: sourceRefs,
+      superseded_candidates: supersededCandidates,
       alias_merged: distinctOriginalNames.length > 1 || distinctRawPeriods.length > 1,
       has_duplicate_conflict: hasConflict,
       conflicting_values: conflictingValues,
@@ -1323,6 +1390,7 @@ export function compareLatestYears(execution, options = {}) {
       calculation_unit: calcUnit,
       calculation_formula: calcFormula,
       validation_status: validationStatus,
+      derived_comparison: Boolean(left.derived || right.derived),
       left: {
         ...left,
         label: previousPeriod,
@@ -1484,6 +1552,46 @@ export function compareFinancialResults({ mode, left, right, period, previousPer
     let lUnit;
     let rUnit;
     if (mode === 'companies') {
+      if (l.has_duplicate_conflict || r.has_duplicate_conflict) {
+        const side = l.has_duplicate_conflict ? l : r;
+        excluded.push({
+          metric,
+          status: 'NOT_COMPARABLE',
+          reason_code: 'conflicting_values',
+          reason: `Conflicting duplicate values found for ${side.canonical_metric.replace(/_/g, ' ')} in ${side.period} (${side.reporting_scope}). Excluded rather than guessing or averaging.`,
+        });
+        continue;
+      }
+      const lStatus = String(l.validation_status || '').toLowerCase().trim();
+      const rStatus = String(r.validation_status || '').toLowerCase().trim();
+      if (EXPLICIT_REJECTED_STATUSES.has(lStatus) || EXPLICIT_REJECTED_STATUSES.has(rStatus)) {
+        const bad = EXPLICIT_REJECTED_STATUSES.has(lStatus) ? l : r;
+        excluded.push({
+          metric,
+          status: 'NOT_COMPARABLE',
+          reason_code: 'unverified_record',
+          reason: `Excluded unverified record for ${bad.canonical_metric.replace(/_/g, ' ')} in ${bad.period} (status: ${bad.validation_status}).`,
+        });
+        continue;
+      }
+      if (l.footnote_contaminated || r.footnote_contaminated) {
+        excluded.push({
+          metric,
+          status: 'NOT_COMPARABLE',
+          reason_code: 'footnote_contaminated',
+          reason: 'Excluded record contaminated by a footnote or page reference.',
+        });
+        continue;
+      }
+      if (l.unit_ambiguous || r.unit_ambiguous) {
+        excluded.push({
+          metric,
+          status: 'NOT_COMPARABLE',
+          reason_code: 'ambiguous_unit',
+          reason: 'Excluded record with ambiguous or unverified unit scale.',
+        });
+        continue;
+      }
       if (l.reporting_scope !== r.reporting_scope) {
         excluded.push({ metric, status: 'NOT_COMPARABLE', reason_code: 'scope_mismatch', reason: `Reporting scope mismatch (${l.reporting_scope} vs ${r.reporting_scope}).` });
         continue;
@@ -1494,6 +1602,19 @@ export function compareFinancialResults({ mode, left, right, period, previousPer
       }
       if (l.period_info.frequency !== r.period_info.frequency) {
         excluded.push({ metric, status: 'NOT_COMPARABLE', reason_code: 'frequency_mismatch', reason: `Frequency mismatch (${l.period_info.frequency} vs ${r.period_info.frequency}).` });
+        continue;
+      }
+      if (
+        l.statement_type !== 'unspecified' &&
+        r.statement_type !== 'unspecified' &&
+        l.statement_type !== r.statement_type
+      ) {
+        excluded.push({
+          metric,
+          status: 'NOT_COMPARABLE',
+          reason_code: 'statement_mismatch',
+          reason: `Incompatible source statement classifications (${l.statement_type} vs ${r.statement_type}).`,
+        });
         continue;
       }
       lUnit = unitInfo(metric, l.unit, l.currency);
@@ -1537,6 +1658,7 @@ export function compareFinancialResults({ mode, left, right, period, previousPer
       calculation_unit: calcUnit,
       calculation_formula: buildCalculationFormula(lNorm, rNorm, absChange, pctChange, calcUnit),
       validation_status: lNorm === 0 ? 'zero_base_denominator' : unitNormalized ? 'normalized' : 'validated',
+      derived_comparison: Boolean(l.derived || r.derived),
       left: { ...l, label: left.identity.company_name || left.label, normalized_value: lNorm },
       right: { ...r, label: (right || left).identity.company_name || (right || left).label, normalized_value: rNorm },
       absolute_change: absChange,

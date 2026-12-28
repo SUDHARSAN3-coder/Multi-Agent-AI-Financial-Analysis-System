@@ -28,8 +28,9 @@ function stableStringify(value) {
 
 export class ScopedTTLCache {
   constructor({ maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
-    this.maxEntries = maxEntries;
+    this.maxEntries = Math.max(1, Number(maxEntries) || DEFAULT_MAX_ENTRIES);
     this.entries = new Map(); // key -> { value, expiresAt, createdAt, namespace, userId, docId, version }
+    this.inflight = new Map(); // key -> Promise
     this.docVersions = new Map(); // `${userId}::${docId}` -> number
     this.userVersions = new Map(); // `${userId}` -> number
     this.stats = {
@@ -72,8 +73,8 @@ export class ScopedTTLCache {
     const uVer = userId != null ? this.getUserVersion(userId) : 0;
     const dVer = userId != null && docId ? this.getDocVersion(userId, docId) : 0;
     const digest = hashCacheInput(payload);
-    const userPart = isSharedEmbedding ? 'shared' : `u${userId}:uv${uVer}`;
-    const docPart = docId ? `d${docId}:dv${dVer}` : 'd_none';
+    const userPart = isSharedEmbedding ? 'shared' : `u${encodeURIComponent(String(userId))}:uv${uVer}`;
+    const docPart = docId ? `d${encodeURIComponent(String(docId))}:dv${dVer}` : 'd_none';
     return `${namespace}|${userPart}|${docPart}|${digest}`;
   }
 
@@ -127,6 +128,15 @@ export class ScopedTTLCache {
     const now = Date.now();
 
     if (this.entries.has(key)) this.entries.delete(key);
+    if (this.entries.size >= this.maxEntries) {
+      // Prune expired entries first so hot valid entries are not prematurely evicted
+      for (const [k, rec] of this.entries.entries()) {
+        if (rec.expiresAt <= now) {
+          this.entries.delete(k);
+          this.stats.expired += 1;
+        }
+      }
+    }
     while (this.entries.size >= this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined) break;
@@ -147,6 +157,32 @@ export class ScopedTTLCache {
     this.stats.sets += 1;
     this._bumpNs(namespace, 'sets');
     return key;
+  }
+
+  /**
+   * Coalesces concurrent async misses for the exact same strictly scoped cache key.
+   * Rejections are never cached and never leak across different user keys.
+   */
+  async getOrCompute(key, loader, options = {}) {
+    const namespace = options.namespace || 'default';
+    const cached = this.get(key, namespace);
+    if (cached.hit) return { ...cached, value: cached.value, coalesced: false };
+    if (this.inflight.has(key)) {
+      const val = await this.inflight.get(key);
+      return { hit: true, coalesced: true, value: structuredClone(val), ageMs: 0 };
+    }
+    const work = Promise.resolve()
+      .then(() => loader())
+      .then((value) => {
+        this.set(key, value, options);
+        return value;
+      })
+      .finally(() => {
+        this.inflight.delete(key);
+      });
+    this.inflight.set(key, work);
+    const val = await work;
+    return { hit: false, coalesced: false, value: structuredClone(val), ageMs: 0 };
   }
 
   invalidateDocument(userId, docId) {
@@ -184,6 +220,7 @@ export class ScopedTTLCache {
   clearAll() {
     const count = this.entries.size;
     this.entries.clear();
+    this.inflight.clear();
     this.docVersions.clear();
     this.userVersions.clear();
     this.stats.invalidations += count;

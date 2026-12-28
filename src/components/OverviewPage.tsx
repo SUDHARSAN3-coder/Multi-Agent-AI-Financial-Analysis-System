@@ -15,16 +15,18 @@ import type {
   ResearchSession,
 } from '../types/marketpulse.ts';
 import {
+  buildOverviewTrendData,
   dedupeDisplayMetrics,
   filterVerifiedMetrics,
   formatCompanyHeading,
   formatMetricValue,
   formatScopeLabel,
   formatSourceLocation,
-  parseNumericValue,
-  periodSortKey,
+  resolveHeadlineKpi,
+  REVENUE_PRIORITY,
   selectLatestPeriodMetrics,
   UNAVAILABLE_LABEL,
+  type HeadlineKpiSpec,
 } from '../lib/format.ts';
 import { BriefCard } from './BriefCard.tsx';
 import { AnalystReviewPanel } from './AnalystReviewPanel.tsx';
@@ -39,10 +41,10 @@ interface OverviewPageProps {
   onExecutionUpdated: (patch: Partial<ExecutionResult>) => void;
 }
 
-const KPI_SPECS: Array<{ key: string; altKeys?: string[]; label: string }> = [
-  { key: 'revenue', altKeys: ['operating_revenue', 'total_revenue'], label: 'Revenue' },
+const KPI_SPECS: HeadlineKpiSpec[] = [
+  { key: REVENUE_PRIORITY[0], altKeys: REVENUE_PRIORITY.slice(1), label: 'Revenue' },
   { key: 'net_profit', altKeys: ['profit_after_tax'], label: 'Net Profit' },
-  { key: 'ebitda', altKeys: ['operating_profit', 'ebit'], label: 'EBITDA' },
+  { key: 'ebitda', label: 'EBITDA', unavailableLabel: 'EBITDA unavailable' },
   { key: 'eps', label: 'EPS' },
   { key: 'total_assets', label: 'Total Assets' },
   { key: 'total_liabilities', label: 'Total Liabilities' },
@@ -118,38 +120,11 @@ export function OverviewPage({
   const verified = dedupeDisplayMetrics(filterVerifiedMetrics(rawMetrics));
   const picked = selectLatestPeriodMetrics(verified);
 
-  const findKpi = (spec: { key: string; altKeys?: string[] }) => {
-    if (picked.byName[spec.key]) return picked.byName[spec.key];
-    for (const alt of spec.altKeys || []) {
-      if (picked.byName[alt]) return picked.byName[alt];
-    }
-    return null;
-  };
-
   // Build multi-period Revenue & Net Profit chart strictly from verified values in the selected scope
   const scopedMetrics = picked.scope
     ? verified.filter((m) => String(m.reporting_scope || '').toLowerCase() === picked.scope)
     : [];
-  const periods = [...new Set(scopedMetrics.map((m) => String(m.period || m.reporting_period || '').trim()).filter(Boolean))].sort(
-    (a, b) => periodSortKey(a) - periodSortKey(b),
-  );
-  const chartData = periods
-    .map((period) => {
-      const pRows = scopedMetrics.filter((m) => String(m.period || m.reporting_period || '').trim() === period);
-      const rev = pRows.find((m) => ['revenue', 'operating_revenue', 'total_revenue'].includes(m.name.toLowerCase()));
-      const pat = pRows.find((m) => ['net_profit', 'profit_after_tax'].includes(m.name.toLowerCase()));
-      const revVal = parseNumericValue(rev?.original_value ?? rev?.value);
-      const patVal = parseNumericValue(pat?.original_value ?? pat?.value);
-      if (revVal === null && patVal === null) return null;
-      return {
-        period,
-        Revenue: revVal,
-        'Net Profit': patVal,
-        unit: rev?.unit || pat?.unit || '',
-        currency: rev?.currency || pat?.currency || '',
-      };
-    })
-    .filter(Boolean) as Array<{ period: string; Revenue: number | null; 'Net Profit': number | null; unit: string; currency: string }>;
+  const chartData = buildOverviewTrendData(scopedMetrics);
 
   const chartUnit = chartData[0] ? [chartData[0].currency, chartData[0].unit].filter(Boolean).join(' ') : '';
   const overviewExplanation = execution.analyst_explanations?.overview || null;
@@ -182,14 +157,7 @@ export function OverviewPage({
       {/* Headline KPI strip */}
       <section aria-label="Headline financial metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {KPI_SPECS.map((spec) => {
-          const metric = findKpi(spec);
-          const matchedKey = String(metric?.name || '').toLowerCase();
-          const cardLabel =
-            spec.key === 'ebitda' && matchedKey === 'ebit'
-              ? 'EBIT'
-              : spec.key === 'ebitda' && matchedKey === 'operating_profit'
-                ? 'Operating Profit'
-                : spec.label;
+          const { label: cardLabel, metric, unavailableText } = resolveHeadlineKpi(spec, picked.byName);
           return (
             <div key={spec.key} className="rounded-lg border border-line bg-surface p-4 flex flex-col justify-between gap-2">
               <div className="text-[12px] font-medium text-ink-muted">{cardLabel}</div>
@@ -198,7 +166,7 @@ export function OverviewPage({
                   metric ? 'num text-ink' : 'text-[13.5px] font-medium text-ink-muted'
                 }`}
               >
-                {metric ? formatMetricValue(metric) : UNAVAILABLE_LABEL}
+                {metric ? formatMetricValue(metric) : unavailableText}
               </div>
               <div className="text-[11.5px] text-ink-muted truncate">
                 {metric

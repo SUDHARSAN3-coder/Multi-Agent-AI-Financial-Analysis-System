@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildOverviewTrendData,
   classifyRatioGroup,
   countDecimalPlaces,
   dedupeDisplayMetrics,
@@ -8,12 +9,16 @@ import {
   formatCompanyHeading,
   formatMetricValue,
   formatPercentChange,
+  humanizeMetricName,
   isRatioVerified,
   isVerifiedMetric,
   normalizeRiskClassification,
   parseNumericValue,
   periodSortKey,
+  resolveHeadlineKpi,
+  REVENUE_PRIORITY,
   selectLatestPeriodMetrics,
+  selectPreferredRevenueMetric,
   UNAVAILABLE_LABEL,
 } from './format.ts';
 
@@ -164,4 +169,98 @@ test('formatMetricValue preserves 3+ decimal precision and accepts normalized ve
   });
   assert.equal(revFormatted.includes('125.756'), true);
 });
+
+test('Stage 1: revenue priority operating_revenue > revenue > total_revenue is independent of array order', () => {
+  const base = {
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 10,
+    validation_status: 'valid',
+  };
+  const revGeneric = { ...base, name: 'revenue', value: 166590 };
+  const revOperating = { ...base, name: 'operating_revenue', value: 162990 };
+  const revTotal = { ...base, name: 'total_revenue', value: 170000 };
+
+  assert.equal(selectPreferredRevenueMetric([revTotal, revGeneric, revOperating])?.name, 'operating_revenue');
+  assert.equal(selectPreferredRevenueMetric([revGeneric, revTotal, revOperating])?.name, 'operating_revenue');
+  assert.equal(selectPreferredRevenueMetric([revTotal, revGeneric])?.name, 'revenue');
+  assert.equal(selectPreferredRevenueMetric([revTotal])?.name, 'total_revenue');
+  assert.equal(selectPreferredRevenueMetric([]), null);
+
+  // Trend chart data also follows strict priority regardless of array order
+  const trend = buildOverviewTrendData([revTotal, revGeneric, revOperating]);
+  assert.equal(trend.length, 1);
+  assert.equal(trend[0].Revenue, 162990);
+
+  // dedupeDisplayMetrics keeps operating_revenue when equal values appear
+  const deduped = dedupeDisplayMetrics([
+    { ...base, name: 'revenue', value: 162990 },
+    { ...base, name: 'operating_revenue', value: 162990 },
+  ]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].name, 'operating_revenue');
+
+  // resolveHeadlineKpi uses strict revenue priority
+  const kpi = resolveHeadlineKpi(
+    { key: REVENUE_PRIORITY[0], altKeys: REVENUE_PRIORITY.slice(1), label: 'Revenue' },
+    { revenue: revGeneric, operating_revenue: revOperating, total_revenue: revTotal },
+  );
+  assert.equal(kpi.metric?.name, 'operating_revenue');
+});
+
+test('Stage 1: EBITDA never substitutes operating_profit or EBIT and shows EBITDA unavailable when missing', () => {
+  const base = {
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 12,
+    validation_status: 'valid',
+  };
+  const ebitMetric = { ...base, name: 'ebit', value: 35662 };
+  const opProfitMetric = { ...base, name: 'operating_profit', value: 34424 };
+  const ebitdaMetric = { ...base, name: 'ebitda', value: 40474 };
+
+  const missing = resolveHeadlineKpi(
+    { key: 'ebitda', label: 'EBITDA', unavailableLabel: 'EBITDA unavailable' },
+    { ebit: ebitMetric, operating_profit: opProfitMetric },
+  );
+  assert.equal(missing.label, 'EBITDA');
+  assert.equal(missing.metric, null);
+  assert.equal(missing.unavailableText, 'EBITDA unavailable');
+
+  const present = resolveHeadlineKpi(
+    { key: 'ebitda', label: 'EBITDA', unavailableLabel: 'EBITDA unavailable' },
+    { ebit: ebitMetric, operating_profit: opProfitMetric, ebitda: ebitdaMetric },
+  );
+  assert.equal(present.label, 'EBITDA');
+  assert.equal(present.metric?.name, 'ebitda');
+  assert.equal(present.metric?.value, 40474);
+});
+
+test('Stage 1: humanizeMetricName returns clean labels for all separated Phase A metrics', () => {
+  const expected: Record<string, string> = {
+    diluted_eps: 'Diluted EPS',
+    cash_generated_from_operations: 'Cash Generated from Operations',
+    operating_revenue: 'Operating Revenue',
+    profit_before_exceptional_items: 'Profit Before Exceptional Items',
+    non_current_assets: 'Non-Current Assets',
+    non_current_liabilities: 'Non-Current Liabilities',
+    cost_of_sales: 'Cost of Sales',
+    other_operating_revenue: 'Other Operating Revenue',
+    unbilled_revenue: 'Unbilled Revenue',
+    deferred_revenue: 'Deferred Revenue',
+    long_term_borrowings: 'Long-Term Borrowings',
+    short_term_borrowings: 'Short-Term Borrowings',
+    cash_and_bank_balances: 'Cash & Bank Balances',
+    closing_cash_balance: 'Closing Cash Balance',
+    net_change_in_cash: 'Net Change in Cash',
+  };
+  for (const [key, label] of Object.entries(expected)) {
+    assert.equal(humanizeMetricName(key), label);
+  }
+});
+
 

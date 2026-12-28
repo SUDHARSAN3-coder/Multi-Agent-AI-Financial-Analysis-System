@@ -25,17 +25,27 @@ export function getGeminiClient() {
   return cachedClient;
 }
 
+function sanitizeGeminiError(err, fallback) {
+  const raw = String(err?.message || '').trim();
+  if (!raw) return fallback;
+  return raw
+    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&]?(?:api[_-]?key|access[_-]?token|x-goog-api-key|key|token|secret))=([^\s&"'`,;}]+)/gi, '$1=[REDACTED]')
+    .slice(0, 200);
+}
+
 function extractHttpStatus(err) {
   const direct = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
   if (Number.isInteger(direct) && direct >= 100) return direct;
   const msg = String(err?.message || '');
-  const match = msg.match(/\b(429|500|502|503|504)\b/);
+  const match = msg.match(/\b(408|429|5\d{2})\b/);
   return match ? Number(match[1]) : null;
 }
 
 function isRetryableError(err) {
   const status = extractHttpStatus(err);
-  return status === 429 || (status !== null && status >= 500 && status <= 504);
+  return status === 408 || status === 429 || (status !== null && status >= 500 && status <= 599);
 }
 
 function getRetryAfterMs(err, maxDelayMs) {
@@ -156,7 +166,7 @@ export async function embedTextsWithProgress(
         batch_index: batchIndex,
         start: i,
         count: batch.length,
-        error: err?.message || 'Embedding batch request failed.',
+        error: sanitizeGeminiError(err, 'Embedding batch request failed.'),
       });
     }
   }
@@ -366,7 +376,7 @@ export async function ocrPdfWithGemini(pdfBuffer, { model = DEFAULT_TEXT_MODEL }
       text: '',
       pages: [],
       model,
-      error: err?.message || 'Gemini OCR request failed.',
+      error: sanitizeGeminiError(err, 'Gemini OCR request failed.'),
     };
   }
 }

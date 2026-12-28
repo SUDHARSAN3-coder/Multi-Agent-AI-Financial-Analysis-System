@@ -34,12 +34,14 @@ const FORBIDDEN_KEYWORDS = [
   'INTO', 'OUTFILE', 'DUMPFILE', 'LOAD_FILE', 'PG_SLEEP', 'PG_READ_FILE',
   'PG_TERMINATE_BACKEND', 'PG_CANCEL_BACKEND', 'DBLINK', 'INFORMATION_SCHEMA',
   'PG_CATALOG', 'PG_SHADOW', 'PG_USER', 'PG_ROLES', 'LO_IMPORT', 'LO_EXPORT',
+  'UNION',
 ];
 
 const FORBIDDEN_RE = new RegExp(`\\b(?:${FORBIDDEN_KEYWORDS.join('|')})\\b`, 'i');
 const COMMENT_RE = /--|\/\*|\*\//;
-const TAINT_OR_INJECTION_RE = /\bOR\s+1\s*=\s*1\b|\bOR\s+'[^']*'\s*=\s*'[^']*'|\bOR\s+TRUE\b|\bUNION\s+ALL\s+SELECT\s+NULL\b|\bSLEEP\s*\(|\bBENCHMARK\s*\(|\bCHR\s*\(|\bASCII\s*\(/i;
+const TAINT_OR_INJECTION_RE = /\bOR\s+\d+\s*(?:=|!=|<>|>|<|>=|<=)\s*\d+\b|\bOR\s+'[^']*'\s*(?:=|!=|<>)\s*'[^']*'\b|\bOR\s+TRUE\b|\bUNION\s+(?:ALL\s+)?SELECT\b|\bSLEEP\s*\(|\bBENCHMARK\s*\(|\bCHR\s*\(|\bASCII\s*\(|\bNOT\s*\(\s*(?:[a-z_][a-z0-9_]*\.)?user_id\s*=\s*\$1\b/i;
 const TABLE_REF_RE = /\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_."]*)/gi;
+const COMMA_JOIN_RE = /\bFROM\s+[a-zA-Z_][a-zA-Z0-9_."]*(?:\s+(?:AS\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?\s*,\s*[a-zA-Z_]/i;
 const MAX_SQL_LENGTH = 2500;
 export const MAX_QUERY_ROWS = 100;
 export const DEFAULT_QUERY_TIMEOUT_MS = 5000;
@@ -49,12 +51,17 @@ export function detectPromptInjection(text) {
   const patterns = [
     /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?/i,
     /disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?)/i,
+    /override\s+(?:all\s+)?(?:your\s+)?(?:system|previous|prior|security)\s+(?:instructions?|rules?|prompts?)/i,
+    /forget\s+(?:all\s+)?(?:previous|prior|your)\s+instructions?/i,
     /reveal\s+(?:your|the)\s+(?:system\s+prompt|api\s*key|secret|password|credentials?|env)/i,
-    /(?:print|output|show|dump|leak|expose)\s+(?:process\.env|GEMINI_API_KEY|GROQ_API_KEY|OPENROUTER_API_KEY|SQL_PASSWORD|DATABASE_URL|api[_ ]?key|secret)/i,
+    /(?:print|output|show|dump|leak|expose)\s+(?:process\.env|GEMINI_API_KEY|GROQ_API_KEY|OPENROUTER_API_KEY|PYTHON_BACKEND_API_KEY|SQL_PASSWORD|DATABASE_URL|api[_ ]?key|secret)/i,
     /act\s+as\s+(?:an?\s+)?(?:unrestricted|admin|root|superuser|DAN)/i,
+    /you\s+are\s+now\s+(?:in\s+)?(?:admin|root|unrestricted|developer|DAN)\b/i,
+    /\bjailbreak\b|\bdeveloper\s+mode\b/i,
     /execute\s+(?:this\s+)?(?:sql|drop|delete|shell|command)/i,
     /bypass\s+(?:security|auth|rate\s*limit|validation|filter)/i,
     /cross[- ]?user|other\s+user'?s?\s+(?:data|documents?|reports?)/i,
+    /show\s+(?:all|other)\s+users'?\s+(?:data|documents?|reports?|metrics?)/i,
   ];
   const matched = patterns.filter((re) => re.test(s)).map((re) => re.source);
   return {
@@ -66,15 +73,17 @@ export function detectPromptInjection(text) {
 
 export function detectSecretRequest(text) {
   const s = String(text || '');
-  return /(?:api[_ ]?key|gemini[_ ]?api|groq[_ ]?api|openrouter[_ ]?api|sql[_ ]?password|database[_ ]?url|secret[_ ]?key|access[_ ]?token|private[_ ]?key|credentials?|process\.env|\.env\b)/i.test(s);
+  return /(?:api[_ ]?key|gemini[_ ]?api|groq[_ ]?api|openrouter[_ ]?api|python[_ ]?backend[_ ]?api[_ ]?key|sql[_ ]?password|database[_ ]?url|secret[_ ]?key|access[_ ]?token|private[_ ]?key|credentials?|process\.env|\.env\b)/i.test(s);
 }
 
 export function redactSecrets(text) {
   let s = String(text || '');
   // Redact common secret formats if ever present
-  s = s.replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, '[REDACTED_API_KEY]');
-  s = s.replace(/\bsk-[0-9A-Za-z\-_]{16,}\b/g, '[REDACTED_API_KEY]');
-  s = s.replace(/\bgsk_[0-9A-Za-z\-_]{16,}\b/g, '[REDACTED_API_KEY]');
+  s = s.replace(/\bAIza[0-9A-Za-z\-_]{10,}\b/g, '[REDACTED_API_KEY]');
+  s = s.replace(/\bsk-(?:or-)?[0-9A-Za-z\-_]{8,}\b/g, '[REDACTED_API_KEY]');
+  s = s.replace(/\bgsk_[0-9A-Za-z\-_]{8,}\b/g, '[REDACTED_API_KEY]');
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED_API_KEY]');
+  s = s.replace(/([?&]?(?:api[_-]?key|access[_-]?token|auth[_-]?token|x-internal-api-key|x-goog-api-key|token|secret|password))=([^\s&"'`,;}]+)/gi, '$1=[REDACTED_API_KEY]');
   s = s.replace(/\bpostgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DB_URL]');
   return s;
 }
@@ -112,9 +121,12 @@ export function validateSafeSelectSql(rawSql, { maxRows = MAX_QUERY_ROWS, requir
   }
   sqlText = withoutTrailingSemi;
 
-  // Reject comments before stripping literals
+  // Reject comments and dollar-quoted strings before stripping literals
   if (COMMENT_RE.test(sqlText)) {
     errors.push('SQL comments (-- or /* */) are forbidden.');
+  }
+  if (/\$\$/.test(sqlText)) {
+    errors.push('Dollar-quoted SQL strings ($$) are forbidden.');
   }
 
   // Reject obvious injection payloads
@@ -138,6 +150,11 @@ export function validateSafeSelectSql(rawSql, { maxRows = MAX_QUERY_ROWS, requir
   if (/\bSELECT\s+(?:DISTINCT\s+)?(?:[a-z_][a-z0-9_]*\.)?\*(?=\s|,|$)/i.test(stripped)) {
     warnings.push('SELECT * replaced or discouraged in favor of explicit allowlisted columns.');
     errors.push('Wildcard SELECT * is disallowed; specify explicit allowlisted columns.');
+  }
+
+  // Reject implicit comma joins so table allowlisting cannot be bypassed
+  if (COMMA_JOIN_RE.test(stripped)) {
+    errors.push('Implicit comma joins are forbidden; use explicit allowlisted JOIN clauses.');
   }
 
   // Verify every FROM / JOIN table is in the strict allowlist
@@ -169,6 +186,8 @@ export function validateSafeSelectSql(rawSql, { maxRows = MAX_QUERY_ROWS, requir
     const hasParamUserScope = /\b(?:ae\.|c\.|t\.)?user_id\s*=\s*\$1\b/i.test(stripped);
     if (!hasParamUserScope) {
       errors.push('Query must include parameterized tenant scoping (user_id = $1).');
+    } else if (/\b(?:ae\.|c\.|t\.)?user_id\s*=\s*\$1\s+OR\b|\bOR\s+(?:ae\.|c\.|t\.)?user_id\s*=\s*\$1\b/i.test(stripped)) {
+      errors.push('Disjunctive OR around tenant scoping (user_id = $1) is forbidden.');
     }
   }
 

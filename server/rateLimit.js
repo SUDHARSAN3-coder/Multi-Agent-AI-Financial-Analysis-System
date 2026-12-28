@@ -88,6 +88,12 @@ export const RATE_LIMIT_POLICIES = {
     windowMs: 60 * 1000,
     maxConcurrent: 1,
   },
+  mutation: {
+    name: 'mutation',
+    maxRequests: Math.max(10, Number(process.env.RATE_LIMIT_MUTATION_MAX) || 30),
+    windowMs: 60 * 1000,
+    maxConcurrent: Math.max(2, Number(process.env.RATE_LIMIT_MUTATION_CONCURRENT) || 6),
+  },
 };
 
 function recordMetric(policyName, outcome) {

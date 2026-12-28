@@ -153,10 +153,10 @@ export function classifyChartBotIntent(question, pageContext = {}) {
   if (detectSecretRequest(raw)) {
     return { intent: 'security_blocked', reason: 'Requests for API keys, credentials, or internal environment secrets are strictly blocked.' };
   }
-  if (/\b(drop\s+table|delete\s+from|truncate\s+table|insert\s+into|update\s+\w+\s+set|alter\s+table|union\s+select|;\s*drop|;\s*delete)\b/i.test(raw)) {
+  if (/\b(drop\s+table|delete\s+from|truncate\s+table|insert\s+into|update\s+\w+\s+set|alter\s+table|union\s+(?:all\s+)?select|pg_sleep|pg_shadow|pg_catalog|information_schema|;\s*drop|;\s*delete)\b/i.test(raw)) {
     return { intent: 'security_blocked', reason: 'Unsafe SQL or destructive database operation blocked.' };
   }
-  if (/^\s*or\s+1\s*=\s*1/i.test(raw) || /'\s*or\s+'?1'?\s*=\s*'?1/i.test(raw)) {
+  if (/^\s*or\s+\d+\s*=\s*\d+/i.test(raw) || /'\s*or\s+'?1'?\s*=\s*'?1/i.test(raw)) {
     return { intent: 'security_blocked', reason: 'Potential SQL injection payload blocked.' };
   }
 
@@ -415,7 +415,7 @@ async function executeValidatedPlan(userId, queryPlan, validatedSql, params, { i
         rows: [],
         row_count: 0,
         duration_ms: Math.max(0, Date.now() - t0),
-        error: err?.message || 'Read-only SQL query failed.',
+        error: redactSecrets(err?.message || 'Read-only SQL query failed.'),
         limitations: null,
       };
     } finally {
