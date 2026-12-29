@@ -617,6 +617,15 @@ export const getPythonHealth = (force = false) =>
 export const getProviderHealth = () =>
   apiFetch<HealthStatusResponse>('/api/ai/providers/health');
 export const getInfraStatus = () => apiFetch<Record<string, unknown>>('/api/infra/status');
+export const getObservabilityTraces = (limit = 25, executionId?: string) => {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (executionId) qs.set('execution_id', executionId);
+  return apiFetch<{
+    langsmith: Record<string, unknown>;
+    count: number;
+    traces: Array<Record<string, unknown>>;
+  }>(`/api/observability/traces?${qs.toString()}`);
+};
 
 // Keep module import reference unused-free warning clean
 void firebaseAppMod;

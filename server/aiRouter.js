@@ -87,15 +87,22 @@ export function classifyProviderError(err) {
   const rawStatus = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
   const status = Number.isInteger(rawStatus) && rawStatus >= 100 ? rawStatus : null;
   const msg = String(err?.message || '');
+  const code = String(err?.code || err?.cause?.code || '').toUpperCase();
   if (
     err?.name === 'AbortError' ||
     status === 408 ||
+    code === 'ETIMEDOUT' ||
+    code === 'ABORT_ERR' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
     ((status === null || status >= 500) && /timeout|timed out|aborted/i.test(msg))
   ) {
     return { type: 'timeout', status: status || 504, retryable: true, triggerCooldown: false };
   }
   if (status === 401 || status === 403 || /\b(401|403|invalid api key|unauthorized|forbidden)\b/i.test(msg)) {
-    return { type: 'permanent_auth', status: status || 401, retryable: false, triggerCooldown: true };
+    const inferredAuthStatus = status || (/\b(403|forbidden)\b/i.test(msg) ? 403 : 401);
+    return { type: 'permanent_auth', status: inferredAuthStatus, retryable: false, triggerCooldown: true };
   }
   if (
     status === 404 ||
@@ -115,7 +122,10 @@ export function classifyProviderError(err) {
   if (status !== null && status >= 500 && status <= 599) {
     return { type: 'transient_server', status, retryable: true, triggerCooldown: false };
   }
-  if (/econnreset|enotfound|fetch failed|network/i.test(msg)) {
+  if (
+    ['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'UND_ERR_SOCKET'].includes(code) ||
+    /econnreset|econnrefused|enotfound|eai_again|ehostunreach|enetunreach|socket hang up|connection refused|fetch failed|network/i.test(msg)
+  ) {
     return { type: 'network', status: status || 503, retryable: true, triggerCooldown: false };
   }
   return { type: 'unknown', status, retryable: false, triggerCooldown: false };

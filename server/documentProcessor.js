@@ -1,7 +1,7 @@
 // Advanced Document Intelligence, Indian Financial Statement Extraction,
 // Evidence Validation, Red Flag Screening, Evaluation Scoring, and Semantic Chunking.
 import path from 'node:path';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { vectorStore } from './vectorStore.js';
 import { complete, hasConfiguredProvider, parseRobustJson, redactSecrets } from './aiRouter.js';
@@ -49,7 +49,10 @@ export function validateUploadedBuffer(buffer, originalName) {
     const b3 = buffer[3];
     const isZip = b0 === 0x50 && b1 === 0x4b && (b2 === 0x03 || b2 === 0x05 || b2 === 0x07);
     const isOle = b0 === 0xd0 && b1 === 0xcf && b2 === 0x11 && b3 === 0xe0;
-    if (!isZip && !isOle) {
+    if (isOle) {
+      throw new Error('Legacy binary .xls format is not supported. Please convert the file to OOXML .xlsx or .csv.');
+    }
+    if (!isZip) {
       throw new Error('Invalid XLSX file signature.');
     }
   } else if (ext === '.csv') {
@@ -59,6 +62,79 @@ export function validateUploadedBuffer(buffer, originalName) {
   }
 
   return { safeName, ext };
+}
+
+/**
+ * RFC-4180 CSV parser preserving exact raw financial strings (e.g. "1,62,990.50", "(250.00)").
+ */
+export function parseCsvRows(rawText) {
+  const input = String(rawText ?? '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (input[i + 1] === '\n') i++;
+      row.push(field);
+      field = '';
+      rows.push(row);
+      row = [];
+    } else if (ch === '\n') {
+      row.push(field);
+      field = '';
+      rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((cell) => String(cell).trim() !== ''));
+}
+
+/**
+ * Normalizes an ExcelJS cell value without fabricating or rounding financial figures.
+ */
+export function normalizeExcelCellValue(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  if (typeof value === 'object') {
+    if (Array.isArray(value.richText)) {
+      return value.richText.map((part) => (part && typeof part.text === 'string' ? part.text : '')).join('');
+    }
+    if ('result' in value && value.result !== undefined && value.result !== null) {
+      return normalizeExcelCellValue(value.result);
+    }
+    if ('formula' in value && !('result' in value)) {
+      return '';
+    }
+    if (typeof value.text === 'string') return value.text;
+    if (typeof value.error === 'string') return value.error;
+  }
+  return String(value);
 }
 
 // ============================================================
@@ -1070,13 +1146,36 @@ export async function parseDocumentBuffer(buffer, originalName) {
     var docOcrAvailable = false;
     var docOcrStatus = 'not_needed';
     var docOcrPagesRecovered = 0;
-    const workbook = ext === '.csv'
-      ? XLSX.read(buffer.toString('utf8'), { type: 'string', raw: true })
-      : XLSX.read(buffer, { type: 'buffer' });
-    for (const sheetName of workbook.SheetNames) {
-      const ws = workbook.Sheets[sheetName];
-      const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' })
-        .filter((row) => Array.isArray(row) && row.some((cell) => String(cell).trim() !== ''));
+    const parsedSheets = [];
+    if (ext === '.csv') {
+      const rows = parseCsvRows(buffer.toString('utf8'));
+      parsedSheets.push({ sheetName: 'Sheet1', rows });
+    } else {
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(buffer);
+      for (const ws of workbook.worksheets) {
+        const maxCol = Math.max(ws.columnCount || 0, 1);
+        const rows = [];
+        let widest = 0;
+        ws.eachRow({ includeEmpty: false }, (row) => {
+          const rowWidth = Math.max(row.cellCount || 0, ws.columnCount || 0);
+          if (rowWidth > widest) widest = rowWidth;
+          const cells = [];
+          for (let colIdx = 1; colIdx <= Math.max(maxCol, rowWidth); colIdx++) {
+            cells.push(normalizeExcelCellValue(row.getCell(colIdx).value));
+          }
+          if (cells.some((cell) => String(cell).trim() !== '')) {
+            rows.push(cells);
+          }
+        });
+        const paddedRows = rows.map((r) => {
+          if (r.length >= widest) return r;
+          return [...r, ...Array(widest - r.length).fill('')];
+        });
+        parsedSheets.push({ sheetName: ws.name || 'Sheet1', rows: paddedRows });
+      }
+    }
+    for (const { sheetName, rows } of parsedSheets) {
       const joined = rows.map((r) => r.join(' | ')).join('\n');
       sheets.push({
         sheet_name: sheetName,

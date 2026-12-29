@@ -39,7 +39,11 @@ def classify_error(exc: Exception) -> tuple[str, bool, int | None]:
     if isinstance(status_code, int):
         if status_code == 401 or status_code == 403:
             return ("permanent_auth", False, status_code)
-        if status_code in {400, 404, 422}:
+        if status_code == 404:
+            return ("model_not_found", False, status_code)
+        if status_code == 408:
+            return ("timeout", True, status_code)
+        if status_code in {400, 422}:
             return ("invalid_request", False, status_code)
         if status_code == 429:
             return ("rate_limit", True, status_code)
@@ -48,9 +52,12 @@ def classify_error(exc: Exception) -> tuple[str, bool, int | None]:
 
     msg = str(exc).lower()
     if "timeout" in msg or isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-        return ("timeout", True, status_code)
-    if "401" in msg or "403" in msg or "unauthorized" in msg or "invalid api key" in msg:
-        return ("permanent_auth", False, status_code or 401)
+        return ("timeout", True, status_code or 504)
+    if "401" in msg or "403" in msg or "unauthorized" in msg or "forbidden" in msg or "invalid api key" in msg:
+        inferred = 403 if ("403" in msg or "forbidden" in msg) else 401
+        return ("permanent_auth", False, status_code or inferred)
+    if "404" in msg or ("model" in msg and "not found" in msg):
+        return ("model_not_found", False, status_code or 404)
     if "429" in msg or "rate limit" in msg:
         return ("rate_limit", True, status_code or 429)
     return ("network_or_provider_error", True, status_code)

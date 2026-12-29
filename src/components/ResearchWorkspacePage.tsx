@@ -49,9 +49,11 @@ export function ResearchWorkspacePage({
   const handleUploadFile = async (file: File | undefined) => {
     if (!file || uploading) return;
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
-    if (!['pdf', 'xlsx', 'xls', 'csv'].includes(ext)) {
+    if (!['pdf', 'xlsx', 'csv'].includes(ext)) {
       setUploadStatus({
-        text: 'Only PDF, XLSX, and CSV financial documents are supported.',
+        text: ext === 'xls'
+          ? 'Legacy binary .xls format is not supported. Please convert to .xlsx or .csv.'
+          : 'Only PDF, XLSX, and CSV financial documents are supported.',
         isError: true,
       });
       return;

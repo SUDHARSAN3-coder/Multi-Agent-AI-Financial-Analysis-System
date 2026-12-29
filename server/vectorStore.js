@@ -7,30 +7,35 @@ import { fileURLToPath } from 'node:url';
 import { and, asc, desc, eq, gte, isNotNull, lte, sql } from 'drizzle-orm';
 import { db, isDbConfigured, redactDbError, validateVectorDimensions } from '../src/db/index.ts';
 import { documentChunks } from '../src/db/schema.ts';
-import { embedTexts, embedTextsWithProgress, isGeminiConfigured, EMBEDDING_MODEL } from './geminiClient.js';
+import { embedTexts, embedTextsWithProgress, isGeminiConfigured, EMBEDDING_MODEL, resolveSharedEmbeddingConfig } from './geminiClient.js';
 import { computeFinancialRetrievalSignals, extractNumericTokens } from './ragContext.js';
 import { appCache } from './cache.js';
 
 export function checkPgvectorCompatibility() {
-  const rawDim = Number.parseInt(String(process.env.EMBEDDING_DIM ?? ''), 10);
-  const configuredDim = Number.isInteger(rawDim) && rawDim > 0 ? rawDim : null;
-  const nodeModel = EMBEDDING_MODEL || null;
+  const shared = resolveSharedEmbeddingConfig();
   const warnings = [];
   if (!isDbConfigured) {
     warnings.push('PostgreSQL is not configured; pgvector storage inactive (in-memory BM25 fallback active).');
   }
-  if (!configuredDim) {
-    warnings.push('EMBEDDING_DIM is not explicitly set; document_chunks.embedding uses unconstrained vector column.');
+  if (!shared.compatible && shared.error) {
+    warnings.push(shared.error);
   }
+  const compatibilityStatus = !isDbConfigured
+    ? 'db_unconfigured'
+    : (shared.compatible ? 'aligned' : shared.status);
   return {
     db_configured: isDbConfigured,
     store_table: 'document_chunks',
     embedding_column_type: 'vector (unconstrained)',
-    node_embedding_model: nodeModel,
-    configured_embedding_dim: configuredDim,
+    node_embedding_model: shared.expected_model,
+    configured_embedding_model: shared.model,
+    configured_embedding_dim: shared.dimensions,
+    shared_config_compatible: shared.compatible,
     embeddings_api_configured: isGeminiConfigured(),
-    python_default_model_note: 'BAAI/bge-small-en-v1.5 (384 dims) unless EMBEDDING_MODEL and EMBEDDING_DIM match.',
+    embedding_compatibility_status: compatibilityStatus,
+    python_default_model_note: 'Both Node and Python must set matching EMBEDDING_MODEL and EMBEDDING_DIM before generating live shared vectors.',
     fixed_dim_vector_index_created: false,
+    migration_required_on_change: true,
     warnings,
   };
 }
@@ -487,7 +492,8 @@ class PostgresVectorStore {
     let vectorStatus = 'embeddings_unavailable';
     let embeddingError = null;
 
-    if (options.embedFn || isGeminiConfigured()) {
+    const sharedEmbedCfg = resolveSharedEmbeddingConfig();
+    if (options.embedFn) {
       try {
         const res = await embedTextsWithProgress(
           chunks.map((c) => `${c.section_heading || ''}\n${c.text || ''}`.trim()),
@@ -496,7 +502,7 @@ class PostgresVectorStore {
             maxRetries: options.maxRetries ?? 2,
             baseDelayMs: options.baseDelayMs ?? 200,
             maxDelayMs: options.maxDelayMs ?? 2000,
-            embedFn: options.embedFn || null,
+            embedFn: options.embedFn,
           },
         );
         vectors = Array.isArray(res.vectors) ? res.vectors : [];
@@ -516,9 +522,40 @@ class PostgresVectorStore {
         embeddingError = `Gemini embedding request failed: ${err.message}`;
         vectorStatus = 'embeddings_failed';
       }
-    } else {
+    } else if (!isGeminiConfigured()) {
       embeddingError =
         'GEMINI_API_KEY is not configured; chunks stored in PostgreSQL for BM25 lexical retrieval only (semantic vector search inactive).';
+    } else if (!sharedEmbedCfg.compatible) {
+      vectorStatus = sharedEmbedCfg.status;
+      embeddingError = sharedEmbedCfg.error;
+    } else {
+      try {
+        const res = await embedTextsWithProgress(
+          chunks.map((c) => `${c.section_heading || ''}\n${c.text || ''}`.trim()),
+          {
+            batchSize: options.batchSize ?? 32,
+            maxRetries: options.maxRetries ?? 2,
+            baseDelayMs: options.baseDelayMs ?? 200,
+            maxDelayMs: options.maxDelayMs ?? 2000,
+          },
+        );
+        vectors = Array.isArray(res.vectors) ? res.vectors : [];
+        embeddedCount = Number(res.embedded_count) || vectors.filter((v) => Array.isArray(v) && v.length).length;
+        failedBatches = Array.isArray(res.failed_batches) ? res.failed_batches : [];
+        embeddingModel = embeddedCount > 0 ? (res.model || sharedEmbedCfg.model) : null;
+        embeddingDimensions = embeddedCount > 0 ? res.dimensions : null;
+        embeddingError = res.reason || null;
+        if (embeddedCount === chunks.length && failedBatches.length === 0) {
+          vectorStatus = 'embedded';
+        } else if (embeddedCount > 0) {
+          vectorStatus = 'partially_embedded';
+        } else {
+          vectorStatus = res.status || 'embeddings_failed';
+        }
+      } catch (err) {
+        embeddingError = `Gemini embedding request failed: ${err.message}`;
+        vectorStatus = 'embeddings_failed';
+      }
     }
 
     const expectedDimRaw = Number.parseInt(String(process.env.EMBEDDING_DIM ?? ''), 10);

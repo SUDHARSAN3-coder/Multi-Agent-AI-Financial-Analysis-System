@@ -9,6 +9,8 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const state = {
   lastCheckedAt: null,
   reachable: null, // null = untested, true/false
+  serviceStatus: 'unknown', // unknown | healthy | disabled | invalid_config | unreachable | port_conflict_or_wrong_service | unauthorized | unhealthy | cooldown
+  diagnostic: null,
   authStatus: 'unknown', // unknown | ok | unauthorized | unconfigured
   lastLatencyMs: null,
   lastError: null,
@@ -117,6 +119,8 @@ function sleep(ms) {
 export function resetPythonBridgeStateForTests() {
   state.lastCheckedAt = null;
   state.reachable = null;
+  state.serviceStatus = 'unknown';
+  state.diagnostic = null;
   state.authStatus = 'unknown';
   state.lastLatencyMs = null;
   state.lastError = null;
@@ -231,7 +235,8 @@ export async function requestPython(path, options = {}) {
 
       let data = null;
       const contentType = resp.headers?.get?.('content-type') || '';
-      if (contentType.includes('application/json')) {
+      const isJsonResponse = contentType.toLowerCase().includes('application/json');
+      if (isJsonResponse) {
         data = await resp.json().catch(() => null);
       } else {
         const text = await resp.text().catch(() => '');
@@ -250,6 +255,8 @@ export async function requestPython(path, options = {}) {
           ok: true,
           skipped: false,
           status: resp.status,
+          contentType,
+          isJson: isJsonResponse,
           data,
           latencyMs: Date.now() - startedAll,
           attempts: attempt + 1,
@@ -258,12 +265,14 @@ export async function requestPython(path, options = {}) {
 
       if (resp.status === 401 || resp.status === 403) {
         state.reachable = true;
+        state.serviceStatus = 'unauthorized';
         state.authStatus = 'unauthorized';
         state.authFailures += 1;
         state.failedRequests += 1;
         state.lastLatencyMs = latencyMs;
         state.lastCheckedAt = new Date().toISOString();
         state.lastError = `Authentication rejected (HTTP ${resp.status}). Verify PYTHON_BACKEND_API_KEY matches FastAPI.`;
+        state.diagnostic = 'Endpoint responded with HTTP 401/403. Confirm PYTHON_BACKEND_API_KEY matches the FastAPI sidecar configuration.';
         // NEVER retry permanent auth errors
         return {
           ok: false,
@@ -305,7 +314,8 @@ export async function requestPython(path, options = {}) {
         : Math.min(250 * (2 ** attempt), 2000);
       await sleep(delayMs);
     } catch (err) {
-      const isTimeout = err?.name === 'AbortError';
+      const errCode = String(err?.code || err?.cause?.code || '').toUpperCase();
+      const isTimeout = err?.name === 'AbortError' || errCode === 'ETIMEDOUT' || errCode === 'ABORT_ERR';
       lastErrorType = isTimeout ? 'timeout' : 'network_error';
       lastError = isTimeout
         ? `Python backend request timed out after ${timeoutMs}ms.`
@@ -313,9 +323,18 @@ export async function requestPython(path, options = {}) {
 
       if (attempt >= maxRetries) {
         state.reachable = false;
+        state.serviceStatus = 'unreachable';
         state.failedRequests += 1;
         state.lastCheckedAt = new Date().toISOString();
         state.lastError = lastError;
+        state.diagnostic =
+          errCode === 'ECONNREFUSED'
+            ? `Connection refused at ${cfg.baseUrl}. Start the Python FastAPI sidecar or set PYTHON_BACKEND_ENABLED=false.`
+            : errCode === 'ENOTFOUND'
+              ? `Could not resolve host for ${cfg.baseUrl}. Verify PYTHON_BACKEND_URL / PYTHON_BACKEND_HOST.`
+              : isTimeout
+                ? `No response from ${cfg.baseUrl} within ${timeoutMs}ms. Verify the sidecar is responsive and no firewall is blocking it.`
+                : `Unable to reach ${cfg.baseUrl}. Verify the Python FastAPI sidecar is running.`;
         state.cooldownUntil = Date.now() + cfg.cooldownMs;
         return {
           ok: false,
@@ -323,6 +342,7 @@ export async function requestPython(path, options = {}) {
           status: lastStatus,
           error: lastError,
           errorType: lastErrorType,
+          errorCode: errCode || null,
           latencyMs: Date.now() - startedAll,
           attempts: attempt + 1,
         };
@@ -360,10 +380,27 @@ export async function checkPythonHealth({ force = false, fetchImpl } = {}) {
     bypassCooldown: force,
     fetchImpl,
   });
-  if (res.ok && res.data) {
+  if (res.ok) {
+    const isExpectedSidecar =
+      res.isJson !== false &&
+      res.data &&
+      typeof res.data === 'object' &&
+      !Array.isArray(res.data) &&
+      res.data.backend === 'python-fastapi';
+    if (!isExpectedSidecar) {
+      state.reachable = false;
+      state.serviceStatus = 'port_conflict_or_wrong_service';
+      state.authStatus = 'unknown';
+      state.lastHealthPayload = null;
+      state.lastError = `Unexpected service responded at ${cfg.baseUrl}/api/health (missing backend="python-fastapi").`;
+      state.diagnostic = `Another service may be occupying ${cfg.baseUrl}. Inspect the process manually and configure PYTHON_BACKEND_URL / PYTHON_BACKEND_PORT — MarketPulse will never terminate external processes.`;
+      return getPythonBridgeStatus();
+    }
+    state.serviceStatus = 'healthy';
+    state.diagnostic = null;
     state.lastHealthPayload = {
       status: res.data.status || 'ok',
-      backend: res.data.backend || 'python-fastapi',
+      backend: res.data.backend,
       auth_mode: res.data.auth_mode || 'unknown',
       database_connected: Boolean(res.data.database?.connected),
       vector_backend: res.data.vector_backend || null,
@@ -375,6 +412,16 @@ export async function checkPythonHealth({ force = false, fetchImpl } = {}) {
     } else if (state.authStatus !== 'unauthorized') {
       state.authStatus = 'ok';
     }
+  } else if (res.status === 404 || res.status === 405) {
+    state.reachable = false;
+    state.serviceStatus = 'port_conflict_or_wrong_service';
+    state.authStatus = 'unknown';
+    state.lastHealthPayload = null;
+    state.lastError = `HTTP ${res.status} from ${cfg.baseUrl}/api/health; endpoint does not match MarketPulse Python FastAPI sidecar.`;
+    state.diagnostic = `Another service may be occupying ${cfg.baseUrl}. Inspect the port manually or update PYTHON_BACKEND_URL / PYTHON_BACKEND_PORT — MarketPulse will never terminate external processes.`;
+  } else if (!res.skipped && res.errorType !== 'auth_failed' && res.errorType !== 'network_error' && res.errorType !== 'timeout') {
+    state.serviceStatus = 'unhealthy';
+    state.diagnostic = `Python FastAPI health check returned HTTP ${res.status ?? 'unknown'}. Inspect sidecar logs for details.`;
   }
   return getPythonBridgeStatus();
 }
@@ -472,14 +519,29 @@ export async function chatWithPython(executionId, question, { fetchImpl } = {}) 
 
 export function getPythonBridgeStatus() {
   const cfg = getPythonBridgeConfig();
+  const cooldownRemaining = Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 1000));
+  const computedServiceStatus = cfg.urlError
+    ? 'invalid_config'
+    : !cfg.enabled
+      ? 'disabled'
+      : cooldownRemaining > 0 && state.serviceStatus !== 'port_conflict_or_wrong_service'
+        ? 'cooldown'
+        : state.serviceStatus;
+  const computedDiagnostic = cfg.urlError
+    ? cfg.urlError
+    : !cfg.enabled
+      ? 'Python backend bridge is disabled via PYTHON_BACKEND_ENABLED=false.'
+      : state.diagnostic;
   return {
     enabled: cfg.enabled,
     base_url: cfg.baseUrl,
+    service_status: computedServiceStatus,
+    diagnostic: computedDiagnostic,
     api_key_configured: cfg.apiKeyConfigured,
     auth_header: 'X-Internal-API-Key',
     auth_status: state.authStatus,
     reachable: state.reachable,
-    cooldown_remaining_seconds: Math.max(0, Math.ceil((state.cooldownUntil - Date.now()) / 1000)),
+    cooldown_remaining_seconds: cooldownRemaining,
     last_checked_at: state.lastCheckedAt,
     last_latency_ms: state.lastLatencyMs,
     last_error: state.lastError,

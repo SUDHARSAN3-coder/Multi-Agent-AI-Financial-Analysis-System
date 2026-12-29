@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from .config import settings
 from .db import check_health, is_db_configured, persist_observations
+from .langextract_adapter import get_langextract_status
 from .llm_provider import call_llm, has_configured_provider, provider_status
 from .retrieval_rrf import hybrid_search
 from .workflow import classify_research_intent, execute_upload_workflow
@@ -128,6 +129,7 @@ def health() -> dict[str, Any]:
         "vector_backend": settings.vector_backend,
         "max_upload_bytes": settings.max_upload_bytes,
         "llm_providers": provider_status(),
+        "langextract": get_langextract_status(),
     }
 
 

@@ -30,6 +30,8 @@ import {
   appendChatTurn,
   clearChatHistoryMessages,
   recordGeneratedReport,
+  recordDisagreementReview,
+  listDisagreementReviews,
   recordCacheEvent,
   recordDurationEvent,
   getUsageStats,
@@ -47,11 +49,12 @@ import {
   getEvaluationConfig,
   updateEvaluationWeights,
   runAutomatedAiEvaluation,
-  getLatestEvaluation,
-  getEvaluationHistory,
+  getLatestEvaluationAsync,
+  getEvaluationHistoryAsync,
 } from './server/aiEvaluation.js';
 import { parseDocumentBuffer, orchestrateDocument } from './server/documentProcessor.js';
 import { isWorkflowRunning } from './server/langgraphWorkflow.js';
+import { getLangSmithStatus, getRecentTraces } from './server/langsmithTracer.js';
 import {
   checkPythonHealth,
   extractWithPython,
@@ -294,6 +297,21 @@ app.get('/api/infra/status', requireAuth, (_req, res) => {
     rate_limiting: getRateLimitStatus(),
     providers: getProviderHealth(),
     python_backend: getPythonBridgeStatus(),
+    langsmith: getLangSmithStatus(),
+  });
+});
+
+app.get('/api/observability/traces', requireAuth, (req, res) => {
+  const limit = Number.parseInt(String(req.query?.limit ?? '25'), 10);
+  const executionId = req.query?.execution_id ? String(req.query.execution_id).trim() : null;
+  const traces = getRecentTraces(Number.isFinite(limit) ? limit : 25, {
+    userId: req.dbUser?.id ?? null,
+    executionId,
+  });
+  res.json({
+    langsmith: getLangSmithStatus(),
+    count: traces.length,
+    traces,
   });
 });
 
@@ -354,15 +372,23 @@ app.put('/api/evaluation/config', requireAuth, createRateLimiter('mutation'), (r
   }
 });
 
-app.get('/api/evaluation/latest', requireAuth, (req, res) => {
-  res.json(getLatestEvaluation(req.dbUser.id));
+app.get('/api/evaluation/latest', requireAuth, async (req, res) => {
+  try {
+    res.json(await getLatestEvaluationAsync(req.dbUser.id));
+  } catch (err) {
+    sendDbError(res, err, 'Could not load the latest evaluation run.');
+  }
 });
 
-app.get('/api/evaluation/history', requireAuth, (req, res) => {
-  res.json({
-    runs: getEvaluationHistory(req.dbUser.id, req.query.limit),
-    config: getEvaluationConfig(),
-  });
+app.get('/api/evaluation/history', requireAuth, async (req, res) => {
+  try {
+    res.json({
+      runs: await getEvaluationHistoryAsync(req.dbUser.id, req.query.limit),
+      config: getEvaluationConfig(),
+    });
+  } catch (err) {
+    sendDbError(res, err, 'Could not load evaluation history.');
+  }
 });
 
 app.post('/api/evaluation/run', requireAuth, createRateLimiter('evaluation', { timeoutMs: 90000 }), async (req, res) => {
@@ -648,7 +674,7 @@ app.post('/api/documents/:executionId/disagreements/review', requireAuth, create
     const execution = await getExecutionRecord(req.dbUser.id, executionId);
     if (!execution) return res.status(404).json({ detail: 'Execution was not found.' });
     const entry = {
-      review_id: crypto.randomUUID(),
+      ...(req.body?.review_id ? { review_id: String(req.body.review_id).trim().slice(0, 128) } : {}),
       disagreement_id: disagreementId,
       item_id: itemId,
       status: nextStatus,
@@ -657,23 +683,29 @@ app.post('/api/documents/:executionId/disagreements/review', requireAuth, create
       reviewer_uid: req.user.uid,
       reviewed_at: new Date().toISOString(),
     };
-    const reviews = [...(Array.isArray(execution.analyst_reviews) ? execution.analyst_reviews : []), entry];
+    const saved = await recordDisagreementReview(req.dbUser.id, executionId, entry);
+    const reviews = await listDisagreementReviews(req.dbUser.id, executionId);
     const updated = {
       ...execution,
       analyst_reviews: reviews,
     };
-    // Keep original extracted values strictly untouched; only append audit record & recompute verification overlay.
+    // Keep original extracted values strictly untouched; only sync audit record & recompute verification overlay.
     updated.evidence_verification = enrichEvidenceVerification(updated);
     await saveExecutionRecord(req.dbUser.id, executionId, updated);
     appCache.invalidateDocument(req.dbUser.id, executionId);
     res.json({
       status: 'success',
-      review: entry,
+      review: saved,
+      duplicate_prevented: Boolean(saved?.duplicate_prevented),
+      persistence: isDbConfigured ? 'postgresql' : 'in_memory',
       analyst_reviews: reviews,
       evidence_verification: updated.evidence_verification,
       analyst_explanations: decorateExecution(updated).analyst_explanations,
     });
   } catch (err) {
+    if (err?.status === 403 || err?.status === 404 || err?.status === 409) {
+      return res.status(err.status).json({ detail: err.message || 'Could not save analyst review status.' });
+    }
     sendDbError(res, err, 'Could not save analyst review status.');
   }
 });
@@ -1691,13 +1723,35 @@ app.post('/api/reports/generate', requireAuth, createRateLimiter('report', { tim
     }
     const includedSections = Object.entries(out).filter(([, v]) => v !== null && v !== undefined).map(([k]) => k);
     const missingSections = Object.entries(out).filter(([, v]) => v === null || v === undefined).map(([k]) => k);
-    const status = missingSections.length === sectionList.length && sectionList.length > 0
-      ? 'failed'
-      : missingSections.length > 0
-        ? 'partial'
-        : 'success';
+    const rawWorkflowStatus = String(execution.workflow?.workflow_status || execution.workflow?.status || '').toUpperCase();
+    const rawOrchStatus = String(execution.orchestration_status || '').toLowerCase();
+    const rawValidationStatus = String(execution.validation_status || '').toLowerCase();
+    const rawRagStatus = String(execution.rag_status || '').toLowerCase();
+    const statusReasons = [];
+
+    let status = 'success';
+    if (missingSections.length === sectionList.length && sectionList.length > 0) {
+      status = 'failed';
+      statusReasons.push('No requested report sections were available.');
+    } else if (rawWorkflowStatus === 'FAILED' || rawWorkflowStatus === 'BLOCKED' || rawOrchStatus === 'failed') {
+      status = includedSections.length > 0 ? 'partial' : 'failed';
+      statusReasons.push(`Underlying workflow status is ${rawWorkflowStatus || rawOrchStatus}.`);
+    } else if (missingSections.length > 0) {
+      status = 'partial';
+      statusReasons.push(`Missing requested section(s): ${missingSections.join(', ')}.`);
+    } else if (rawWorkflowStatus === 'PARTIAL' || rawOrchStatus === 'partial' || rawValidationStatus === 'failed' || rawRagStatus === 'failed') {
+      status = 'partial';
+      if (rawWorkflowStatus === 'PARTIAL' || rawOrchStatus === 'partial') statusReasons.push('Underlying workflow completed only partially.');
+      if (rawValidationStatus === 'failed') statusReasons.push('Financial validation failed.');
+      if (rawRagStatus === 'failed') statusReasons.push('RAG indexing failed.');
+    } else if (rawWorkflowStatus === 'NEEDS_REVIEW' || rawOrchStatus === 'needs_review' || rawValidationStatus === 'needs_review') {
+      status = 'needs_review';
+      statusReasons.push('Underlying analysis contains items requiring analyst review.');
+    }
+
     res.json({
       status,
+      status_reasons: statusReasons,
       execution_id: executionId,
       filename: execution.filename,
       orchestration_status: execution.orchestration_status || null,
@@ -1705,7 +1759,7 @@ app.post('/api/reports/generate', requireAuth, createRateLimiter('report', { tim
       included_sections: includedSections,
       missing_sections: missingSections,
       sections: out,
-      note: 'This assembles stored agent results; it does not invent missing sections.',
+      note: 'This assembles stored agent results; it does not invent missing sections or mark incomplete runs as fully successful.',
     });
   } catch (err) {
     sendDbError(res, err);

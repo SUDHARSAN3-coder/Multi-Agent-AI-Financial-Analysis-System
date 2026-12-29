@@ -10,6 +10,13 @@ import { runChartBotLangGraphWorkflow } from './nlSqlAgent.js';
 import { checkRateLimit, RATE_LIMIT_POLICIES } from './rateLimit.js';
 import { complete, getProviderHealth, resetProviderCooldownsForTests } from './aiRouter.js';
 import { appCache } from './cache.js';
+import { isDbConfigured } from '../src/db/index.ts';
+import {
+  saveEvaluationRunRecord,
+  getLatestEvaluationRunRecord,
+  listEvaluationRunRecords,
+  resetEvaluationRunsMemoryForTests,
+} from './store.js';
 
 export const DEFAULT_EVAL_WEIGHTS = Object.freeze({
   accuracy: 0.30,
@@ -84,19 +91,25 @@ function formatFormula(weights) {
 export function resetEvaluationStateForTests() {
   activeWeights = { ...DEFAULT_EVAL_WEIGHTS };
   evaluationHistoryByUser.clear();
+  resetEvaluationRunsMemoryForTests();
   runningLock = false;
 }
 
 export function getEvaluationConfig() {
+  const durable = Boolean(isDbConfigured);
   return {
     weights: { ...activeWeights },
     default_weights: { ...DEFAULT_EVAL_WEIGHTS },
     formula: formatFormula(activeWeights),
     persistence: {
-      backend: 'in_memory',
-      persistent_across_restarts: false,
+      backend: durable ? 'postgresql' : 'in_memory',
+      durable,
+      persistent_across_restarts: durable,
+      table: durable ? 'ai_evaluation_runs' : null,
       max_runs_per_user: 25,
-      note: 'Evaluation history and custom weights are stored in process memory and reset on server restart; no database schema migration is required.',
+      note: durable
+        ? 'Evaluation runs are persisted to PostgreSQL (ai_evaluation_runs) scoped by authenticated userId. Custom weight overrides remain process-local.'
+        : 'PostgreSQL is not configured; evaluation history and custom weights are stored in process memory only and reset on server restart.',
     },
     data_separation_note:
       'Automated benchmark tests execute in an isolated environment using synthetic test fixtures clearly labeled as isolated_benchmark so user production documents are never mutated or exposed.',
@@ -608,12 +621,40 @@ export async function runAutomatedAiEvaluation(userId, { trigger = 'manual' } = 
     };
 
     const key = String(userId);
-    const list = evaluationHistoryByUser.get(key) || [];
-    list.unshift(runRecord);
-    if (list.length > 25) list.length = 25;
-    evaluationHistoryByUser.set(key, list);
+    let persistence = {
+      backend: isDbConfigured ? 'postgresql' : 'in_memory',
+      durable: Boolean(isDbConfigured),
+      persistent_across_restarts: Boolean(isDbConfigured),
+      warning: null,
+    };
+    try {
+      const persisted = await saveEvaluationRunRecord(userId, runRecord);
+      persistence = {
+        backend: persisted.backend,
+        durable: Boolean(persisted.durable),
+        persistent_across_restarts: Boolean(persisted.durable),
+        duplicate_prevented: Boolean(persisted.duplicate_prevented),
+        warning: null,
+      };
+    } catch {
+      persistence = {
+        backend: 'in_memory_fallback',
+        durable: false,
+        persistent_across_restarts: false,
+        warning: 'PostgreSQL persistence failed; evaluation run was retained in process memory only and will not survive restart.',
+      };
+    }
+    const finalRecord = { ...runRecord, persistence };
 
-    return runRecord;
+    const list = evaluationHistoryByUser.get(key) || [];
+    const existingIdx = list.findIndex((r) => r.run_id === finalRecord.run_id);
+    if (existingIdx === -1) {
+      list.unshift(finalRecord);
+      if (list.length > 25) list.length = 25;
+      evaluationHistoryByUser.set(key, list);
+    }
+
+    return finalRecord;
   } finally {
     runningLock = false;
   }
@@ -648,6 +689,10 @@ export function getLatestEvaluation(userId) {
 
 export function getEvaluationHistory(userId, limit = 15) {
   const list = evaluationHistoryByUser.get(String(userId)) || [];
+  return formatEvaluationHistoryRows(list, limit);
+}
+
+function formatEvaluationHistoryRows(list, limit = 15) {
   return list.slice(0, Math.max(1, Math.min(Number(limit) || 15, 25))).map((r) => ({
     run_id: r.run_id,
     timestamp: r.timestamp,
@@ -663,5 +708,40 @@ export function getEvaluationHistory(userId, limit = 15) {
     passed: r.totals?.passed ?? 0,
     failed: r.totals?.failed ?? 0,
     duration_ms: r.duration_ms ?? 0,
+    persistence: r.persistence || {
+      backend: isDbConfigured ? 'postgresql' : 'in_memory',
+      durable: Boolean(isDbConfigured),
+      persistent_across_restarts: Boolean(isDbConfigured),
+    },
   }));
+}
+
+export async function getLatestEvaluationAsync(userId) {
+  try {
+    const persisted = await getLatestEvaluationRunRecord(userId);
+    if (persisted) return persisted;
+  } catch {
+    return {
+      ...getLatestEvaluation(userId),
+      persistence: {
+        backend: 'in_memory_fallback',
+        durable: false,
+        persistent_across_restarts: false,
+        warning: 'Could not read evaluation history from PostgreSQL; showing in-memory state.',
+      },
+    };
+  }
+  return getLatestEvaluation(userId);
+}
+
+export async function getEvaluationHistoryAsync(userId, limit = 15) {
+  try {
+    const persisted = await listEvaluationRunRecords(userId, limit);
+    if (persisted && persisted.length > 0) {
+      return formatEvaluationHistoryRows(persisted, limit);
+    }
+  } catch {
+    return getEvaluationHistory(userId, limit);
+  }
+  return getEvaluationHistory(userId, limit);
 }

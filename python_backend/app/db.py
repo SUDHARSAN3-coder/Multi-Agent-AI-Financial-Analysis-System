@@ -69,17 +69,35 @@ def validate_vector_dimensions(
 
 def check_vector_readiness() -> dict[str, Any]:
     warnings: list[str] = []
+    expected_shared_model = "gemini-embedding-2"
     if not is_db_configured():
         warnings.append("DATABASE_URL / SQL_* not configured; PostgreSQL pgvector persistence unavailable.")
-    if settings.embedding_model == "BAAI/bge-small-en-v1.5" and settings.embedding_dim == 384:
+    if not isinstance(settings.embedding_dim, int) or isinstance(settings.embedding_dim, bool) or settings.embedding_dim <= 0:
+        warnings.append(
+            f"Invalid Python EMBEDDING_DIM={settings.embedding_dim!r}; must be a positive integer."
+        )
+        compat_status = "invalid_embedding_dim"
+    elif settings.embedding_model == "BAAI/bge-small-en-v1.5" and settings.embedding_dim == 384:
         warnings.append(
             "Using Python default BAAI/bge-small-en-v1.5 (384 dims); verify alignment with Node EMBEDDING_MODEL before sharing vector indexes."
         )
+        compat_status = "unverified_python_default"
+    elif settings.embedding_model == expected_shared_model and settings.embedding_dim > 0:
+        compat_status = "aligned_with_node_model"
+    else:
+        warnings.append(
+            f"Python EMBEDDING_MODEL={settings.embedding_model} ({settings.embedding_dim} dims) differs from Node default {expected_shared_model}."
+        )
+        compat_status = "mismatch_risk"
     return {
         "db_configured": is_db_configured(),
         "vector_backend": settings.vector_backend,
         "embedding_model": settings.embedding_model,
+        "expected_shared_model": expected_shared_model,
         "embedding_dim": settings.embedding_dim,
+        "embedding_config_valid": compat_status == "aligned_with_node_model",
+        "embedding_compatibility_status": compat_status,
+        "migration_required_on_change": True,
         "fixed_dim_vector_index_created": False,
         "warnings": warnings,
     }

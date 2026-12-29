@@ -65,10 +65,16 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
   const needsReviewStages = Array.isArray(execution.workflow?.needs_review_stages)
     ? execution.workflow.needs_review_stages
     : wfStages.filter((s) => String(s.status || '').toUpperCase() === 'NEEDS_REVIEW').map(stageLabel);
-  const workflowStatus = execution.workflow?.workflow_status
+  let workflowStatus = execution.workflow?.workflow_status
     || ((failedStages.length || blockedStages.length)
       ? (succeededStages.length ? 'PARTIAL' : (failedStages.length ? 'FAILED' : 'BLOCKED'))
       : (execution.workflow?.status || (needsReviewStages.length ? 'NEEDS_REVIEW' : (execution.orchestration_status || execution.status || 'unknown'))));
+  const orchStatusLower = String(execution.orchestration_status || '').toLowerCase();
+  if (String(workflowStatus).toUpperCase() === 'COMPLETED') {
+    if (orchStatusLower === 'failed') workflowStatus = 'FAILED';
+    else if (orchStatusLower === 'partial' || String(execution.rag_status || '').toLowerCase() === 'failed') workflowStatus = 'PARTIAL';
+    else if (orchStatusLower === 'needs_review') workflowStatus = 'NEEDS_REVIEW';
+  }
   const partialCompletion = Boolean(execution.workflow?.partial_completion || String(workflowStatus).toUpperCase() === 'PARTIAL');
   const missingSections = [];
   if (!metrics.length) missingSections.push('verified_metrics');

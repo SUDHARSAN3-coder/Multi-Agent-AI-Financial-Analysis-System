@@ -240,6 +240,7 @@ export function ReportsPage({ execution }: ReportsPageProps) {
             <p className="text-[12.5px] text-ink-muted">
               Generated {new Date(report.generated_at).toLocaleString()} · {dedupeDisplayMetrics(report.metrics || []).length} verified metrics
               {report.workflow_status ? ` · Workflow: ${report.workflow_status}` : ''}
+              {report.partial_completion ? ' (incomplete)' : ''}
             </p>
             {(report.partial_completion || (report.missing_sections && report.missing_sections.length > 0) || (report.failed_stages && report.failed_stages.length > 0)) && (
               <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-ink-secondary space-y-0.5">

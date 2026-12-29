@@ -5,6 +5,53 @@ import { GoogleGenAI } from '@google/genai';
 export const EMBEDDING_MODEL = 'gemini-embedding-2';
 export const DEFAULT_TEXT_MODEL = 'gemini-helium';
 
+export function resolveSharedEmbeddingConfig(env = process.env) {
+  const configuredModel = String(env.EMBEDDING_MODEL ?? '').trim() || EMBEDDING_MODEL;
+  const rawDim = String(env.EMBEDDING_DIM ?? '').trim();
+  const parsedDim = rawDim ? Number(rawDim) : null;
+  const dimIsInteger = parsedDim !== null && Number.isInteger(parsedDim);
+  const dimValid = dimIsInteger && parsedDim > 0 && parsedDim <= 8192;
+
+  if (rawDim && !dimValid) {
+    return {
+      compatible: false,
+      status: 'invalid_embedding_dim',
+      model: configuredModel,
+      expected_model: EMBEDDING_MODEL,
+      dimensions: null,
+      error: `Invalid EMBEDDING_DIM "${rawDim}". Must be an integer between 1 and 8192.`,
+    };
+  }
+  if (configuredModel !== EMBEDDING_MODEL) {
+    return {
+      compatible: false,
+      status: 'embedding_model_mismatch',
+      model: configuredModel,
+      expected_model: EMBEDDING_MODEL,
+      dimensions: dimValid ? parsedDim : null,
+      error: `EMBEDDING_MODEL "${configuredModel}" does not match the active Node embedding model "${EMBEDDING_MODEL}". Refusing to mix incompatible vectors.`,
+    };
+  }
+  if (!dimValid) {
+    return {
+      compatible: false,
+      status: 'embedding_dim_missing',
+      model: configuredModel,
+      expected_model: EMBEDDING_MODEL,
+      dimensions: null,
+      error: 'EMBEDDING_DIM must be explicitly configured as a positive integer shared between Node and Python before generating live pgvector embeddings.',
+    };
+  }
+  return {
+    compatible: true,
+    status: 'aligned',
+    model: configuredModel,
+    expected_model: EMBEDDING_MODEL,
+    dimensions: parsedDim,
+    error: null,
+  };
+}
+
 let cachedClient = null;
 let cachedKey = '';
 

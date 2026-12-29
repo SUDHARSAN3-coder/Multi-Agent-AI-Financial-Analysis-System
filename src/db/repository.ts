@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { and, asc, desc, eq, gte, sql } from 'drizzle-orm';
 import { db, redactDbError } from './index.ts';
 import {
+  aiEvaluationRuns,
   aiExecutionHistory,
   analysisExecutions,
   chatConversations,
@@ -793,9 +794,27 @@ export async function recordDisagreementReview(
 ) {
   const uid = assertValidOwnerId(userId, 'recordDisagreementReview');
   const reviewId = String(entry.review_id || crypto.randomUUID());
+  const disagreementId = String(entry.disagreement_id);
+  const itemId = entry.item_id ? String(entry.item_id) : null;
   const status = entry.status === 'open' ? 'open' : 'reviewed';
+  const note = entry.note ? String(entry.note).slice(0, 2000) : null;
+  const reviewedBy = entry.reviewed_by ? String(entry.reviewed_by).slice(0, 200) : null;
+  const reviewerUid = entry.reviewer_uid ? String(entry.reviewer_uid).slice(0, 200) : null;
   const reviewedAt = entry.reviewed_at ? new Date(entry.reviewed_at) : new Date();
   const safeReviewedAt = Number.isNaN(reviewedAt.getTime()) ? new Date() : reviewedAt;
+
+  const formatReview = (row: typeof disagreementReviews.$inferSelect, duplicatePrevented = false) => ({
+    review_id: row.reviewId,
+    execution_id: row.executionId,
+    disagreement_id: row.disagreementId,
+    item_id: row.itemId,
+    status: row.status,
+    note: row.note,
+    reviewed_by: row.reviewedBy,
+    reviewer_uid: row.reviewerUid,
+    reviewed_at: toIso(row.reviewedAt),
+    duplicate_prevented: duplicatePrevented,
+  });
 
   try {
     return await db.transaction(async (tx) => {
@@ -810,37 +829,80 @@ export async function recordDisagreementReview(
         throw forbidden;
       }
 
+      const existingById = await tx
+        .select()
+        .from(disagreementReviews)
+        .where(
+          and(
+            eq(disagreementReviews.userId, uid),
+            eq(disagreementReviews.executionId, executionId),
+            eq(disagreementReviews.reviewId, reviewId),
+          ),
+        )
+        .limit(1);
+      if (existingById[0]) {
+        return formatReview(existingById[0], true);
+      }
+
+      const existingByContent = await tx
+        .select()
+        .from(disagreementReviews)
+        .where(
+          and(
+            eq(disagreementReviews.userId, uid),
+            eq(disagreementReviews.executionId, executionId),
+            eq(disagreementReviews.disagreementId, disagreementId),
+            itemId !== null ? eq(disagreementReviews.itemId, itemId) : sql`${disagreementReviews.itemId} IS NULL`,
+            eq(disagreementReviews.status, status),
+            note !== null ? eq(disagreementReviews.note, note) : sql`${disagreementReviews.note} IS NULL`,
+            reviewerUid !== null ? eq(disagreementReviews.reviewerUid, reviewerUid) : sql`${disagreementReviews.reviewerUid} IS NULL`,
+          ),
+        )
+        .limit(1);
+      if (existingByContent[0]) {
+        return formatReview(existingByContent[0], true);
+      }
+
       const [saved] = await tx
         .insert(disagreementReviews)
         .values({
           reviewId,
           userId: uid,
           executionId,
-          disagreementId: String(entry.disagreement_id),
-          itemId: entry.item_id ? String(entry.item_id) : null,
+          disagreementId,
+          itemId,
           status,
-          note: entry.note ? String(entry.note).slice(0, 2000) : null,
-          reviewedBy: entry.reviewed_by ? String(entry.reviewed_by).slice(0, 200) : null,
-          reviewerUid: entry.reviewer_uid ? String(entry.reviewer_uid).slice(0, 200) : null,
+          note,
+          reviewedBy,
+          reviewerUid,
           reviewedAt: safeReviewedAt,
         })
+        .onConflictDoNothing({ target: disagreementReviews.reviewId })
         .returning();
 
-      return {
-        review_id: saved.reviewId,
-        execution_id: saved.executionId,
-        disagreement_id: saved.disagreementId,
-        item_id: saved.itemId,
-        status: saved.status,
-        note: saved.note,
-        reviewed_by: saved.reviewedBy,
-        reviewer_uid: saved.reviewerUid,
-        reviewed_at: toIso(saved.reviewedAt),
-      };
+      if (!saved) {
+        const [reloaded] = await tx
+          .select()
+          .from(disagreementReviews)
+          .where(
+            and(
+              eq(disagreementReviews.userId, uid),
+              eq(disagreementReviews.executionId, executionId),
+              eq(disagreementReviews.reviewId, reviewId),
+            ),
+          )
+          .limit(1);
+        if (reloaded) return formatReview(reloaded, true);
+        const conflict = new Error('Review ID conflict detected.');
+        (conflict as Error & { status?: number }).status = 409;
+        throw conflict;
+      }
+
+      return formatReview(saved, false);
     });
   } catch (error) {
     const code = (error as Error & { status?: number })?.status;
-    if (code === 403 || code === 404) throw error;
+    if (code === 403 || code === 404 || code === 409) throw error;
     wrapDbError('recordDisagreementReview', error);
   }
 }
@@ -871,6 +933,117 @@ export async function listDisagreementReviews(userId: number, executionId: strin
     }));
   } catch (error) {
     wrapDbError('listDisagreementReviews', error);
+  }
+}
+
+// ------------------------------------------------------------
+// Persistent AI Trustworthiness Evaluation Runs (existing ai_evaluation_runs schema)
+// ------------------------------------------------------------
+export async function saveAiEvaluationRun(
+  userId: number,
+  runRecord: Record<string, unknown>,
+) {
+  const uid = assertValidOwnerId(userId, 'saveAiEvaluationRun');
+  const runId = String(runRecord.run_id || crypto.randomUUID());
+  const trigger = runRecord.trigger === 'scheduled' ? 'scheduled' : 'manual';
+  const status = String(runRecord.status || 'REVIEW');
+  const scoreRaw = Number(runRecord.overall_reliability_score);
+  const overallReliabilityScore = Number.isFinite(scoreRaw) ? scoreRaw : null;
+  const createdAt = runRecord.timestamp ? new Date(String(runRecord.timestamp)) : new Date();
+  const safeCreatedAt = Number.isNaN(createdAt.getTime()) ? new Date() : createdAt;
+
+  try {
+    const [inserted] = await db
+      .insert(aiEvaluationRuns)
+      .values({
+        runId,
+        userId: uid,
+        trigger,
+        status,
+        overallReliabilityScore,
+        resultJson: runRecord,
+        createdAt: safeCreatedAt,
+      })
+      .onConflictDoNothing({ target: aiEvaluationRuns.runId })
+      .returning();
+
+    if (!inserted) {
+      const [existing] = await db
+        .select()
+        .from(aiEvaluationRuns)
+        .where(and(eq(aiEvaluationRuns.userId, uid), eq(aiEvaluationRuns.runId, runId)))
+        .limit(1);
+      if (existing) {
+        return {
+          ...(existing.resultJson as Record<string, unknown>),
+          run_id: existing.runId,
+          duplicate_prevented: true,
+        };
+      }
+      const conflict = new Error('Evaluation run ID conflict detected.');
+      (conflict as Error & { status?: number }).status = 409;
+      throw conflict;
+    }
+
+    return {
+      ...(inserted.resultJson as Record<string, unknown>),
+      run_id: inserted.runId,
+      duplicate_prevented: false,
+    };
+  } catch (error) {
+    const code = (error as Error & { status?: number })?.status;
+    if (code === 409) throw error;
+    wrapDbError('saveAiEvaluationRun', error);
+  }
+}
+
+export async function getLatestAiEvaluationRun(userId: number) {
+  const uid = assertValidOwnerId(userId, 'getLatestAiEvaluationRun');
+  try {
+    const rows = await db
+      .select()
+      .from(aiEvaluationRuns)
+      .where(eq(aiEvaluationRuns.userId, uid))
+      .orderBy(desc(aiEvaluationRuns.createdAt))
+      .limit(1);
+    if (!rows[0]) return null;
+    const r = rows[0];
+    return {
+      ...(r.resultJson as Record<string, unknown>),
+      run_id: r.runId,
+      timestamp: (r.resultJson as Record<string, unknown>)?.timestamp || toIso(r.createdAt),
+      trigger: r.trigger,
+      status: r.status,
+      overall_reliability_score: r.overallReliabilityScore,
+    };
+  } catch (error) {
+    wrapDbError('getLatestAiEvaluationRun', error);
+  }
+}
+
+export async function listAiEvaluationRuns(userId: number, limit = 15) {
+  const uid = assertValidOwnerId(userId, 'listAiEvaluationRuns');
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 15, 25));
+  try {
+    const rows = await db
+      .select()
+      .from(aiEvaluationRuns)
+      .where(eq(aiEvaluationRuns.userId, uid))
+      .orderBy(desc(aiEvaluationRuns.createdAt))
+      .limit(safeLimit);
+    return rows.map((r) => {
+      const payload = (r.resultJson || {}) as Record<string, unknown>;
+      return {
+        ...payload,
+        run_id: r.runId,
+        timestamp: payload.timestamp || toIso(r.createdAt),
+        trigger: r.trigger,
+        status: r.status,
+        overall_reliability_score: r.overallReliabilityScore,
+      };
+    });
+  } catch (error) {
+    wrapDbError('listAiEvaluationRuns', error);
   }
 }
 

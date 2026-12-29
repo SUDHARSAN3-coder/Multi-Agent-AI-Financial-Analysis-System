@@ -12,6 +12,7 @@ const memComparisons = new Map();
 const memChats = new Map();
 const memUsageByDoc = new Map();
 const memDisagreementReviews = new Map();
+const memEvaluationRuns = new Map();
 const memAiHistory = [];
 const memCompanies = new Map();
 let nextCompanyId = 1;
@@ -247,16 +248,38 @@ export async function recordDisagreementReview(userId, executionId, entry = {}) 
   }
   const key = userKey(userId, executionId);
   const list = memDisagreementReviews.get(key) || [];
+  const reviewId = String(entry.review_id || crypto.randomUUID());
+  const disagreementId = String(entry.disagreement_id || '');
+  const itemId = entry.item_id ? String(entry.item_id) : null;
+  const status = entry.status === 'open' ? 'open' : 'reviewed';
+  const note = entry.note ? String(entry.note).slice(0, 2000) : null;
+  const reviewedBy = entry.reviewed_by ? String(entry.reviewed_by).slice(0, 200) : null;
+  const reviewerUid = entry.reviewer_uid ? String(entry.reviewer_uid).slice(0, 200) : null;
+
+  const existing = list.find(
+    (r) =>
+      r.review_id === reviewId ||
+      (r.disagreement_id === disagreementId &&
+        r.item_id === itemId &&
+        r.status === status &&
+        r.note === note &&
+        r.reviewer_uid === reviewerUid),
+  );
+  if (existing) {
+    return { ...existing, duplicate_prevented: true };
+  }
+
   const saved = {
-    review_id: String(entry.review_id || crypto.randomUUID()),
+    review_id: reviewId,
     execution_id: executionId,
-    disagreement_id: String(entry.disagreement_id || ''),
-    item_id: entry.item_id ? String(entry.item_id) : null,
-    status: entry.status === 'open' ? 'open' : 'reviewed',
-    note: entry.note ? String(entry.note).slice(0, 2000) : null,
-    reviewed_by: entry.reviewed_by ? String(entry.reviewed_by).slice(0, 200) : null,
-    reviewer_uid: entry.reviewer_uid ? String(entry.reviewer_uid).slice(0, 200) : null,
+    disagreement_id: disagreementId,
+    item_id: itemId,
+    status,
+    note,
+    reviewed_by: reviewedBy,
+    reviewer_uid: reviewerUid,
     reviewed_at: entry.reviewed_at ? String(entry.reviewed_at) : nowIso(),
+    duplicate_prevented: false,
   };
   list.unshift(saved);
   memDisagreementReviews.set(key, list);
@@ -266,6 +289,42 @@ export async function recordDisagreementReview(userId, executionId, entry = {}) 
 export async function listDisagreementReviews(userId, executionId) {
   if (isDbConfigured) return pgRepo.listDisagreementReviews(userId, executionId);
   return memDisagreementReviews.get(userKey(userId, executionId)) || [];
+}
+
+export async function saveEvaluationRunRecord(userId, runRecord = {}) {
+  if (isDbConfigured) {
+    const saved = await pgRepo.saveAiEvaluationRun(userId, runRecord);
+    return { saved, backend: 'postgresql', durable: true, duplicate_prevented: Boolean(saved?.duplicate_prevented) };
+  }
+  const key = String(userId);
+  const list = memEvaluationRuns.get(key) || [];
+  const runId = String(runRecord.run_id || crypto.randomUUID());
+  const existing = list.find((r) => r.run_id === runId);
+  if (existing) {
+    return { saved: { ...existing, duplicate_prevented: true }, backend: 'in_memory', durable: false, duplicate_prevented: true };
+  }
+  const entry = { ...runRecord, run_id: runId };
+  list.unshift(entry);
+  if (list.length > 25) list.length = 25;
+  memEvaluationRuns.set(key, list);
+  return { saved: { ...entry, duplicate_prevented: false }, backend: 'in_memory', durable: false, duplicate_prevented: false };
+}
+
+export async function getLatestEvaluationRunRecord(userId) {
+  if (isDbConfigured) return pgRepo.getLatestAiEvaluationRun(userId);
+  const list = memEvaluationRuns.get(String(userId)) || [];
+  return list[0] || null;
+}
+
+export async function listEvaluationRunRecords(userId, limit = 15) {
+  if (isDbConfigured) return pgRepo.listAiEvaluationRuns(userId, limit);
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 15, 25));
+  const list = memEvaluationRuns.get(String(userId)) || [];
+  return list.slice(0, safeLimit);
+}
+
+export function resetEvaluationRunsMemoryForTests() {
+  memEvaluationRuns.clear();
 }
 
 function usageKey(docId, userId) {

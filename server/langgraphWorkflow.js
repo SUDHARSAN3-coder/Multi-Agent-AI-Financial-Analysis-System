@@ -11,6 +11,7 @@
 // guaranteeing that failed stages never allow unvalidated downstream computation.
 import { Annotation, StateGraph, START, END, MemorySaver } from '@langchain/langgraph';
 import { redactSecrets } from './aiRouter.js';
+import { recordWorkflowTrace } from './langsmithTracer.js';
 
 export const STAGE_DEFINITIONS = [
   { stage_number: 1, key: 'document_intelligence', agent_name: 'Document Intelligence Agent', output_slot: 'document_agent' },
@@ -620,6 +621,33 @@ export async function runLangGraphSixAgentWorkflow({
 
     const compatWorkflowStatus = failedStages.length > 0 ? 'FAILED' : workflowStatus;
 
+    const totalDurationMs = finalState.stages.reduce((acc, s) => acc + (Number(s.execution_duration) || 0), 0);
+    await recordWorkflowTrace({
+      workflow_id: workflowId,
+      execution_id: executionId,
+      user_id: userId,
+      run_name: 'six_agent_financial_workflow',
+      run_type: 'chain',
+      status: workflowStatus,
+      duration_ms: totalDurationMs,
+      inputs: {
+        execution_id: executionId,
+        filename: doc?.filename || null,
+        resumed: Boolean(resumeFromWorkflow),
+        retry_from_stage: resumeFromWorkflow ? effectiveRetryStage : null,
+      },
+      outputs: {
+        workflow_status: workflowStatus,
+        partial_completion: partialCompletion,
+        succeeded_stages: succeededStages,
+        failed_stages: failedStages,
+        blocked_stages: blockedStages,
+        needs_review_stages: needsReviewStages,
+      },
+      stages: finalState.stages,
+      error: finalState.stageErrors.length ? finalState.stageErrors[0].error : null,
+    });
+
     return {
       workflow: {
         workflow_id: workflowId,
@@ -1080,6 +1108,29 @@ export async function runLangGraphResearchWorkflow({
     : (completedCount > 0 || Object.keys(finalState.agentOutputs || {}).length > 0 || finalState.evidenceVerified)
       ? 'PARTIAL'
       : 'FAILED';
+
+  const researchTotalDurationMs = statusEntries.reduce((acc, s) => acc + (Number(s.duration_ms) || 0), 0);
+  await recordWorkflowTrace({
+    workflow_id: threadId,
+    execution_id: executionId,
+    user_id: options?.userId ?? null,
+    run_name: 'research_query_workflow',
+    run_type: 'chain',
+    status: workflowStatus,
+    duration_ms: researchTotalDurationMs,
+    inputs: {
+      execution_id: executionId,
+      intent: finalState.intent,
+      required_agents: finalState.requiredAgents,
+    },
+    outputs: {
+      status: workflowStatus,
+      evidence_verified: finalState.evidenceVerified,
+      conflicts_count: finalState.conflicts.length,
+      provenance_count: finalState.provenance.length,
+    },
+    error: finalState.agentErrors.length ? finalState.agentErrors[0].error : null,
+  });
 
   return {
     orchestration_engine: 'langgraph.js',

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import {
   extractPeriods,
@@ -148,8 +148,9 @@ await test('CSV extraction does not leak monetary value 2000 as a reporting peri
 });
 
 await test('XLSX extraction handles monetary values and preserves FY2023/FY2024 periods', async () => {
-  const wb = XLSX.utils.book_new();
-  const ws = XLSX.utils.aoa_to_sheet([
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Financials');
+  ws.addRows([
     ['Acme Corp Standalone Financial Results (in INR crore)'],
     ['Particulars', 'FY2023', 'FY2024'],
     ['Revenue from operations', 800, 960],
@@ -159,8 +160,7 @@ await test('XLSX extraction handles monetary values and preserves FY2023/FY2024 
     ['Shareholders equity', 900, 1050],
     ['Operating cash flow', 120, 150],
   ]);
-  XLSX.utils.book_append_sheet(wb, ws, 'Financials');
-  const xlsxBuf = Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+  const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
   const parsed = await parseDocumentBuffer(xlsxBuf, 'acme.xlsx');
   assert.ok(!parsed.document_metadata.detected_periods.includes('2000'));
   assert.ok(parsed.document_metadata.detected_periods.includes('FY2023'));

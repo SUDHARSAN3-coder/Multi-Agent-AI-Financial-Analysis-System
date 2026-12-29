@@ -49,3 +49,24 @@ If the model, model artifact, text preprocessing, or embedding behavior changes,
 increment the version and use a new collection name, then re-index the source
 documents. Do not mix vectors produced by different embedding configurations
 in the same collection.
+
+## Shared PostgreSQL + pgvector Contract (Node.js & Python)
+
+- Both Node.js (`server/geminiClient.js`, `server/vectorStore.js`) and Python
+  (`python_backend/app/config.py`, `python_backend/app/db.py`) must explicitly share:
+  - `EMBEDDING_MODEL=gemini-embedding-2` (or an explicitly agreed shared model)
+  - `EMBEDDING_DIM=<positive integer>` (matching the model's exact output dimension, `1..8192`)
+- **Fail-safe guard:** Node.js refuses to invoke live embedding generation when `EMBEDDING_DIM` is missing/invalid or `EMBEDDING_MODEL` disagrees with the active Node model (`embedding_dim_missing`, `invalid_embedding_dim`, `embedding_model_mismatch`). Existing stored vectors are never modified or mixed.
+- **Note on Python default:** Without env vars, Python defaults to `BAAI/bge-small-en-v1.5` (`384` dims) and reports `embedding_compatibility_status: "unverified_python_default"`. Set matching env vars before sharing a pgvector index.
+
+## Future Migration Procedure for Incompatible Stored Vectors
+
+When changing `EMBEDDING_MODEL` or `EMBEDDING_DIM` on a database containing existing `document_chunks.embedding` rows:
+
+1. **Do NOT alter or overwrite existing rows in place.** Keep existing vectors readable for audit and fallback.
+2. Take a full PostgreSQL backup/snapshot of `document_chunks`.
+3. Provision a new versioned vector column or table (e.g., `document_chunks_v2` with explicit `vector(<NEW_DIM>)`) via an approved forward migration + rollback script.
+4. Backfill embeddings from original immutable document text using the new single shared model/dimension (`EMBEDDING_MODEL` + `EMBEDDING_DIM`), validating every vector's length and finiteness before insert.
+5. Verify parity (chunk counts, zero dimension mismatches, retrieval eval recall/MRR comparison) before switching application reads/writes to the new column/table.
+6. Only drop or archive the old column/table after explicit staging/production sign-off.
+
