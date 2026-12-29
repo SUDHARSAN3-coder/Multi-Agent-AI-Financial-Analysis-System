@@ -51,16 +51,50 @@ def _env_float(name: str, default: float, *, minimum: float | None = None, maxim
     return val
 
 
+import logging
+from urllib.parse import urlparse, parse_qs
+
+def _parse_database_url(raw_url: str | None) -> tuple[str | None, str | None]:
+    if not raw_url or not raw_url.strip():
+        return None, "empty"
+    trimmed = raw_url.strip()
+    if any(ch.isspace() for ch in trimmed):
+        return None, "contains_whitespace"
+    
+    try:
+        parsed = urlparse(trimmed)
+    except Exception:
+        return None, "invalid_url"
+    
+    if parsed.scheme not in {"postgres", "postgresql"}:
+        return None, "unsupported_scheme"
+    
+    hostname = parsed.hostname
+    query_params = parse_qs(parsed.query)
+    unix_host = query_params.get("host", [""])[0]
+    has_unix_socket = unix_host.startswith("/")
+    
+    if not hostname and not has_unix_socket:
+        return None, "missing_host"
+        
+    return trimmed, None
+
+
 def _build_database_url() -> str:
     direct = _env_str("DATABASE_URL", "")
     if direct:
-        return direct
+        valid_url, reason = _parse_database_url(direct)
+        if valid_url:
+            return valid_url
+        else:
+            logging.warning("Ignoring invalid DATABASE_URL (reason: %s); falling back to SQL_* fields.", reason)
+            
     host = _env_str("SQL_HOST", "")
     port = str(_env_int("SQL_PORT", 5432, minimum=1, maximum=65535))
     db_name = _env_str("SQL_DB_NAME", "")
     user = _env_str("SQL_USER", "")
     password = _env_str("SQL_PASSWORD", "")
-    if not (host and db_name and user and password):
+    if not (host and db_name and user and password) or any(ch.isspace() for ch in host):
         return ""
     return f"postgresql://{quote_plus(user)}:{quote_plus(password)}@{host}:{port}/{quote_plus(db_name)}"
 

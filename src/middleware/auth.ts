@@ -6,6 +6,7 @@ import {
   isLocalDemoAuthEnabled,
 } from '../lib/firebase-admin.ts';
 import { getOrCreateUser, type DbUser } from '../db/users.ts';
+import { redactDbError } from '../db/index.ts';
 
 export interface AuthRequest extends Request {
   user?: DecodedIdToken;
@@ -54,7 +55,7 @@ export const requireAuth = async (
       );
       next();
     } catch (error) {
-      console.error('Failed to sync local demo user record:', error);
+      console.error('Failed to sync local demo user record:', redactDbError(error));
       res.status(503).json({ detail: 'Database service unavailable. Please try again later.' });
     }
     return;
@@ -74,7 +75,7 @@ export const requireAuth = async (
   try {
     decoded = await adminAuth.verifyIdToken(token);
   } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
+    console.error('Error verifying Firebase ID token:', redactDbError(error));
     res.status(401).json({ detail: 'Unauthorized: Invalid or expired token.', error: 'Unauthorized: Invalid token' });
     return;
   }
@@ -89,7 +90,7 @@ export const requireAuth = async (
     );
     next();
   } catch (error) {
-    console.error('Failed to sync authenticated user record:', error);
+    console.error('Failed to sync authenticated user record:', redactDbError(error));
     res.status(503).json({ detail: 'Database service unavailable. Please try again later.' });
   }
 };

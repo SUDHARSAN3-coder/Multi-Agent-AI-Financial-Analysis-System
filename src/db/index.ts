@@ -55,28 +55,118 @@ export function validateVectorDimensions(
   return { valid: true, dimensions: vector.length, expectedDimensions: expected, reason: null };
 }
 
-const parseSqlPort = (): number => {
-  const parsed = Number.parseInt(String(process.env['SQL_PORT'] ?? ''), 10);
+export interface DatabaseUrlValidationResult {
+  valid: boolean;
+  connectionString?: string;
+  reason?: string;
+}
+
+export function parseDatabaseUrl(rawUrl?: string): DatabaseUrlValidationResult {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return { valid: false, reason: 'empty' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: 'empty' };
+  }
+  if (/\s/.test(trimmed)) {
+    return { valid: false, reason: 'contains_whitespace' };
+  }
+
+  let urlForParsing = trimmed;
+  if (urlForParsing.includes('@/')) {
+    urlForParsing = urlForParsing.replace('@/', '@__socket_placeholder__/');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(urlForParsing);
+  } catch {
+    return { valid: false, reason: 'invalid_url' };
+  }
+
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    return { valid: false, reason: 'unsupported_scheme' };
+  }
+
+  const hostname = parsed.hostname;
+  const hasHost = hostname && hostname !== '__socket_placeholder__';
+  const hasUnixSocketHost = parsed.searchParams.get('host')?.startsWith('/');
+
+  if (!hasHost && !hasUnixSocketHost) {
+    return { valid: false, reason: 'missing_host' };
+  }
+
+  return { valid: true, connectionString: trimmed };
+}
+
+export interface ResolvedDbConfig {
+  mode: 'url' | 'fields' | 'none';
+  connectionString?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  password?: string;
+  database?: string;
+  warning?: string | null;
+}
+
+export function parseSqlPort(rawPort?: string): number {
+  const p = rawPort ?? process.env['SQL_PORT'];
+  const parsed = Number.parseInt(String(p ?? ''), 10);
   if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) return parsed;
   return 5432;
-};
+}
 
-const hasDatabaseUrl = (): boolean => Boolean(process.env['DATABASE_URL']?.trim());
+export function resolveDbConfig(env: NodeJS.ProcessEnv = process.env): ResolvedDbConfig {
+  const rawUrl = env['DATABASE_URL'];
+  let warning: string | null = null;
 
-const hasSqlFields = (): boolean =>
-  Boolean(
-    process.env['SQL_HOST'] &&
-      process.env['SQL_USER'] &&
-      process.env['SQL_PASSWORD'] &&
-      process.env['SQL_DB_NAME'],
-  );
+  if (rawUrl && rawUrl.trim()) {
+    const validation = parseDatabaseUrl(rawUrl);
+    if (validation.valid && validation.connectionString) {
+      return { mode: 'url', connectionString: validation.connectionString, warning: null };
+    } else {
+      warning = `Ignored invalid DATABASE_URL due to reason: ${validation.reason || 'unknown'}`;
+    }
+  }
 
-const hasSqlEnv = (): boolean => hasDatabaseUrl() || hasSqlFields();
+  const host = env['SQL_HOST']?.trim();
+  const user = env['SQL_USER'];
+  const password = env['SQL_PASSWORD'];
+  const database = env['SQL_DB_NAME'];
+  const port = parseSqlPort(env['SQL_PORT']);
 
-export const isDbConfigured: boolean = hasSqlEnv();
+  if (host && !/\s/.test(host)) {
+    return {
+      mode: 'fields',
+      host,
+      port,
+      user,
+      password,
+      database,
+      warning,
+    };
+  }
+
+  return { mode: 'none', warning };
+}
+
+export function hasDatabaseUrl(): boolean {
+  const resolved = resolveDbConfig();
+  return resolved.mode === 'url';
+}
+
+export function hasSqlEnv(): boolean {
+  const resolved = resolveDbConfig();
+  return resolved.mode !== 'none';
+}
+
+export const isDbConfigured: boolean = resolveDbConfig().mode !== 'none';
 
 export const createPool = (): Pool => {
-  if (!isDbConfigured) {
+  const resolved = resolveDbConfig();
+  if (resolved.mode === 'none') {
     return {
       query: async () => ({ rows: [] }),
       connect: async () => ({ query: async () => ({ rows: [] }), release: () => {} }),
@@ -84,21 +174,24 @@ export const createPool = (): Pool => {
     } as unknown as Pool;
   }
 
+  if (resolved.warning) {
+    console.warn('[AI Studio] Database warning:', resolved.warning);
+  }
+
   if (!global._postgresPool) {
-    const databaseUrl = process.env['DATABASE_URL']?.trim();
-    const poolConfig = databaseUrl
+    const poolConfig = resolved.mode === 'url' && resolved.connectionString
       ? {
-          connectionString: databaseUrl,
+          connectionString: resolved.connectionString,
           max: 10,
           idleTimeoutMillis: 30000,
           connectionTimeoutMillis: 15000,
         }
       : {
-          host: process.env['SQL_HOST'],
-          port: parseSqlPort(),
-          user: process.env['SQL_USER'],
-          password: process.env['SQL_PASSWORD'],
-          database: process.env['SQL_DB_NAME'],
+          host: resolved.host,
+          port: resolved.port,
+          user: resolved.user,
+          password: resolved.password,
+          database: resolved.database,
           max: 10,
           idleTimeoutMillis: 30000,
           connectionTimeoutMillis: 15000,
