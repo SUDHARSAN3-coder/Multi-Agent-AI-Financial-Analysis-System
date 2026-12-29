@@ -16,6 +16,7 @@ import {
   parseNumericValue,
   periodSortKey,
   resolveHeadlineKpi,
+  resolveOverviewCardState,
   REVENUE_PRIORITY,
   selectLatestPeriodMetrics,
   selectPreferredRevenueMetric,
@@ -262,5 +263,293 @@ test('Stage 1: humanizeMetricName returns clean labels for all separated Phase A
     assert.equal(humanizeMetricName(key), label);
   }
 });
+
+test('Overview card states: Verified and Derived include originalLabel and citation', () => {
+  const verifiedRev = {
+    name: 'operating_revenue',
+    original_label: 'Revenue from operations',
+    value: 162990,
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 276,
+    table_id: 'PL-1',
+    validation_status: 'validated',
+    verification_status: 'VERIFIED',
+  };
+  const derivedLiab = {
+    name: 'total_liabilities',
+    original_label: 'Total Liabilities (NC + C)',
+    value: 52700,
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 275,
+    validation_status: 'calculated_from_validated',
+    verification_status: 'DERIVED',
+  };
+
+  const revCard = resolveOverviewCardState(
+    { key: 'revenue', altKeys: ['operating_revenue', 'total_revenue'], label: 'Revenue' },
+    {
+      verifiedByName: { operating_revenue: verifiedRev },
+      allMetrics: [verifiedRev],
+      activeScope: 'consolidated',
+      activePeriod: 'FY2025',
+    },
+  );
+  assert.equal(revCard.state, 'Verified');
+  assert.equal(revCard.originalLabel, 'Revenue from operations');
+  assert.match(revCard.citation, /FY2025/);
+  assert.match(revCard.citation, /p\.\s*276/);
+  assert.match(revCard.citation, /Table PL-1/);
+
+  const liabCard = resolveOverviewCardState(
+    { key: 'total_liabilities', label: 'Total Liabilities' },
+    {
+      verifiedByName: { total_liabilities: derivedLiab },
+      allMetrics: [derivedLiab],
+      activeScope: 'consolidated',
+      activePeriod: 'FY2025',
+    },
+  );
+  assert.equal(liabCard.state, 'Derived');
+  assert.equal(liabCard.originalLabel, 'Total Liabilities (NC + C)');
+});
+
+test('Overview card states: all 6 unavailable/review reasons resolve accurately', () => {
+  const base = {
+    name: 'total_assets',
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 274,
+  };
+
+  // 1. Not extracted
+  const notExtracted = resolveOverviewCardState(
+    { key: 'total_assets', label: 'Total Assets' },
+    { verifiedByName: {}, allMetrics: [], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(notExtracted.state, 'Unavailable');
+  assert.equal(notExtracted.reason, 'Not extracted');
+
+  // 2. Conflicting source values -> Needs review
+  const conflictMetric = {
+    ...base,
+    value: 148903,
+    validation_status: 'needs_review',
+    verification_status: 'NEEDS_REVIEW',
+    has_duplicate_conflict: true,
+    conflicting_values: [{ value: 148903, page: 274 }, { value: 124936, page: 194 }],
+  };
+  const conflictCard = resolveOverviewCardState(
+    { key: 'total_assets', label: 'Total Assets' },
+    { verifiedByName: {}, allMetrics: [conflictMetric], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(conflictCard.state, 'Needs review');
+  assert.equal(conflictCard.reason, 'Conflicting source values');
+  assert.equal(conflictCard.conflictingValues.length, 2);
+
+  // 3. Review required without conflict -> Needs review (Verification failed)
+  const reviewMetric = {
+    ...base,
+    value: 148903,
+    validation_status: 'review_required',
+    verification_status: 'NEEDS_REVIEW',
+  };
+  const reviewCard = resolveOverviewCardState(
+    { key: 'total_assets', label: 'Total Assets' },
+    { verifiedByName: {}, allMetrics: [reviewMetric], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(reviewCard.state, 'Needs review');
+  assert.equal(reviewCard.reason, 'Verification failed');
+
+  // 4. Insufficient evidence (missing unit and location)
+  const noEvidenceMetric = {
+    name: 'total_assets',
+    value: 148903,
+    currency: '',
+    unit: '',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    validation_status: 'rejected',
+  };
+  const noEvidenceCard = resolveOverviewCardState(
+    { key: 'total_assets', label: 'Total Assets' },
+    { verifiedByName: {}, allMetrics: [noEvidenceMetric], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(noEvidenceCard.state, 'Unavailable');
+  assert.equal(noEvidenceCard.reason, 'Insufficient evidence');
+
+  // 5. Verification failed (has evidence, rejected)
+  const failedVerifMetric = {
+    ...base,
+    value: 148903,
+    validation_status: 'rejected',
+    verification_status: 'REJECTED',
+  };
+  const failedVerifCard = resolveOverviewCardState(
+    { key: 'total_assets', label: 'Total Assets' },
+    { verifiedByName: {}, allMetrics: [failedVerifMetric], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(failedVerifCard.state, 'Unavailable');
+  assert.equal(failedVerifCard.reason, 'Verification failed');
+
+  // 6. Period mismatch
+  const priorPeriodMetric = {
+    ...base,
+    period: 'FY2024',
+    value: 137814,
+    validation_status: 'validated',
+  };
+  const periodMismatch = resolveOverviewCardState(
+    { key: 'total_assets', label: 'Total Assets' },
+    { verifiedByName: {}, allMetrics: [priorPeriodMetric], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(periodMismatch.state, 'Unavailable');
+  assert.match(periodMismatch.reason, /Period mismatch/);
+  assert.match(periodMismatch.citation, /FY2024/);
+
+  // 7. Scope mismatch
+  const standaloneMetric = {
+    ...base,
+    reporting_scope: 'standalone',
+    value: 124936,
+    validation_status: 'validated',
+  };
+  const scopeMismatch = resolveOverviewCardState(
+    { key: 'total_assets', label: 'Total Assets' },
+    { verifiedByName: {}, allMetrics: [standaloneMetric], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(scopeMismatch.state, 'Unavailable');
+  assert.match(scopeMismatch.reason, /Scope mismatch/);
+  assert.match(scopeMismatch.citation, /standalone/i);
+});
+
+test('Canonical separation: total_debt never uses total_liabilities; cash_and_equivalents never uses operating_cash_flow', () => {
+  const base = {
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 275,
+    validation_status: 'validated',
+  };
+  const totalLiabilities = { ...base, name: 'total_liabilities', value: 52700 };
+  const ocf = { ...base, name: 'operating_cash_flow', value: 35694 };
+  const cgo = { ...base, name: 'cash_generated_from_operations', value: 41296 };
+  const pbt = { ...base, name: 'profit_before_tax', value: 37608 };
+  const totalIncome = { ...base, name: 'total_income', value: 166590 };
+
+  const debtCard = resolveOverviewCardState(
+    { key: 'total_debt', label: 'Total Debt' },
+    { verifiedByName: { total_liabilities: totalLiabilities }, allMetrics: [totalLiabilities], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(debtCard.state, 'Unavailable');
+  assert.equal(debtCard.metric, null);
+
+  const cashCard = resolveOverviewCardState(
+    { key: 'cash_and_equivalents', altKeys: ['cash_and_cash_equivalents'], label: 'Cash & Equivalents' },
+    { verifiedByName: { operating_cash_flow: ocf, cash_generated_from_operations: cgo }, allMetrics: [ocf, cgo], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(cashCard.state, 'Unavailable');
+  assert.equal(cashCard.metric, null);
+
+  const patCard = resolveOverviewCardState(
+    { key: 'net_profit', altKeys: ['profit_after_tax'], label: 'Net Profit' },
+    { verifiedByName: { profit_before_tax: pbt }, allMetrics: [pbt], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(patCard.state, 'Unavailable');
+  assert.equal(patCard.metric, null);
+
+  const revCard = resolveOverviewCardState(
+    { key: 'revenue', altKeys: ['operating_revenue', 'total_revenue'], label: 'Revenue' },
+    { verifiedByName: { total_income: totalIncome }, allMetrics: [totalIncome], activeScope: 'consolidated', activePeriod: 'FY2025' },
+  );
+  assert.equal(revCard.state, 'Unavailable');
+  assert.equal(revCard.metric, null);
+});
+
+test('selectLatestPeriodMetrics respects preferredScope/preferredPeriod and rejects unknown scope', () => {
+  const mk = (name: string, value: number, scope: string, period: string) => ({
+    name,
+    value,
+    currency: 'INR',
+    unit: 'crore',
+    reporting_scope: scope,
+    period,
+    page: 10,
+    validation_status: 'validated',
+  });
+  const list = [
+    mk('revenue', 162990, 'consolidated', 'FY2025'),
+    mk('revenue', 153670, 'consolidated', 'FY2024'),
+    mk('revenue', 136592, 'standalone', 'FY2025'),
+    mk('revenue', 999999, 'unknown', 'FY2025'),
+  ];
+
+  const defaultSel = selectLatestPeriodMetrics(list);
+  assert.equal(defaultSel.scope, 'consolidated');
+  assert.equal(defaultSel.period, 'FY2025');
+  assert.equal(defaultSel.byName.revenue?.value, 162990);
+  assert.ok(!defaultSel.availableScopes.includes('unknown'));
+
+  const standaloneSel = selectLatestPeriodMetrics(list, 'standalone', 'FY2025');
+  assert.equal(standaloneSel.scope, 'standalone');
+  assert.equal(standaloneSel.byName.revenue?.value, 136592);
+
+  const priorSel = selectLatestPeriodMetrics(list, 'consolidated', 'FY2024');
+  assert.equal(priorSel.period, 'FY2024');
+  assert.equal(priorSel.byName.revenue?.value, 153670);
+});
+
+test('isVerifiedMetric rejects conflicts, superseded, and invalid verification_status', () => {
+  const valid = {
+    name: 'revenue',
+    value: 162990,
+    currency: 'INR',
+    unit: 'crore',
+    reporting_scope: 'consolidated',
+    period: 'FY2025',
+    page: 276,
+    validation_status: 'validated',
+    verification_status: 'VERIFIED',
+  };
+  assert.equal(isVerifiedMetric(valid), true);
+  assert.equal(isVerifiedMetric({ ...valid, has_duplicate_conflict: true }), false);
+  assert.equal(isVerifiedMetric({ ...valid, is_conflict: true }), false);
+  assert.equal(isVerifiedMetric({ ...valid, validation_status: 'superseded' }), false);
+  assert.equal(isVerifiedMetric({ ...valid, verification_status: 'NEEDS_REVIEW' }), false);
+  assert.equal(isVerifiedMetric({ ...valid, verification_status: 'REJECTED' }), false);
+});
+
+test('dedupeDisplayMetrics collapses cash_and_cash_equivalents, profit_after_tax, and revenue aliases', () => {
+  const base = {
+    currency: 'INR',
+    unit: 'crore',
+    period: 'FY2025',
+    reporting_scope: 'consolidated',
+    page: 274,
+    validation_status: 'validated',
+  };
+  const deduped = dedupeDisplayMetrics([
+    { ...base, name: 'cash_and_cash_equivalents', value: 24455 },
+    { ...base, name: 'cash_and_equivalents', value: 24455 },
+    { ...base, name: 'profit_after_tax', value: 26750 },
+    { ...base, name: 'net_profit', value: 26750 },
+    { ...base, name: 'revenue', value: 162990 },
+    { ...base, name: 'operating_revenue', value: 162990 },
+  ]);
+  const names = deduped.map((m) => m.name);
+  assert.equal(deduped.length, 3);
+  assert.ok(names.includes('cash_and_equivalents'));
+  assert.ok(names.includes('net_profit'));
+  assert.ok(names.includes('operating_revenue'));
+});
+
 
 

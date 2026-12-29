@@ -270,6 +270,99 @@ function makeExplanation({
 // Agent 4: Normalization Agent (Non-Destructive Canonicalization)
 // Preserves all original validated records intact for auditability.
 // ============================================================
+const NORM_FAMILY_MAP = {
+  revenue: 'profit_and_loss',
+  operating_revenue: 'profit_and_loss',
+  total_income: 'profit_and_loss',
+  other_income: 'profit_and_loss',
+  operating_expenses: 'profit_and_loss',
+  total_expenses: 'profit_and_loss',
+  depreciation: 'profit_and_loss',
+  ebit: 'profit_and_loss',
+  ebitda: 'profit_and_loss',
+  operating_profit: 'profit_and_loss',
+  interest_expenses: 'profit_and_loss',
+  profit_before_tax: 'profit_and_loss',
+  tax_expense: 'profit_and_loss',
+  profit_after_tax: 'profit_and_loss',
+  net_profit: 'profit_and_loss',
+  eps: 'profit_and_loss',
+  diluted_eps: 'profit_and_loss',
+  total_assets: 'balance_sheet',
+  current_assets: 'balance_sheet',
+  non_current_assets: 'balance_sheet',
+  total_liabilities: 'balance_sheet',
+  current_liabilities: 'balance_sheet',
+  non_current_liabilities: 'balance_sheet',
+  total_debt: 'balance_sheet',
+  shareholders_equity: 'balance_sheet',
+  cash_and_equivalents: 'balance_sheet',
+  cash_and_cash_equivalents: 'balance_sheet',
+  operating_cash_flow: 'cash_flow_statement',
+  cash_generated_from_operations: 'cash_flow_statement',
+  investing_cash_flow: 'cash_flow_statement',
+  financing_cash_flow: 'cash_flow_statement',
+  free_cash_flow: 'cash_flow_statement',
+};
+
+const NORM_EXACT_LABEL_RES = {
+  revenue: /^(?:total\s+)?revenue(?:s)?\s+from\s+operations$|^(?:total\s+)?revenues?$/i,
+  operating_revenue: /^revenue(?:s)?\s+from\s+operations$/i,
+  profit_after_tax: /^(?:profit|loss)\s+for\s+the\s+(?:year|period)$|^profit\s+after\s+tax$|^net\s+profit$/i,
+  net_profit: /^(?:profit|loss)\s+for\s+the\s+(?:year|period)$|^profit\s+after\s+tax$|^net\s+profit$/i,
+  total_assets: /^total\s+assets$/i,
+  total_liabilities: /^total\s+liabilities$/i,
+  current_assets: /^total\s+current\s+assets$/i,
+  current_liabilities: /^total\s+current\s+liabilities$/i,
+  shareholders_equity: /^total\s+equity$|^total\s+shareholders['’]?\s+equity$/i,
+  cash_and_cash_equivalents: /^(?:total\s+)?cash\s+and\s+cash\s+equivalents(?:\s+at\s+the\s+end\s+of\s+the\s+(?:year|period))?$/i,
+  cash_and_equivalents: /^(?:total\s+)?cash\s+and\s+cash\s+equivalents(?:\s+at\s+the\s+end\s+of\s+the\s+(?:year|period))?$/i,
+  operating_cash_flow: /^net\s+cash\s+(?:generated\s+(?:from|by)|from)\s+operating\s+activities$/i,
+};
+
+function normCandidateAuthority(rec) {
+  const name = String(rec?.canonical_metric || rec?.name || '').toLowerCase();
+  const stType = String(rec?.statement_type || '').toLowerCase();
+  const expectedFamily = NORM_FAMILY_MAP[name] || null;
+  let statementRank = 10;
+  if (stType === 'table_of_contents') statementRank = 0;
+  else if (stType === 'brsr_report') statementRank = 1;
+  else if (stType === 'auditor_report') statementRank = 3;
+  else if (stType === 'notes_to_accounts' || stType === 'financial_ratios') statementRank = 6;
+  else if (stType === 'equity_changes') statementRank = 8;
+  else if (expectedFamily && stType === expectedFamily) statementRank = 40;
+  else if (['profit_and_loss', 'balance_sheet', 'cash_flow_statement'].includes(stType)) statementRank = 25;
+  else if (stType === 'quarterly_statement' || stType === 'financial_highlights') statementRank = 18;
+
+  let scopeRank = 0;
+  const scope = String(rec?.reporting_scope || 'unknown').toLowerCase();
+  const scopeSrc = String(rec?.scope_source || '').toLowerCase();
+  if (scope === 'standalone' || scope === 'consolidated') {
+    if (scopeSrc === 'column_header') scopeRank = 30;
+    else if (scopeSrc === 'statement_header') scopeRank = 26;
+    else if (scopeSrc === 'group_continuation_backfill' || scopeSrc === 'group_continuation_forward' || scopeSrc === 'statement_footer') scopeRank = 22;
+    else scopeRank = 18;
+  }
+
+  let labelExactRank = 6;
+  const rawLbl = String(rec?.original_label || rec?.row || '').trim();
+  const exactRe = NORM_EXACT_LABEL_RES[name];
+  if (/\battributable\s+to\s+(?:owners|equity\s+holders|non[-\s]?controlling)\b/i.test(rawLbl)) labelExactRank = 10;
+  else if (exactRe && exactRe.test(rawLbl)) labelExactRank = 20;
+  else if (/^total\s+/i.test(rawLbl)) labelExactRank = 15;
+  else if (rawLbl) labelExactRank = 12;
+
+  return { statementRank, scopeRank, labelExactRank };
+}
+
+function compareNormAuthority(a, b) {
+  const aa = normCandidateAuthority(a);
+  const ab = normCandidateAuthority(b);
+  if (aa.statementRank !== ab.statementRank) return aa.statementRank - ab.statementRank;
+  if (aa.scopeRank !== ab.scopeRank) return aa.scopeRank - ab.scopeRank;
+  return aa.labelExactRank - ab.labelExactRank;
+}
+
 export function runNormalizationAgent(validatedExtraction) {
   const originalMetrics = Array.isArray(validatedExtraction?.metrics) ? validatedExtraction.metrics : [];
   const normalizedRecords = [];
@@ -348,47 +441,83 @@ export function runNormalizationAgent(validatedExtraction) {
       const exVal = comparableNumeric(existing);
       const curVal = comparableNumeric(normalized);
       if (exVal !== null && curVal !== null && Math.abs(exVal - curVal) > 1e-6) {
-        const conflictEntry = {
-          bucket_key: bucketKey,
-          canonical_metric: canonicalMetric,
-          period: normalized.period,
-          reporting_scope: reportingScope,
-          existing_input_id: existing.input_id,
-          conflicting_input_id: inputId,
-          existing_value: `${existing.original_value ?? existing.value} ${existing.currency} ${existing.unit}`.trim(),
-          conflicting_value: `${normalized.original_value ?? normalized.value} ${normalized.currency} ${normalized.unit}`.trim(),
-          reason: `Conflicting normalized values detected for ${canonicalMetric} (${normalized.period}, ${reportingScope}).`,
-        };
-        conflicts.push(conflictEntry);
-        const existingSnap = {
-          value: existing.original_value ?? existing.value,
-          currency: existing.currency || '',
-          unit: existing.unit || '',
-          page: existing.page ?? null,
-          sheet: existing.sheet ?? null,
-          source: existing.source || '',
-        };
-        const currentSnap = {
-          value: normalized.original_value ?? normalized.value,
-          currency: normalized.currency || '',
-          unit: normalized.unit || '',
-          page: normalized.page ?? null,
-          sheet: normalized.sheet ?? null,
-          source: normalized.source || '',
-        };
-        existing.has_duplicate_conflict = true;
-        existing.conflicting_values = [
-          ...(Array.isArray(existing.conflicting_values) && existing.conflicting_values.length ? existing.conflicting_values : [existingSnap]),
-          currentSnap,
-        ];
-        existing.validation_status = 'needs_review';
-        existing.verification_status = 'NEEDS_REVIEW';
-        normalized.has_duplicate_conflict = true;
-        normalized.conflicting_values = [...existing.conflicting_values];
-        normalized.validation_status = 'needs_review';
-        normalized.verification_status = 'NEEDS_REVIEW';
-        normStatus = 'needs_review';
-        normVerificationStatus = 'NEEDS_REVIEW';
+        const authDiff = compareNormAuthority(normalized, existing);
+        if (authDiff !== 0) {
+          const winner = authDiff > 0 ? normalized : existing;
+          const loser = authDiff > 0 ? existing : normalized;
+          const winAuth = normCandidateAuthority(winner);
+          const loseAuth = normCandidateAuthority(loser);
+          loser.disposition = 'superseded_lower_authority';
+          loser.validation_status = 'superseded';
+          loser.verification_status = 'SUPERSEDED';
+          loser.has_duplicate_conflict = false;
+          loser.superseded_by = {
+            input_id: winner.input_id,
+            value: winner.original_value ?? winner.value,
+            page: winner.page ?? null,
+            statement_type: winner.statement_type || 'general',
+            reason: `Lower-authority candidate (stmt=${loseAuth.statementRank}, scope=${loseAuth.scopeRank}, lbl=${loseAuth.labelExactRank}) superseded by higher-authority source (stmt=${winAuth.statementRank}, scope=${winAuth.scopeRank}, lbl=${winAuth.labelExactRank}).`,
+          };
+          winner.superseded_candidates = [
+            ...(Array.isArray(winner.superseded_candidates) ? winner.superseded_candidates : []),
+            {
+              value: loser.original_value ?? loser.value,
+              currency: loser.currency || '',
+              unit: loser.unit || '',
+              page: loser.page ?? null,
+              statement_type: loser.statement_type || 'general',
+              disposition: 'superseded_lower_authority',
+            },
+          ];
+          if (authDiff > 0) {
+            seenBuckets.set(bucketKey, normalized);
+          } else {
+            normStatus = 'superseded';
+            normVerificationStatus = 'SUPERSEDED';
+          }
+        } else {
+          const conflictEntry = {
+            bucket_key: bucketKey,
+            canonical_metric: canonicalMetric,
+            period: normalized.period,
+            reporting_scope: reportingScope,
+            existing_input_id: existing.input_id,
+            conflicting_input_id: inputId,
+            existing_value: `${existing.original_value ?? existing.value} ${existing.currency} ${existing.unit}`.trim(),
+            conflicting_value: `${normalized.original_value ?? normalized.value} ${normalized.currency} ${normalized.unit}`.trim(),
+            reason: `Conflicting equal-authority normalized values detected for ${canonicalMetric} (${normalized.period}, ${reportingScope}).`,
+          };
+          conflicts.push(conflictEntry);
+          const existingSnap = {
+            value: existing.original_value ?? existing.value,
+            currency: existing.currency || '',
+            unit: existing.unit || '',
+            page: existing.page ?? null,
+            sheet: existing.sheet ?? null,
+            source: existing.source || '',
+          };
+          const currentSnap = {
+            value: normalized.original_value ?? normalized.value,
+            currency: normalized.currency || '',
+            unit: normalized.unit || '',
+            page: normalized.page ?? null,
+            sheet: normalized.sheet ?? null,
+            source: normalized.source || '',
+          };
+          existing.has_duplicate_conflict = true;
+          existing.conflicting_values = [
+            ...(Array.isArray(existing.conflicting_values) && existing.conflicting_values.length ? existing.conflicting_values : [existingSnap]),
+            currentSnap,
+          ];
+          existing.validation_status = 'needs_review';
+          existing.verification_status = 'NEEDS_REVIEW';
+          normalized.has_duplicate_conflict = true;
+          normalized.conflicting_values = [...existing.conflicting_values];
+          normalized.validation_status = 'needs_review';
+          normalized.verification_status = 'NEEDS_REVIEW';
+          normStatus = 'needs_review';
+          normVerificationStatus = 'NEEDS_REVIEW';
+        }
       } else {
         aliasMerges.push({
           canonical_metric: canonicalMetric,
@@ -400,6 +529,38 @@ export function runNormalizationAgent(validatedExtraction) {
         });
       }
     } else {
+      const CONDITIONAL_ALIAS_SIBLINGS = {
+        revenue: ['operating_revenue'],
+        operating_revenue: ['revenue'],
+        cash_and_equivalents: ['cash_and_cash_equivalents'],
+        cash_and_cash_equivalents: ['cash_and_equivalents'],
+      };
+      const periodKeyPart = normalized.canonical_period_id || rawPeriod;
+      const siblings = CONDITIONAL_ALIAS_SIBLINGS[canonicalMetric] || [];
+      let matchedSibling = null;
+      for (const sib of siblings) {
+        const sibKey = `${sib}|${periodKeyPart}|${reportingScope}`;
+        if (seenBuckets.has(sibKey)) {
+          const candidate = seenBuckets.get(sibKey);
+          const exVal = comparableNumeric(candidate);
+          const curVal = comparableNumeric(normalized);
+          if (exVal !== null && curVal !== null && Math.abs(exVal - curVal) <= 1e-6) {
+            matchedSibling = candidate;
+            break;
+          }
+        }
+      }
+      if (matchedSibling) {
+        aliasMerges.push({
+          canonical_metric: canonicalMetric,
+          period: normalized.period,
+          reporting_scope: reportingScope,
+          kept_input_id: matchedSibling.input_id,
+          merged_input_id: inputId,
+          original_names: [...new Set([matchedSibling.original_metric_name, normalized.original_metric_name])],
+          conditional_pair: true,
+        });
+      }
       seenBuckets.set(bucketKey, normalized);
     }
 
@@ -1921,7 +2082,7 @@ export function enrichEvidenceVerification(execution) {
 // ============================================================
 // Final Explanation Synthesis Agent (Strict Zero-Fabrication)
 // ============================================================
-export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis, riskAnalysis, verification, ragMeta }) {
+export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis, riskAnalysis, verification, ragMeta, redFlagStatus = null }) {
   const allMetrics = validatedExtraction?.metrics || [];
   const verifiedMetrics = filterVerifiedMetrics(allMetrics);
   const ratios = (financialAnalysis?.ratios || []).filter((r) => r.calculation_status !== 'NEEDS_REVIEW' && !r.anomaly_detected);
@@ -1987,6 +2148,10 @@ export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis,
     };
   });
 
+  const resolvedRiskStatus = String(redFlagStatus || (riskAnalysis ? 'completed' : 'unavailable')).toLowerCase();
+  const riskIncomplete = ['failed', 'blocked', 'unavailable', 'not_run', 'skipped'].includes(resolvedRiskStatus) || !riskAnalysis;
+  const riskNeedsReview = ['partial', 'needs_review'].includes(resolvedRiskStatus);
+
   return {
     headline,
     key_highlights: keyHighlights,
@@ -1994,7 +2159,11 @@ export function runSynthesisAgent({ doc, validatedExtraction, financialAnalysis,
       ? `${highRisks.length} high-severity financial risk finding(s) require immediate review.`
       : confirmedRisks.length
         ? `${confirmedRisks.length} finding(s) flagged for review; no high-severity financial risk alerts triggered.`
-        : 'No high-severity financial risk alerts triggered.',
+        : riskIncomplete
+          ? 'Risk analysis did not complete; risk status unavailable.'
+          : riskNeedsReview
+            ? 'Risk analysis completed partially and requires review; no confirmed high-severity alerts.'
+            : 'No high-severity financial risk alerts triggered.',
     recommended_actions: topActions,
     source_references: sourceReferences,
     disagreement_count: (verification?.disagreements || []).length,

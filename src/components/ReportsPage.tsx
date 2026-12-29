@@ -239,7 +239,25 @@ export function ReportsPage({ execution }: ReportsPageProps) {
             <h2 className="text-xl font-bold tracking-tight text-ink">{report.title}</h2>
             <p className="text-[12.5px] text-ink-muted">
               Generated {new Date(report.generated_at).toLocaleString()} · {dedupeDisplayMetrics(report.metrics || []).length} verified metrics
+              {report.workflow_status ? ` · Workflow: ${report.workflow_status}` : ''}
             </p>
+            {(report.partial_completion || (report.missing_sections && report.missing_sections.length > 0) || (report.failed_stages && report.failed_stages.length > 0)) && (
+              <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-ink-secondary space-y-0.5">
+                <div className="font-semibold text-ink">Partial report — some stages or sections are incomplete</div>
+                {report.succeeded_stages && report.succeeded_stages.length > 0 && (
+                  <div>Completed stages: {report.succeeded_stages.join(', ')}</div>
+                )}
+                {report.failed_stages && report.failed_stages.length > 0 && (
+                  <div>Failed stages: {report.failed_stages.join(', ')}</div>
+                )}
+                {report.blocked_stages && report.blocked_stages.length > 0 && (
+                  <div>Blocked stages: {report.blocked_stages.join(', ')}</div>
+                )}
+                {report.missing_sections && report.missing_sections.length > 0 && (
+                  <div>Missing sections: {report.missing_sections.join(', ')}</div>
+                )}
+              </div>
+            )}
           </header>
 
           {/* 1. Executive Summary */}
@@ -335,6 +353,24 @@ export function ReportsPage({ execution }: ReportsPageProps) {
                 ))}
               </ul>
             )}
+            {report.withheld_ratios && report.withheld_ratios.length > 0 && (
+              <div className="pt-2 space-y-1.5">
+                <h4 className="text-[12.5px] font-semibold text-amber-700 dark:text-amber-400">
+                  Withheld / Needs Review ({report.withheld_ratios.length})
+                </h4>
+                <ul className="divide-y divide-line text-[12px] text-ink-muted">
+                  {report.withheld_ratios.slice(0, 8).map((r, i) => (
+                    <li key={i} className="py-1.5 flex flex-wrap items-baseline justify-between gap-2">
+                      <span className="font-medium text-ink-secondary">
+                        {r.label || humanizeMetricName(r.name || r.metric_name)}
+                        {r.period ? ` (${r.period})` : ''}
+                      </span>
+                      <span>{r.reason || 'Anomaly or verification issue detected'}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </section>
 
           {/* 5. Year-over-Year Comparison */}
@@ -364,7 +400,13 @@ export function ReportsPage({ execution }: ReportsPageProps) {
           <section className="space-y-3">
             <h3 className="text-[15px] font-semibold text-ink">6. Risk Findings</h3>
             {!report.risk_analysis.findings_8part.length ? (
-              <p className="text-[13px] text-ink-muted">No confirmed risk findings recorded.</p>
+              <p className="text-[13px] text-ink-muted">
+                {['failed', 'blocked', 'unavailable', 'not_run', 'skipped', 'error'].includes(
+                  String(report.risk_analysis.status || '').trim().toLowerCase(),
+                )
+                  ? 'Risk analysis did not complete; risk status is unavailable.'
+                  : 'No confirmed risk findings recorded.'}
+              </p>
             ) : (
               <ul className="divide-y divide-line text-[13px]">
                 {report.risk_analysis.findings_8part.slice(0, 10).map((f, idx) => (

@@ -38,10 +38,44 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
   const metrics = filterVerifiedMetrics(allMetrics);
   const excludedMetrics = allMetrics.filter((m) => !metrics.includes(m));
   const calcs = extraction.calculations || [];
-  const ratios = (execution.financial_analysis?.ratios || []).filter((r) => r.calculation_status !== 'NEEDS_REVIEW' && !r.anomaly_detected);
+  const allRatios = execution.financial_analysis?.ratios || [];
+  const ratios = allRatios.filter((r) => r.calculation_status !== 'NEEDS_REVIEW' && !r.anomaly_detected);
+  const withheldRatios = allRatios.filter((r) => r.calculation_status === 'NEEDS_REVIEW' || r.anomaly_detected);
   const risks8 = execution.risk_analysis?.findings_8part || execution.red_flags?.findings_8part || [];
   const findings = execution.red_flags?.findings || [];
   const synthesis = execution.synthesis || null;
+  const wfStages = Array.isArray(execution.workflow?.stages) ? execution.workflow.stages : [];
+  const redFlagStage = wfStages.find((s) => s.stage_key === 'financial_analysis_reporting' || s.stage_number === 6 || s.key === 'stage6');
+  const redFlagStatus = String(
+    execution.red_flag_status
+    || redFlagStage?.status
+    || execution.red_flags?.status
+    || (execution.risk_analysis ? 'completed' : 'unavailable')
+  ).toLowerCase();
+  const stageLabel = (s) => s.stage_key || s.key || s.agent_name || s.name;
+  const succeededStages = Array.isArray(execution.workflow?.succeeded_stages)
+    ? execution.workflow.succeeded_stages
+    : wfStages.filter((s) => ['COMPLETED', 'SUCCESS', 'SUCCEEDED'].includes(String(s.status || '').toUpperCase())).map(stageLabel);
+  const failedStages = Array.isArray(execution.workflow?.failed_stages)
+    ? execution.workflow.failed_stages
+    : wfStages.filter((s) => String(s.status || '').toUpperCase() === 'FAILED').map(stageLabel);
+  const blockedStages = Array.isArray(execution.workflow?.blocked_stages)
+    ? execution.workflow.blocked_stages
+    : wfStages.filter((s) => String(s.status || '').toUpperCase() === 'BLOCKED').map(stageLabel);
+  const needsReviewStages = Array.isArray(execution.workflow?.needs_review_stages)
+    ? execution.workflow.needs_review_stages
+    : wfStages.filter((s) => String(s.status || '').toUpperCase() === 'NEEDS_REVIEW').map(stageLabel);
+  const workflowStatus = execution.workflow?.workflow_status
+    || ((failedStages.length || blockedStages.length)
+      ? (succeededStages.length ? 'PARTIAL' : (failedStages.length ? 'FAILED' : 'BLOCKED'))
+      : (execution.workflow?.status || (needsReviewStages.length ? 'NEEDS_REVIEW' : (execution.orchestration_status || execution.status || 'unknown'))));
+  const partialCompletion = Boolean(execution.workflow?.partial_completion || String(workflowStatus).toUpperCase() === 'PARTIAL');
+  const missingSections = [];
+  if (!metrics.length) missingSections.push('verified_metrics');
+  if (!ratios.length) missingSections.push('ratios');
+  if (!execution.financial_analysis) missingSections.push('financial_analysis');
+  if (['failed', 'blocked', 'unavailable', 'not_run', 'skipped'].includes(redFlagStatus) || !execution.risk_analysis) missingSections.push('risk_analysis');
+  if (includeEvaluation && !execution.evaluation) missingSections.push('evaluation');
   const verification = enrichEvidenceVerification(execution);
   const yoy = compareLatestYears(execution);
   const explanations = buildAllAnalystExplanations({ ...execution, evidence_verification: verification }, { yoy });
@@ -95,6 +129,13 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
       scope: m.reporting_scope || '',
       detail: `Excluded from report display (status: ${m.validation_status || 'unverified'}${m.footnote_contaminated ? ', footnote reference' : ''}${m.unit ? '' : ', missing unit'}).`,
     })),
+    ...(withheldRatios || []).map((r) => ({
+      type: 'ratio_withheld',
+      label: String(r.name || r.label || '').replace(/_/g, ' '),
+      period: r.period || '',
+      scope: r.reporting_scope || '',
+      detail: `Withheld from headline ratios (${r.anomaly_detected ? 'anomaly detected' : 'needs review'}${r.anomaly_reason ? `: ${r.anomaly_reason}` : ''}).`,
+    })),
     ...(execution.financial_analysis?.missing_indicators || []).map((m) => ({
       type: 'missing_indicator',
       label: String(m.indicator || '').replace(/_/g, ' '),
@@ -123,14 +164,27 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
     upload_timestamp: execution.upload_timestamp || null,
     reporting_periods: periods,
     reporting_scopes: scopes,
-    status: execution.orchestration_status || execution.status || 'unknown',
+    status: workflowStatus,
+    workflow_status: workflowStatus,
+    partial_completion: partialCompletion,
+    succeeded_stages: succeededStages,
+    failed_stages: failedStages,
+    blocked_stages: blockedStages,
+    needs_review_stages: needsReviewStages,
+    missing_sections: missingSections,
     include_evaluation: Boolean(includeEvaluation),
     executive_summary: synthesis || {
       headline: metrics.length
         ? `Financial report generated from ${execution.filename || 'uploaded document'} (${metrics.length} verified metric(s)).`
         : `Verified financial data unavailable for ${execution.filename || 'uploaded document'}.`,
       key_highlights: [],
-      risk_summary: risks8.length ? `${risks8.length} risk finding(s) detected.` : 'No high-severity risk alerts triggered.',
+      risk_summary: risks8.length
+        ? `${risks8.length} risk finding(s) detected.`
+        : (['failed', 'blocked', 'unavailable', 'not_run', 'skipped'].includes(redFlagStatus) || !execution.risk_analysis)
+          ? 'Risk analysis did not complete; risk status unavailable.'
+          : ['partial', 'needs_review'].includes(redFlagStatus)
+            ? 'Risk analysis completed partially and requires review; no confirmed high-severity alerts.'
+            : 'No high-severity risk alerts triggered.',
       recommended_actions: [],
       citation_coverage_percent: verification?.citation_coverage_percent ?? 0,
       limitations: execution.document_warnings || [],
@@ -151,6 +205,7 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
     total_metrics_count: metrics.length,
     excluded_metrics_count: excludedMetrics.length,
     ratios,
+    withheld_ratios: withheldRatios,
     calculations: calcs,
     yoy_comparison: {
       status: yoy.status,
@@ -162,6 +217,7 @@ export function buildReportDocument(execution, { agent = 'complete', includeEval
       comparisons: (yoy.comparisons || []).slice(0, 20),
     },
     risk_analysis: {
+      status: redFlagStatus,
       findings_8part: risks8.slice(0, 30),
       raw_findings: findings.slice(0, 30),
       severity_counts: execution.risk_analysis?.severity_counts || {},
@@ -509,7 +565,14 @@ export async function renderPdf(execution, agent, { includeEvaluation = true } =
         drawLine(`- [${f.severity || 'Unrated'}] ${f.title || f.code}: ${f.explanation || f.reason || ''}`, 8.8, 6);
       }
     } else {
-      drawLine('No significant red flags identified.');
+      const rStatus = String(report.risk_analysis?.status || 'completed').toLowerCase();
+      if (['failed', 'blocked', 'unavailable', 'not_run', 'skipped'].includes(rStatus)) {
+        drawLine(`Risk analysis status: ${rStatus.toUpperCase()} — risk findings unavailable for this run.`);
+      } else if (['partial', 'needs_review'].includes(rStatus)) {
+        drawLine('Risk analysis completed partially and requires review; no confirmed red flags.');
+      } else {
+        drawLine('No significant red flags identified.');
+      }
     }
     y -= 6;
   }

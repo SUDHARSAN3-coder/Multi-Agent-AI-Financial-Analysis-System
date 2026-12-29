@@ -124,7 +124,7 @@ export function FinancialAnalysisPage({ execution, onExecutionUpdated }: Financi
         return false;
       }
       if (q) {
-        const hay = `${humanizeMetricName(m.name)} ${p} ${m.source || ''} ${m.reporting_scope || ''}`.toLowerCase();
+        const hay = `${humanizeMetricName(m.name)} ${m.display_name || ''} ${m.original_label || ''} ${p} ${m.source || ''} ${m.reporting_scope || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -227,7 +227,14 @@ export function FinancialAnalysisPage({ execution, onExecutionUpdated }: Financi
                 {filtered.map((m, idx) => (
                   <tr key={m.id || `${m.name}-${m.period}-${m.reporting_scope}-${idx}`} className="hover:bg-subtle/40">
                     <td className="py-2.5 pr-4 font-medium text-ink">
-                      {m.display_name || humanizeMetricName(m.name)}
+                      <div>{m.display_name || humanizeMetricName(m.name)}</div>
+                      {m.original_label &&
+                        m.original_label.trim().toLowerCase() !==
+                          (m.display_name || humanizeMetricName(m.name)).trim().toLowerCase() && (
+                          <div className="text-[11px] font-normal text-ink-muted truncate max-w-[260px]">
+                            Source label: {m.original_label}
+                          </div>
+                        )}
                     </td>
                     <td className="py-2.5 pr-4 text-ink-secondary whitespace-nowrap">
                       {m.period || m.reporting_period}

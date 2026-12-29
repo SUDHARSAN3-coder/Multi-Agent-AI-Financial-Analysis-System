@@ -59,6 +59,15 @@ export interface FinancialMetric {
   source_text?: string;
   evidence?: string;
   validation_status?: string;
+  verification_status?: string;
+  has_duplicate_conflict?: boolean;
+  original_label?: string;
+  original_metric_name?: string;
+  table_id?: string | null;
+  canonical_period_id?: string | null;
+  scope_source?: string;
+  conflicting_values?: Array<Record<string, unknown>>;
+  superseded_candidates?: Array<Record<string, unknown>>;
   footnote_contaminated?: boolean;
   conflict?: boolean;
   is_conflict?: boolean;
@@ -258,13 +267,37 @@ export interface ExecutionResult {
     }>;
   };
   red_flags?: {
+    status?: string;
     findings?: RiskFinding8Part[];
     findings_8part?: RiskFinding8Part[];
     severity_counts?: Record<string, number>;
   };
   risk_analysis?: {
+    status?: string;
     findings_8part?: RiskFinding8Part[];
     severity_counts?: Record<string, number>;
+  };
+  red_flag_status?: string;
+  extraction_status?: string;
+  validation_status?: string;
+  analysis_status?: string;
+  rag_status?: string;
+  workflow?: {
+    workflow_id?: string;
+    status?: string;
+    partial_completion?: boolean;
+    succeeded_stages?: string[];
+    failed_stages?: string[];
+    blocked_stages?: string[];
+    needs_review_stages?: string[];
+    stages?: Array<{
+      key?: string;
+      name?: string;
+      status?: string;
+      error?: string | null;
+      warnings?: string[];
+      conflicts?: string[];
+    }>;
   };
   evidence_verification?: EvidenceVerification;
   analyst_explanations?: Record<string, AnalystSectionExplanation>;
@@ -384,6 +417,13 @@ export interface ReportPreviewDocument {
   reporting_periods: string[];
   reporting_scopes: string[];
   status: string;
+  workflow_status?: string;
+  partial_completion?: boolean;
+  succeeded_stages?: string[];
+  failed_stages?: string[];
+  blocked_stages?: string[];
+  needs_review_stages?: string[];
+  missing_sections?: string[];
   include_evaluation: boolean;
   executive_summary: {
     headline?: string;
@@ -402,8 +442,10 @@ export interface ReportPreviewDocument {
   total_metrics_count: number;
   excluded_metrics_count: number;
   ratios: FinancialRatio[];
+  withheld_ratios?: FinancialRatio[];
   yoy_comparison: ComparisonResponse;
   risk_analysis: {
+    status?: string;
     findings_8part: RiskFinding8Part[];
     raw_findings: RiskFinding8Part[];
     severity_counts: Record<string, number>;

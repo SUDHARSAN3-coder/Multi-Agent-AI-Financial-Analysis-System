@@ -1,4 +1,5 @@
-import { ArrowRight, Upload } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, ArrowRight, Upload } from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -11,6 +12,7 @@ import {
 import type {
   ExecutionHistoryItem,
   ExecutionResult,
+  FinancialMetric,
   PageId,
   ResearchSession,
 } from '../types/marketpulse.ts';
@@ -19,14 +21,14 @@ import {
   dedupeDisplayMetrics,
   filterVerifiedMetrics,
   formatCompanyHeading,
-  formatMetricValue,
   formatScopeLabel,
-  formatSourceLocation,
-  resolveHeadlineKpi,
+  periodSortKey,
+  resolveOverviewCardState,
   REVENUE_PRIORITY,
   selectLatestPeriodMetrics,
   UNAVAILABLE_LABEL,
   type HeadlineKpiSpec,
+  type OverviewCardState,
 } from '../lib/format.ts';
 import { BriefCard } from './BriefCard.tsx';
 import { AnalystReviewPanel } from './AnalystReviewPanel.tsx';
@@ -52,6 +54,13 @@ const KPI_SPECS: HeadlineKpiSpec[] = [
   { key: 'cash_and_cash_equivalents', altKeys: ['cash_and_equivalents'], label: 'Cash & Equivalents' },
 ];
 
+const CARD_STATE_STYLES: Record<OverviewCardState, string> = {
+  Verified: 'text-emerald-700 dark:text-emerald-400',
+  Derived: 'text-sky-700 dark:text-sky-400',
+  'Needs review': 'text-amber-700 dark:text-amber-400',
+  Unavailable: 'text-ink-muted',
+};
+
 export function OverviewPage({
   execution,
   executions,
@@ -61,6 +70,13 @@ export function OverviewPage({
   onExecutionUpdated,
 }: OverviewPageProps) {
   const { chartColors } = useTheme();
+  const [selectedScope, setSelectedScope] = useState<string>('');
+  const [selectedPeriod, setSelectedPeriod] = useState<string>('');
+
+  useEffect(() => {
+    setSelectedScope('');
+    setSelectedPeriod('');
+  }, [execution?.execution_id]);
   if (!execution) {
     return (
       <div className="space-y-6">
@@ -118,11 +134,42 @@ export function OverviewPage({
 
   const rawMetrics = execution.validated_extraction?.metrics || execution.extraction?.metrics || [];
   const verified = dedupeDisplayMetrics(filterVerifiedMetrics(rawMetrics));
-  const picked = selectLatestPeriodMetrics(verified);
+  const picked = selectLatestPeriodMetrics(verified, selectedScope || undefined, selectedPeriod || undefined);
+
+  const allMetricsForCards: FinancialMetric[] = [
+    ...(execution.validated_extraction?.metrics || []),
+    ...(execution.validated_extraction?.review_required_metrics || []),
+    ...(execution.validated_extraction?.rejected_metrics || []),
+    ...(execution.extraction?.metrics || []),
+  ];
+
+  const allAvailableScopes = [
+    ...new Set([
+      ...picked.availableScopes,
+      ...allMetricsForCards
+        .map((m) => String(m.reporting_scope || '').trim().toLowerCase())
+        .filter((s) => s === 'consolidated' || s === 'standalone'),
+    ]),
+  ].sort();
+  const activeScope = selectedScope && allAvailableScopes.includes(selectedScope)
+    ? selectedScope
+    : picked.scope || allAvailableScopes[0] || '';
+  const allAvailablePeriods = [
+    ...new Set([
+      ...picked.availablePeriods,
+      ...allMetricsForCards
+        .filter((m) => !activeScope || String(m.reporting_scope || '').trim().toLowerCase() === activeScope)
+        .map((m) => String(m.period || m.reporting_period || '').trim())
+        .filter(Boolean),
+    ]),
+  ].sort((a, b) => periodSortKey(a) - periodSortKey(b));
+  const activePeriod = selectedPeriod && allAvailablePeriods.includes(selectedPeriod)
+    ? selectedPeriod
+    : picked.period || allAvailablePeriods[allAvailablePeriods.length - 1] || null;
 
   // Build multi-period Revenue & Net Profit chart strictly from verified values in the selected scope
-  const scopedMetrics = picked.scope
-    ? verified.filter((m) => String(m.reporting_scope || '').toLowerCase() === picked.scope)
+  const scopedMetrics = activeScope
+    ? verified.filter((m) => String(m.reporting_scope || '').toLowerCase() === activeScope)
     : [];
   const chartData = buildOverviewTrendData(scopedMetrics);
 
@@ -133,45 +180,132 @@ export function OverviewPage({
     execution.red_flags?.findings_8part?.length ||
     0;
 
+  const wfStatus = String(execution.workflow?.status || execution.orchestration_status || '').toUpperCase();
+  const showWorkflowBanner =
+    wfStatus === 'PARTIAL' || wfStatus === 'FAILED' || wfStatus === 'BLOCKED' || wfStatus === 'NEEDS_REVIEW';
+  const failedStages = execution.workflow?.failed_stages || [];
+  const blockedStages = execution.workflow?.blocked_stages || [];
+  const succeededStages = execution.workflow?.succeeded_stages || [];
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 text-[13px] text-ink-muted">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3 text-[13px] text-ink-muted">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="font-semibold text-ink">
             {formatCompanyHeading(execution.document_metadata?.company_name || execution.company_name || execution.filename)}
           </span>
-          {picked.period && <span> · {picked.period}</span>}
-          {picked.scope && <span> · {formatScopeLabel(picked.scope)}</span>}
-          <span> · {verified.length} verified figure{verified.length === 1 ? '' : 's'}</span>
-          {riskCount > 0 && <span> · {riskCount} risk finding{riskCount === 1 ? '' : 's'}</span>}
+          {activePeriod && <span>· {activePeriod}</span>}
+          {activeScope && <span>· {formatScopeLabel(activeScope)}</span>}
+          <span>· {verified.length} verified figure{verified.length === 1 ? '' : 's'}</span>
+          {riskCount > 0 && <span>· {riskCount} risk finding{riskCount === 1 ? '' : 's'}</span>}
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('reports')}
-          className="text-[12.5px] font-semibold text-accent-text hover:underline cursor-pointer"
-        >
-          Open Full Report
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {allAvailableScopes.length > 0 && (
+            <select
+              aria-label="Overview reporting scope"
+              value={activeScope}
+              onChange={(e) => {
+                setSelectedScope(e.target.value);
+                setSelectedPeriod('');
+              }}
+              className="rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink"
+            >
+              {allAvailableScopes.map((s) => (
+                <option key={s} value={s}>
+                  {formatScopeLabel(s)}
+                </option>
+              ))}
+            </select>
+          )}
+          {allAvailablePeriods.length > 0 && (
+            <select
+              aria-label="Overview reporting period"
+              value={activePeriod || ''}
+              onChange={(e) => setSelectedPeriod(e.target.value)}
+              className="rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink"
+            >
+              {[...allAvailablePeriods].reverse().map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className="text-[12.5px] font-semibold text-accent-text hover:underline cursor-pointer pl-1"
+          >
+            Open Full Report
+          </button>
+        </div>
       </div>
+
+      {showWorkflowBanner && (
+        <section
+          role="status"
+          className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-semibold text-ink">
+                Analysis status: {wfStatus === 'PARTIAL' ? 'Partially completed' : wfStatus === 'NEEDS_REVIEW' ? 'Needs review' : wfStatus}
+              </div>
+              <div className="text-ink-secondary">
+                {succeededStages.length > 0 && <span>Completed: {succeededStages.join(', ')}. </span>}
+                {failedStages.length > 0 && <span>Failed: {failedStages.join(', ')}. </span>}
+                {blockedStages.length > 0 && <span>Blocked: {blockedStages.join(', ')}. </span>}
+                Successful outputs are preserved below; missing stages are marked unavailable.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('workspace')}
+            className="rounded-md border border-line-strong bg-surface px-3 py-1 text-[12px] font-medium text-ink hover:bg-subtle cursor-pointer shrink-0"
+          >
+            Retry in Workspace
+          </button>
+        </section>
+      )}
 
       {/* Headline KPI strip */}
       <section aria-label="Headline financial metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {KPI_SPECS.map((spec) => {
-          const { label: cardLabel, metric, unavailableText } = resolveHeadlineKpi(spec, picked.byName);
+          const card = resolveOverviewCardState(spec, {
+            verifiedByName: picked.byName,
+            allMetrics: allMetricsForCards,
+            activeScope,
+            activePeriod,
+          });
+          const hasValue = card.state === 'Verified' || card.state === 'Derived';
           return (
             <div key={spec.key} className="rounded-lg border border-line bg-surface p-4 flex flex-col justify-between gap-2">
-              <div className="text-[12px] font-medium text-ink-muted">{cardLabel}</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[12px] font-medium text-ink-muted">{card.label}</div>
+                <span className={`text-[10.5px] font-semibold uppercase tracking-wide shrink-0 ${CARD_STATE_STYLES[card.state]}`}>
+                  {card.state}
+                </span>
+              </div>
               <div
-                className={`text-[18px] font-semibold tracking-tight leading-snug ${
-                  metric ? 'num text-ink' : 'text-[13.5px] font-medium text-ink-muted'
+                className={`tracking-tight leading-snug ${
+                  hasValue
+                    ? 'text-[18px] font-semibold num text-ink'
+                    : card.state === 'Needs review'
+                      ? 'text-[15px] font-semibold num text-amber-700 dark:text-amber-400'
+                      : 'text-[13.5px] font-medium text-ink-muted'
                 }`}
               >
-                {metric ? formatMetricValue(metric) : unavailableText}
+                {card.valueText}
               </div>
-              <div className="text-[11.5px] text-ink-muted truncate">
-                {metric
-                  ? `${metric.period || metric.reporting_period || ''} · ${formatSourceLocation(metric)}`
-                  : 'No verified figure in active scope'}
+              <div className="text-[11.5px] text-ink-muted truncate" title={[card.originalLabel, card.reason, card.citation].filter(Boolean).join(' · ')}>
+                {hasValue
+                  ? [card.originalLabel, card.citation].filter(Boolean).join(' · ')
+                  : [card.reason, card.citation].filter(Boolean).join(' · ')}
+                {card.state === 'Needs review' && card.conflictingValues.length > 0
+                  ? ` (${card.conflictingValues.length} conflict${card.conflictingValues.length === 1 ? '' : 's'})`
+                  : ''}
               </div>
             </div>
           );

@@ -597,13 +597,28 @@ export async function runLangGraphSixAgentWorkflow({
       { configurable: { thread_id: threadId } },
     );
 
-    const workflowStatus = finalState.stages.some((s) => s.status === 'FAILED')
-      ? 'FAILED'
-      : finalState.stages.some((s) => s.status === 'BLOCKED')
-        ? 'BLOCKED'
-        : finalState.stages.some((s) => s.status === 'NEEDS_REVIEW')
-          ? 'NEEDS_REVIEW'
-          : 'COMPLETED';
+    const succeededStages = finalState.stages
+      .filter((s) => ['COMPLETED', 'SUCCESS', 'SUCCEEDED'].includes(String(s.status || '').toUpperCase()))
+      .map((s) => s.stage_key || s.key || s.agent_name || s.name);
+    const failedStages = finalState.stages
+      .filter((s) => String(s.status || '').toUpperCase() === 'FAILED')
+      .map((s) => s.stage_key || s.key || s.agent_name || s.name);
+    const blockedStages = finalState.stages
+      .filter((s) => String(s.status || '').toUpperCase() === 'BLOCKED')
+      .map((s) => s.stage_key || s.key || s.agent_name || s.name);
+    const needsReviewStages = finalState.stages
+      .filter((s) => String(s.status || '').toUpperCase() === 'NEEDS_REVIEW')
+      .map((s) => s.stage_key || s.key || s.agent_name || s.name);
+
+    let workflowStatus = 'COMPLETED';
+    if (failedStages.length > 0 || blockedStages.length > 0) {
+      workflowStatus = succeededStages.length > 0 ? 'PARTIAL' : (failedStages.length > 0 ? 'FAILED' : 'BLOCKED');
+    } else if (needsReviewStages.length > 0) {
+      workflowStatus = 'NEEDS_REVIEW';
+    }
+    const partialCompletion = workflowStatus === 'PARTIAL';
+
+    const compatWorkflowStatus = failedStages.length > 0 ? 'FAILED' : workflowStatus;
 
     return {
       workflow: {
@@ -612,7 +627,13 @@ export async function runLangGraphSixAgentWorkflow({
         orchestration_engine: 'langgraph.js',
         graph_nodes: STAGE_DEFINITIONS.map((d) => d.key),
         checkpoint_thread_id: threadId,
-        status: workflowStatus,
+        status: compatWorkflowStatus,
+        workflow_status: workflowStatus,
+        partial_completion: partialCompletion,
+        succeeded_stages: succeededStages,
+        failed_stages: failedStages,
+        blocked_stages: blockedStages,
+        needs_review_stages: needsReviewStages,
         execution_mode: 'strict_sequential',
         execution_order: finalState.executionOrder,
         retry_config: {
@@ -628,7 +649,13 @@ export async function runLangGraphSixAgentWorkflow({
       stageErrors: finalState.stageErrors,
       agentTrace: finalState.agentTrace,
       reportingBundle: finalState.reportingBundle,
-      workflowStatus,
+      workflowStatus: compatWorkflowStatus,
+      detailedWorkflowStatus: workflowStatus,
+      succeededStages,
+      failedStages,
+      blockedStages,
+      needsReviewStages,
+      partialCompletion,
     };
   } finally {
     if (lockKey && !allowConcurrentExecution) {

@@ -12,6 +12,13 @@ const VALID_VERIFIED_STATUSES = new Set([
   'reconciled',
   'ok',
 ]);
+const VALID_UPPER_VERIFICATION_STATUSES = new Set([
+  'VERIFIED',
+  'VALIDATED',
+  'DERIVED',
+  'CALCULATED_FROM_VALIDATED',
+  'RECONCILED',
+]);
 const VALID_SCOPES = new Set(['consolidated', 'standalone']);
 
 const CURRENCY_PREFIX_RE = /^(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp|jpy|cny)\s*/i;
@@ -74,10 +81,13 @@ export function isVerifiedMetric(metric: FinancialMetric | null | undefined): bo
   if (!hasLocation && !metric.source && !metric.source_text && !metric.evidence) return false;
 
   if (metric.footnote_contaminated === true) return false;
-  if (metric.conflict === true || metric.is_conflict === true) return false;
+  if (metric.conflict === true || metric.is_conflict === true || metric.has_duplicate_conflict === true) return false;
 
   const status = String(metric.validation_status || '').trim().toLowerCase();
-  if (status && !VALID_VERIFIED_STATUSES.has(status)) return false;
+  if (status && (status === 'superseded' || !VALID_VERIFIED_STATUSES.has(status))) return false;
+
+  const vStatus = String(metric.verification_status || '').trim().toUpperCase();
+  if (vStatus && !VALID_UPPER_VERIFICATION_STATUSES.has(vStatus)) return false;
 
   return true;
 }
@@ -195,6 +205,7 @@ export function formatScopeLabel(scope: string | undefined | null): string {
 export function selectLatestPeriodMetrics(
   metrics: FinancialMetric[],
   preferredScope?: string,
+  preferredPeriod?: string,
 ): {
   scope: string;
   period: string | null;
@@ -205,9 +216,10 @@ export function selectLatestPeriodMetrics(
 } {
   const verified = filterVerifiedMetrics(metrics);
   const availableScopes = [...new Set(verified.map((m) => String(m.reporting_scope || '').toLowerCase()).filter((s) => VALID_SCOPES.has(s)))].sort();
+  const normalizedPrefScope = String(preferredScope || '').trim().toLowerCase();
   const scope =
-    preferredScope && availableScopes.includes(preferredScope.toLowerCase())
-      ? preferredScope.toLowerCase()
+    normalizedPrefScope && availableScopes.includes(normalizedPrefScope)
+      ? normalizedPrefScope
       : availableScopes.includes('consolidated')
         ? 'consolidated'
         : availableScopes[0] || '';
@@ -215,12 +227,29 @@ export function selectLatestPeriodMetrics(
   const availablePeriods = [...new Set(scoped.map((m) => String(m.period || m.reporting_period || '').trim()).filter(Boolean))].sort(
     (a, b) => periodSortKey(a) - periodSortKey(b),
   );
-  const period = availablePeriods[availablePeriods.length - 1] || null;
+  const normalizedPrefPeriod = String(preferredPeriod || '').trim();
+  const period =
+    normalizedPrefPeriod && availablePeriods.includes(normalizedPrefPeriod)
+      ? normalizedPrefPeriod
+      : availablePeriods[availablePeriods.length - 1] || null;
   const latestMetrics = period ? scoped.filter((m) => String(m.period || m.reporting_period || '').trim() === period) : [];
   const byName: Record<string, FinancialMetric> = {};
+  const hasLocation = (m: FinancialMetric) =>
+    (m.page !== null && m.page !== undefined && Number.isFinite(Number(m.page))) || Boolean(m.sheet && String(m.sheet).trim());
   for (const m of latestMetrics) {
     const key = String(m.name || '').toLowerCase();
-    if (!byName[key]) byName[key] = m;
+    const existing = byName[key];
+    if (!existing) {
+      byName[key] = m;
+      continue;
+    }
+    const existingLoc = hasLocation(existing);
+    const nextLoc = hasLocation(m);
+    const existingConf = Number(existing.confidence || 0);
+    const nextConf = Number(m.confidence || 0);
+    if ((nextLoc && !existingLoc) || (nextLoc === existingLoc && nextConf > existingConf)) {
+      byName[key] = m;
+    }
   }
   return { scope, period, availableScopes, availablePeriods, latestMetrics, byName };
 }
@@ -306,6 +335,194 @@ export function resolveHeadlineKpi(
     label: spec.label,
     metric: null,
     unavailableText: spec.unavailableLabel || (spec.key === 'ebitda' ? 'EBITDA unavailable' : UNAVAILABLE_LABEL),
+  };
+}
+
+export type OverviewCardState = 'Verified' | 'Derived' | 'Needs review' | 'Unavailable';
+export type UnavailableReason =
+  | 'Not extracted'
+  | 'Scope mismatch'
+  | 'Period mismatch'
+  | 'Verification failed'
+  | 'Conflicting source values'
+  | 'Insufficient evidence';
+
+export interface OverviewCardResolution {
+  label: string;
+  state: OverviewCardState;
+  metric: FinancialMetric | null;
+  valueText: string;
+  reason: string;
+  originalLabel: string | null;
+  citation: string;
+  conflictingValues: Array<Record<string, unknown>>;
+}
+
+function getAllowedMetricKeys(spec: HeadlineKpiSpec): string[] {
+  if (spec.key === 'ebitda') return ['ebitda'];
+  if (spec.key === 'total_debt') return ['total_debt', 'long_term_borrowings', 'short_term_borrowings'];
+  return [spec.key, ...(spec.altKeys || [])].map((k) => k.toLowerCase());
+}
+
+function isDerivedMetric(metric: FinancialMetric): boolean {
+  const vStatus = String(metric.verification_status || '').trim().toUpperCase();
+  const valStatus = String(metric.validation_status || '').trim().toLowerCase();
+  return vStatus === 'DERIVED' || vStatus === 'CALCULATED_FROM_VALIDATED' || valStatus === 'calculated_from_validated';
+}
+
+function hasSufficientEvidence(metric: FinancialMetric): boolean {
+  const num = parseNumericValue(metric.original_value ?? metric.value);
+  if (num === null) return false;
+  const name = String(metric.name || '').trim().toLowerCase();
+  const currency = String(metric.currency || '').trim();
+  const unit = String(metric.unit || '').trim();
+  if (!currency && !unit) return false;
+  if (!unit && name !== 'eps' && !name.includes('ratio') && !name.includes('margin')) return false;
+  const hasLoc =
+    (metric.page !== null && metric.page !== undefined && Number.isFinite(Number(metric.page))) ||
+    Boolean(metric.sheet && String(metric.sheet).trim()) ||
+    Boolean(metric.source && String(metric.source).trim());
+  return hasLoc;
+}
+
+export function resolveOverviewCardState(
+  spec: HeadlineKpiSpec,
+  ctx: {
+    verifiedByName: Record<string, FinancialMetric>;
+    allMetrics: FinancialMetric[];
+    activeScope: string;
+    activePeriod: string | null;
+  },
+): OverviewCardResolution {
+  const allowedKeys = getAllowedMetricKeys(spec);
+  const allowedSet = new Set(allowedKeys);
+  const activeScope = String(ctx.activeScope || '').trim().toLowerCase();
+  const activePeriod = String(ctx.activePeriod || '').trim();
+
+  for (const key of allowedKeys) {
+    const found = ctx.verifiedByName[key];
+    if (found) {
+      const orig = String(found.original_label || '').trim();
+      const showOrig = orig && orig.toLowerCase() !== spec.label.toLowerCase() ? orig : null;
+      const p = String(found.period || found.reporting_period || '').trim();
+      const citeParts = [p, formatSourceLocation(found), found.table_id ? `Table ${found.table_id}` : ''].filter(Boolean);
+      return {
+        label: spec.label,
+        state: isDerivedMetric(found) ? 'Derived' : 'Verified',
+        metric: found,
+        valueText: formatMetricValue(found),
+        reason: '',
+        originalLabel: showOrig,
+        citation: citeParts.join(' · '),
+        conflictingValues: Array.isArray(found.conflicting_values) ? found.conflicting_values : [],
+      };
+    }
+  }
+
+  const matching = (ctx.allMetrics || []).filter((m) =>
+    allowedSet.has(String(m?.name || '').trim().toLowerCase()),
+  );
+
+  if (matching.length === 0) {
+    return {
+      label: spec.label,
+      state: 'Unavailable',
+      metric: null,
+      valueText: 'Unavailable',
+      reason: 'Not extracted',
+      originalLabel: null,
+      citation: '',
+      conflictingValues: [],
+    };
+  }
+
+  const sameScopeAndPeriod = matching.filter((m) => {
+    const ms = String(m.reporting_scope || '').trim().toLowerCase();
+    const mp = String(m.period || m.reporting_period || '').trim();
+    const scopeOk = !activeScope || ms === activeScope;
+    const periodOk = !activePeriod || mp === activePeriod;
+    return scopeOk && periodOk;
+  });
+
+  if (sameScopeAndPeriod.length > 0) {
+    const conflictCandidate = sameScopeAndPeriod.find(
+      (m) =>
+        m.has_duplicate_conflict === true ||
+        m.conflict === true ||
+        m.is_conflict === true ||
+        (Array.isArray(m.conflicting_values) && m.conflicting_values.length > 0),
+    );
+    const reviewCandidate = sameScopeAndPeriod.find(
+      (m) =>
+        String(m.verification_status || '').trim().toUpperCase() === 'NEEDS_REVIEW' ||
+        String(m.validation_status || '').trim().toLowerCase() === 'review_required',
+    );
+    if (conflictCandidate || reviewCandidate) {
+      const target = conflictCandidate || reviewCandidate!;
+      const isConflict = Boolean(conflictCandidate);
+      const orig = String(target.original_label || '').trim();
+      const p = String(target.period || target.reporting_period || '').trim();
+      const rawVal = parseNumericValue(target.original_value ?? target.value);
+      const valPreview =
+        rawVal !== null
+          ? [target.currency, rawVal.toLocaleString(undefined, { maximumFractionDigits: 2 }), target.unit].filter(Boolean).join(' ')
+          : 'Needs review';
+      return {
+        label: spec.label,
+        state: 'Needs review',
+        metric: target,
+        valueText: valPreview,
+        reason: (isConflict ? 'Conflicting source values' : 'Verification failed') as UnavailableReason,
+        originalLabel: orig && orig.toLowerCase() !== spec.label.toLowerCase() ? orig : null,
+        citation: [p, formatSourceLocation(target)].filter(Boolean).join(' · '),
+        conflictingValues: Array.isArray(target.conflicting_values) ? target.conflicting_values : [],
+      };
+    }
+
+    const firstCandidate = sameScopeAndPeriod[0];
+    const insufficient = !hasSufficientEvidence(firstCandidate);
+    const reason: UnavailableReason = insufficient ? 'Insufficient evidence' : 'Verification failed';
+    return {
+      label: spec.label,
+      state: 'Unavailable',
+      metric: firstCandidate,
+      valueText: 'Unavailable',
+      reason,
+      originalLabel: null,
+      citation: [String(firstCandidate.period || firstCandidate.reporting_period || '').trim(), formatSourceLocation(firstCandidate)]
+        .filter(Boolean)
+        .join(' · '),
+      conflictingValues: [],
+    };
+  }
+
+  const sameScopeDifferentPeriod = matching.filter(
+    (m) => activeScope && String(m.reporting_scope || '').trim().toLowerCase() === activeScope,
+  );
+  if (sameScopeDifferentPeriod.length > 0) {
+    const otherPeriods = [...new Set(sameScopeDifferentPeriod.map((m) => String(m.period || m.reporting_period || '').trim()).filter(Boolean))];
+    return {
+      label: spec.label,
+      state: 'Unavailable',
+      metric: null,
+      valueText: 'Unavailable',
+      reason: 'Period mismatch' as UnavailableReason,
+      originalLabel: null,
+      citation: otherPeriods.length > 0 ? `Available in ${otherPeriods.slice(0, 2).join(', ')}` : '',
+      conflictingValues: [],
+    };
+  }
+
+  const otherScopes = [...new Set(matching.map((m) => formatScopeLabel(m.reporting_scope)))];
+  return {
+    label: spec.label,
+    state: 'Unavailable',
+    metric: null,
+    valueText: 'Unavailable',
+    reason: 'Scope mismatch' as UnavailableReason,
+    originalLabel: null,
+    citation: otherScopes.length > 0 ? `Found in ${otherScopes.join(', ')}` : '',
+    conflictingValues: [],
   };
 }
 

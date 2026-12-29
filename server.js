@@ -531,7 +531,7 @@ app.get('/api/documents/history', requireAuth, async (req, res) => {
         upload_timestamp: item.upload_timestamp,
         status: item.status || 'unknown',
         orchestration_status: item.orchestration_status || 'unknown',
-        workflow_status: item.workflow?.status || null,
+        workflow_status: item.workflow?.workflow_status || item.workflow?.status || null,
         evaluation_status: item.evaluation_status || 'unknown',
         evaluation_score: item.evaluation?.overall_score ?? null,
       }));
@@ -1689,10 +1689,21 @@ app.post('/api/reports/generate', requireAuth, createRateLimiter('report', { tim
         }
       }
     }
+    const includedSections = Object.entries(out).filter(([, v]) => v !== null && v !== undefined).map(([k]) => k);
+    const missingSections = Object.entries(out).filter(([, v]) => v === null || v === undefined).map(([k]) => k);
+    const status = missingSections.length === sectionList.length && sectionList.length > 0
+      ? 'failed'
+      : missingSections.length > 0
+        ? 'partial'
+        : 'success';
     res.json({
-      status: 'success',
-      execution_id,
+      status,
+      execution_id: executionId,
       filename: execution.filename,
+      orchestration_status: execution.orchestration_status || null,
+      workflow_status: execution.workflow?.workflow_status || execution.workflow?.status || execution.orchestration_status || null,
+      included_sections: includedSections,
+      missing_sections: missingSections,
       sections: out,
       note: 'This assembles stored agent results; it does not invent missing sections.',
     });
